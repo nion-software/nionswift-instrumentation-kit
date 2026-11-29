@@ -1316,7 +1316,7 @@ class TestCameraControlClass(unittest.TestCase):
             device_data_stream = acquisition_device.build_acquisition_device_data_stream(device_map)
             data_stream = acquisition_method.wrap_acquisition_device_data_stream(device_data_stream, device_map)
             device_data_stream = None
-            drift_tracker = stem_device_controller.stem_controller.drift_tracker
+            drift_tracker = acquisition_device.drift_tracker
             drift_logger = DriftTracker.DriftLogger(document_controller.document_model, drift_tracker, document_controller.event_loop) if drift_tracker else None
             acquisition = Acquisition.start_acquire(data_stream,
                                                     data_stream.title or str(),

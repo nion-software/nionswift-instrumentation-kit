@@ -374,6 +374,12 @@ class STEMController(Observable.Observable):
         self.__drift_region: typing.Optional[Geometry.FloatRect] = None
         self.__drift_rotation = 0.0
         self.__drift_settings = DriftCorrectionSettings()
+
+        # the drift tracker belongs to the instrument, since it measures the drift of the sample in this instrument.
+        # DriftTracker is imported here, since it imports Acquisition, which imports this module.
+        from nion.instrumentation import DriftTracker
+        self.__drift_tracker = DriftTracker.DriftTracker()
+
         self.scan_context_data_items_changed_event = Event.Event()
         self.scan_context_changed_event = Event.Event()
         self.__ronchigram_camera: typing.Optional[camera_base.CameraHardwareSource] = None
@@ -401,6 +407,7 @@ class STEMController(Observable.Observable):
         self.__scan_controller = None
         self.__scan_controller_is_explicit = False
         self.__component_registered_listener = typing.cast(typing.Any, None)
+        self.__drift_tracker.close()
 
     def __set_scan_controller(self, scan_controller: typing.Optional[scan_base.ScanHardwareSource], *, is_explicit: bool) -> None:
         if scan_controller is self.__scan_controller and is_explicit == self.__scan_controller_is_explicit:
@@ -484,8 +491,8 @@ class STEMController(Observable.Observable):
                                       scan_frame_parameters.fov_nm, scan_frame_parameters.rotation_rad)
 
     @property
-    def drift_tracker(self) -> typing.Optional[DriftTracker.DriftTracker]:
-        return typing.cast(typing.Optional["DriftTracker.DriftTracker"], Registry.get_component("drift_tracker"))
+    def drift_tracker(self) -> DriftTracker.DriftTracker:
+        return self.__drift_tracker
 
     # end configuration methods
 

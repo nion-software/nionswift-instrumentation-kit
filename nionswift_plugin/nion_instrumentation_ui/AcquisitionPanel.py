@@ -2482,9 +2482,10 @@ class AcquisitionController(Declarative.Handler):
         device_map: typing.Dict[str, STEMController.DeviceController] = dict()
         device_map["stem"] = stem_device_controller
 
-        device_data_stream = device_component.build_acquisition_device().build_acquisition_device_data_stream(device_map)
+        acquisition_device = device_component.build_acquisition_device()
+        device_data_stream = acquisition_device.build_acquisition_device_data_stream(device_map)
         data_stream = method_component.build_acquisition_method().wrap_acquisition_device_data_stream(device_data_stream, device_map)
-        drift_tracker = stem_device_controller.stem_controller.drift_tracker
+        drift_tracker = acquisition_device.drift_tracker
         drift_logger = DriftTracker.DriftLogger(self.document_controller.document_model, drift_tracker, self.document_controller.event_loop) if drift_tracker else None
 
         Acquisition.session_manager.begin_acquisition(self.document_controller.document_model)

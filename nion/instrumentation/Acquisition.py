@@ -3159,6 +3159,10 @@ class _MultiSectionLike(typing.Protocol):
 
 
 class AcquisitionDeviceLike(typing.Protocol):
+    # the drift tracker which the data streams of the device use, if any.
+    @property
+    def drift_tracker(self) -> DriftTracker.DriftTracker | None: ...
+
     def build_acquisition_device_data_stream(self, device_map: typing.MutableMapping[str, STEMController.DeviceController]) -> DataStream: ...
 
 

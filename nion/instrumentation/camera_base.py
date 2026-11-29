@@ -32,6 +32,7 @@ from nion.data import Calibration
 from nion.data import DataAndMetadata
 from nion.instrumentation import Acquisition
 from nion.instrumentation import AcquisitionPreferences
+from nion.instrumentation import DriftTracker
 from nion.instrumentation import HardwareSource
 from nion.instrumentation import stem_controller as STEMController
 from nion.instrumentation import scan_base
@@ -3059,6 +3060,10 @@ class CameraAcquisitionDevice(Acquisition.AcquisitionDeviceLike):
     @property
     def _camera_channel(self) -> typing.Optional[str]:
         return self.__camera_channel
+
+    @property
+    def drift_tracker(self) -> DriftTracker.DriftTracker | None:
+        return None
 
     def build_acquisition_device_data_stream(self, device_map: typing.MutableMapping[str, STEMController.DeviceController]) -> Acquisition.DataStream:
         return build_camera_device_data_stream(self.__camera_hardware_source, self.__camera_frame_parameters, self.__camera_channel, device_map)
