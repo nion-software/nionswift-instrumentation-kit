@@ -15,7 +15,6 @@ from . import ScanAcquisition
 from . import VideoControlPanel
 
 from nion.instrumentation import camera_base
-from nion.instrumentation import DriftTracker
 from nion.instrumentation import HardwareSource
 from nion.instrumentation import scan_base
 from nion.instrumentation import stem_controller
@@ -48,7 +47,6 @@ def run() -> None:
     global configuration_location
     if configuration_location:
         HardwareSource.run()
-        DriftTracker.run()
         camera_base.run(configuration_location)
         scan_base.run(configuration_location)
         video_base.run()
@@ -68,7 +66,6 @@ def stop() -> None:
         video_base.stop()
         scan_base.stop()
         camera_base.stop()
-        DriftTracker.stop()
         HardwareSource.stop()
         HardwareSource.HardwareSourceManager().close()
         configuration_location = None

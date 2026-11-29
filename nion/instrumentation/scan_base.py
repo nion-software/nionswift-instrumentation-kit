@@ -3065,6 +3065,10 @@ class ScanAcquisitionDevice(Acquisition.AcquisitionDeviceLike):
     def _scan_frame_parameters(self) -> ScanFrameParameters:
         return self.__scan_frame_parameters
 
+    @property
+    def drift_tracker(self) -> DriftTracker.DriftTracker | None:
+        return self.__scan_hardware_source.drift_tracker
+
     def build_acquisition_device_data_stream(self, device_map: typing.MutableMapping[str, STEMController.DeviceController]) -> Acquisition.DataStream:
         # build the device data stream. return the data stream, channel names, drift tracker (optional), and device map.
         scan_hardware_source = self.__scan_hardware_source
@@ -3113,6 +3117,10 @@ class SynchronizedScanAcquisitionDevice(Acquisition.AcquisitionDeviceLike):
         self.__drift_channel_id = drift_channel_id
         self.__drift_region = drift_region
         self.__drift_rotation = drift_rotation
+
+    @property
+    def drift_tracker(self) -> DriftTracker.DriftTracker | None:
+        return self.__scan_hardware_source.drift_tracker
 
     def build_acquisition_device_data_stream(self, device_map: typing.MutableMapping[str, STEMController.DeviceController]) -> Acquisition.DataStream:
         # build the device data stream. return the data stream, channel names, drift tracker (optional), and device map.

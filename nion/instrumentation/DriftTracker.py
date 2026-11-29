@@ -23,7 +23,6 @@ from nion.swift.model import DataItem
 from nion.utils import DateTime
 from nion.utils import Event
 from nion.utils import Geometry
-from nion.utils import Registry
 from nion.utils import ThreadPool
 
 if typing.TYPE_CHECKING:
@@ -97,7 +96,7 @@ class DriftTracker:
     """
     def __init__(self) -> None:
         # dispatcher is used to calculate drift offsets on a thread
-        self.__dispatcher = ThreadPool.SingleItemDispatcher()
+        self.__dispatcher: ThreadPool.SingleItemDispatcher | None = ThreadPool.SingleItemDispatcher()
 
         # the lock controls access to the fields below
         self.__lock = threading.RLock()
@@ -114,8 +113,12 @@ class DriftTracker:
         self.drift_changed_event = Event.Event()
 
     def close(self) -> None:
-        self.__dispatcher.close()
-        self.__dispatcher = typing.cast(typing.Any, None)
+        # the dispatcher is closed outside the lock, since a calculation which it runs takes the lock.
+        with self.__lock:
+            dispatcher = self.__dispatcher
+            self.__dispatcher = None
+        if dispatcher:
+            dispatcher.close()
 
     def reset(self) -> None:
         with self.__lock:
@@ -225,6 +228,9 @@ class DriftTracker:
         # set first data if it hasn't been set or if rotation has changed.
         # otherwise, set current data and be ready to measure.
         with self.__lock:
+            # an acquisition may still submit an image while the STEM controller of the tracker closes.
+            if not self.__dispatcher:
+                return
             global _next_image_index
             _next_image_index += 1
             # useful for debugging.
@@ -438,10 +444,3 @@ class DriftUpdaterDataStream(Acquisition.ContainerDataStream):
 
     def _send_data_multiple(self, channel: Acquisition.Channel, data_and_metadata: DataAndMetadata.DataAndMetadata, count: int) -> typing.Sequence[Acquisition.DataStreamEventArgs]:
         return list()
-
-
-def run() -> None:
-    Registry.register_component(DriftTracker(), {"drift_tracker"})
-
-def stop() -> None:
-    pass
