@@ -3088,7 +3088,6 @@ class Acquisition:
     def save_device_state(self) -> None:
         assert self.__device_state is None
         self.__device_state = self.__data_stream.prepare_device_state()
-        time.sleep(0.5)
 
     def restore_device_state(self) -> None:
         assert self.__device_state is not None
