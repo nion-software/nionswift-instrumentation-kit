@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import logging
 import math
 import pathlib
@@ -201,13 +202,21 @@ class AxisManager(InstrumentDevice.AxisManagerLike):
         return point
 
 
+@functools.cache
+def _make_scan_pattern() -> numpy.typing.NDArray[numpy.float32]:
+    """Return the pattern which every scan data generator samples.
+
+    The pattern is the same each time, since its seed is fixed, and it is read only, since every generator shares it.
+    """
+    random_state = numpy.random.RandomState(100)
+    pattern = scipy.ndimage.zoom(numpy.abs(random_state.randn(40, 40)), 25) + scipy.ndimage.zoom(numpy.abs(random_state.randn(100, 100)), 10)
+    pattern.flags.writeable = False
+    return typing.cast(numpy.typing.NDArray[numpy.float32], pattern)
+
+
 class ScanDataGenerator(ScanDevice.ScanDataGeneratorLike):
     def __init__(self) -> None:
-        random_state = numpy.random.get_state()
-        numpy.random.seed(100)
-        pattern = scipy.ndimage.zoom(numpy.abs(numpy.random.randn(40, 40)), 25) + scipy.ndimage.zoom(numpy.abs(numpy.random.randn(100, 100)), 10)
-        numpy.random.set_state(random_state)
-        self.__pattern = typing.cast(numpy.typing.NDArray[numpy.float32], pattern)
+        self.__pattern = _make_scan_pattern()
 
     def generate_scan_data(self, instrument: InstrumentDevice.Instrument, scan_frame_parameters: ScanDevice.ScanFrameParameters) -> numpy.typing.NDArray[numpy.float32]:
         pattern = self.__pattern
