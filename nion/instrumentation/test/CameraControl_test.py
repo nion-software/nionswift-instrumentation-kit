@@ -206,7 +206,6 @@ class TestCameraControlClass(unittest.TestCase):
     def setUp(self):
         AcquisitionTestContext.begin_leaks()
         self._test_setup = TestContext.TestSetup()
-        self.source_image = numpy.random.randn(1024, 1024).astype(numpy.float32)
         self.exposure = 0.005
 
     def tearDown(self):
@@ -868,7 +867,6 @@ class TestCameraControlClass(unittest.TestCase):
         numpy.random.seed(999)
         random.seed(999)
         try:
-            self.source_image = numpy.random.randn(1024, 1024).astype(numpy.float32)
             with self._test_context() as test_context:
                 hardware_source = test_context.camera_hardware_source
                 hardware_source.start_playing(sync_timeout=3.0)
