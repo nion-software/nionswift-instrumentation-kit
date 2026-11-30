@@ -2,6 +2,7 @@ from __future__ import annotations
 
 # system imports
 import asyncio
+import concurrent.futures
 import copy
 import datetime
 import functools
@@ -101,6 +102,9 @@ class DriftTracker:
         # the lock controls access to the fields below
         self.__lock = threading.RLock()
 
+        # the dispatcher's measurement of the latest image which was submitted without waiting.
+        self.__pending_measurement: concurrent.futures.Future[None] | None = None
+
         #  The current data item is used for the delta calculation only.
         self.__first_xdata: typing.Optional[DataAndMetadata.DataAndMetadata] = None
         self.__current_xdata: typing.Optional[DataAndMetadata.DataAndMetadata] = None
@@ -119,6 +123,14 @@ class DriftTracker:
             self.__dispatcher = None
         if dispatcher:
             dispatcher.close()
+
+    def wait_for_measurements(self, timeout: float) -> None:
+        """Wait until the tracker has measured the latest image which was submitted without waiting, or until the timeout."""
+        # the measurement takes the lock, so the wait is outside it.
+        with self.__lock:
+            pending_measurement = self.__pending_measurement
+        if pending_measurement:
+            concurrent.futures.wait([pending_measurement], timeout=timeout)
 
     def reset(self) -> None:
         with self.__lock:
@@ -244,7 +256,7 @@ class DriftTracker:
             if wait:
                 self.__calculate()
             else:
-                self.__dispatcher.dispatch(self.__calculate)
+                self.__pending_measurement = self.__dispatcher.dispatch(self.__calculate)
 
 
 # used for debugging
@@ -432,6 +444,12 @@ class DriftUpdaterDataStream(Acquisition.ContainerDataStream):
     def _start_stream(self, stream_args: Acquisition.DataStreamArgs) -> None:
         super()._start_stream(stream_args)
         self.__drift_tracker.reset()
+
+    def _finish_stream(self) -> None:
+        super()._finish_stream()
+        # this runs on the acquisition thread. the acquisition closes the drift log when it finishes, so wait for the
+        # measurement of the last frame first.
+        self.__drift_tracker.wait_for_measurements(10.0)
 
     def _handle_data_available(self, data_stream_event: Acquisition.DataStreamEventArgs) -> None:
         if self.__channel == data_stream_event.channel:

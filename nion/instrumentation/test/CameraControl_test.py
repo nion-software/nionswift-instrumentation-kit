@@ -1598,6 +1598,46 @@ class TestCameraControlClass(unittest.TestCase):
             self.assertIsNotNone(drift_log_data_item)
             self.assertEqual(scan_hardware_source.drift_tracker.measurement_count, drift_log_data_item.data.shape[-1])
 
+    def test_acquisition_panel_frame_drift_tracking_logs_the_last_frame(self):
+        with self._test_context(is_eels=True) as test_context:
+            document_controller = test_context.document_controller
+            scan_hardware_source = test_context.scan_hardware_source
+            scan_frame_parameters = scan_hardware_source.apply_scan_context_subscan(scan_hardware_source.get_current_frame_parameters(), (8, 4))
+            # track the drift of the frames.
+            acquisition_device = scan_base.SynchronizedScanAcquisitionDevice(scan_hardware_source, scan_frame_parameters,
+                                                                             test_context.camera_hardware_source,
+                                                                             test_context.camera_hardware_source.get_frame_parameters(0),
+                                                                             "eels_spectrum", drift_correction_enabled=True, drift_interval_lines=0, drift_interval_scans=0,
+                                                                             drift_channel_id=None, drift_region=None, drift_rotation=0.0)
+
+            # these stand in for the component handlers, which build the device and the method for the acquisition panel.
+            class DeviceComponent:
+                def build_acquisition_device(self) -> Acquisition.AcquisitionDeviceLike:
+                    return acquisition_device
+
+            class MethodComponent:
+                def build_acquisition_method(self) -> Acquisition.AcquisitionMethodLike:
+                    return Acquisition.SequenceAcquisitionMethod(3)
+
+            acquisition_configuration = AcquisitionPanel.AcquisitionConfiguration(ApplicationDataInMemory())
+            acquisition_preferences = AcquisitionPreferences.AcquisitionPreferences(ApplicationDataInMemory())
+            ac = AcquisitionPanel.AcquisitionController(document_controller, acquisition_configuration, acquisition_preferences)
+            with contextlib.closing(ac):
+                ac.start_acquisition(DeviceComponent(), MethodComponent(), AcquisitionPanel.DataChannelProvider(document_controller), lambda: None, None)
+                start_time = time.time()
+                while ac.is_acquiring_model.value:
+                    document_controller.periodic()
+                    time.sleep(1/200)
+                    self.assertTrue(time.time() - start_time < TIMEOUT)
+                self.assertFalse(ac.is_error)
+            # wait for a measurement which may still be running, so that the count includes every measurement, whether or
+            # not the log has it.
+            scan_hardware_source.drift_tracker.wait_for_measurements(10.0)
+            document_controller.periodic()
+            drift_log_data_item = next((data_item for data_item in document_controller.document_model.data_items if data_item.title == "Drift Log"), None)
+            self.assertIsNotNone(drift_log_data_item)
+            self.assertEqual(scan_hardware_source.drift_tracker.measurement_count, drift_log_data_item.data.shape[-1])
+
     def test_acquisition_panel_acquisition_restarts_view(self):
         with self._test_context() as test_context:
             document_controller = test_context.document_controller
