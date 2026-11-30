@@ -1405,11 +1405,6 @@ class CameraHardwareSource(HardwareSource.HardwareSource, typing.Protocol):
     def grab_next_to_finish(self, *, timeout: typing.Optional[float] = None, **kwargs: typing.Any) -> typing.Sequence[typing.Optional[DataAndMetadata.DataAndMetadata]]: ...
     def grab_sequence_prepare(self, count: int, **kwargs: typing.Any) -> bool: ...
     def grab_sequence(self, count: int, **kwargs: typing.Any) -> typing.Optional[typing.Sequence[typing.Optional[DataAndMetadata.DataAndMetadata]]]: ...
-    def acquire_synchronized_begin(self, camera_frame_parameters: CameraFrameParameters, collection_shape: DataAndMetadata.ShapeType, **kwargs: typing.Any) -> PartialData: ...
-    def acquire_synchronized_continue(self, *, update_period: float = 1.0) -> PartialData: ...
-    def acquire_synchronized_end(self) -> None: ...
-    def acquire_synchronized_prepare(self, data_shape: DataAndMetadata.ShapeType, **kwargs: typing.Any) -> None: ...
-    def acquire_synchronized(self, data_shape: DataAndMetadata.ShapeType, **kwargs: typing.Any) -> typing.Sequence[ImportExportManager.DataElementType]: ...
     def acquire_sequence_prepare(self, n: int, *, collection_shape: DataAndMetadata.ShapeType | None = None, **kwargs: typing.Any) -> None: ...
     def acquire_sequence(self, n: int) -> typing.Sequence[ImportExportManager.DataElementType]: ...
     def acquire_sequence_begin(self, camera_frame_parameters: CameraFrameParameters, count: int, *, collection_shape: DataAndMetadata.ShapeType | None = None, **kwargs: typing.Any) -> PartialData: ...
@@ -1817,27 +1812,6 @@ class CameraHardwareSource3(HardwareSource.ConcreteHardwareSource, CameraHardwar
         record_parameters = CameraFrameParameters(frame_parameters.as_dict()) if frame_parameters else self.__record_parameters
         assert record_parameters is not None
         return RecordCameraAcquisitionTask(self, record_parameters)
-
-    def acquire_synchronized_prepare(self, data_shape: DataAndMetadata.ShapeType, **kwargs: typing.Any) -> None:
-        # added this because it turns out it is needed - sequence/sync prepare needs to go before
-        # the scan is started.
-        acquire_synchronized_prepare = getattr(self.__camera, "acquire_synchronized_prepare", None)
-        if callable(acquire_synchronized_prepare):
-            acquire_synchronized_prepare(self.get_current_frame_parameters(), data_shape, **kwargs)
-
-    def acquire_synchronized_begin(self, camera_frame_parameters: CameraFrameParameters, collection_shape: DataAndMetadata.ShapeType, **kwargs: typing.Any) -> PartialData:
-        return self.__camera.acquire_synchronized_begin(camera_frame_parameters, collection_shape, **kwargs)
-
-    def acquire_synchronized_continue(self, *, update_period: float = 1.0) -> PartialData:
-        update_period = self._update_period_for_testing if self._update_period_for_testing is not None else update_period
-        return self.__camera.acquire_synchronized_continue(update_period=update_period)
-
-    def acquire_synchronized_end(self) -> None:
-        self.__camera.acquire_synchronized_end()
-
-    def acquire_synchronized(self, data_shape: DataAndMetadata.ShapeType, **kwargs: typing.Any) -> typing.Sequence[ImportExportManager.DataElementType]:
-        # prepare does nothing in camera device 3
-        return list()
 
     def acquire_sequence(self, n: int) -> typing.Sequence[ImportExportManager.DataElementType]:
         frame_parameters = self.get_current_frame_parameters()
