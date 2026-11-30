@@ -375,7 +375,7 @@ class STEMController(Observable.Observable):
         self.__drift_rotation = 0.0
         self.__drift_settings = DriftCorrectionSettings()
 
-        # the drift tracker belongs to the instrument, since it measures the drift of the sample in this instrument.
+        # the drift tracker for this instrument.
         # DriftTracker is imported here, since it imports Acquisition, which imports this module.
         from nion.instrumentation import DriftTracker
         self.__drift_tracker = DriftTracker.DriftTracker()

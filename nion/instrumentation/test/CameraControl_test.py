@@ -1573,7 +1573,7 @@ class TestCameraControlClass(unittest.TestCase):
                                                                              "eels_spectrum", False, 2, 0, scan_hardware_source.drift_channel_id,
                                                                              scan_hardware_source.drift_region, 0.0)
 
-            # the acquisition panel builds the device and the method from its component handlers.
+            # these stand in for the component handlers, which build the device and the method for the acquisition panel.
             class DeviceComponent:
                 def build_acquisition_device(self) -> Acquisition.AcquisitionDeviceLike:
                     return acquisition_device
