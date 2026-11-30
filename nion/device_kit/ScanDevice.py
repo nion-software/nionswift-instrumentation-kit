@@ -153,10 +153,16 @@ class Device(scan_base.ScanDevice):
         self.__instrument = instrument
         self.__channels = self.__get_channels()
         self.__frame: typing.Optional[Frame] = None
+
+        # the frame parameters of the frame being scanned, or of the last frame, since the probe stays in the last frame
+        # until the next one starts. the acquisition thread replaces them whole and never changes them, so a camera
+        # thread reads them without a lock.
+        self.__probe_frame_parameters: ScanFrameParameters | None = None
+
         self.__frame_number = 0
 
         # is_scanning is written by the acquisition thread and by callers of cancel. the condition is notified when it
-        # changes, so that advance_pixel can wait for the scan to start.
+        # changes, so that wait_until_scanning can wait for the scan to start.
         self.__is_scanning = False
         self.__is_scanning_condition = threading.Condition()
 
@@ -197,11 +203,10 @@ class Device(scan_base.ScanDevice):
     @property
     def current_probe_position(self) -> Geometry.FloatPoint:
         # The scan box simulator keeps track of where we are in the currently configured scan. Here we calculate the
-        # probe position in the context scan from the current position in the ongoing scan.
-        current_frame = self.__frame
-        if current_frame is None:
+        # probe position in the context scan from the current position in the ongoing or last scan.
+        frame_parameters = self.__probe_frame_parameters
+        if frame_parameters is None:
             return Geometry.FloatPoint()
-        frame_parameters = current_frame.frame_parameters
         h, w = self.__scan_simulator.scan_shape_pixels
         # calculate relative position within sub-area
         probe_position_pixels = self.__scan_simulator.probe_position_pixels
@@ -227,13 +232,19 @@ class Device(scan_base.ScanDevice):
     def blanker_signal_condition(self) -> threading.Condition:
         return self.__scan_simulator.blanker_signal_condition
 
-    def advance_pixel(self, do_sync: bool = False) -> None:
-        # if do_sync is True, synchronize with the acquisition thread. this is done by
-        # waiting for is_scanning to be True. this should occur quickly in all sitations,
-        # so the timeout is short (5s). this will typically only be True for the first pixel.
-        if do_sync:
-            with self.__is_scanning_condition:
-                assert self.__is_scanning_condition.wait_for(lambda: self.__is_scanning, 5.0)
+    def wait_until_scanning(self) -> None:
+        """Wait until the acquisition thread scans a frame.
+
+        A camera which clocks the scan waits before its first frame, so that its first frame falls at the first pixel of
+        the scan frame which starts. The scan should start quickly, so the wait is short (5 s).
+
+        Raises TimeoutError if the scan doesn't start within the wait.
+        """
+        with self.__is_scanning_condition:
+            if not self.__is_scanning_condition.wait_for(lambda: self.__is_scanning, 5.0):
+                raise TimeoutError("The scan did not start within 5 s.")
+
+    def advance_pixel(self) -> None:
         self.__scan_simulator.advance_pixel()
 
     def __set_is_scanning(self, is_scanning: bool) -> None:
@@ -423,6 +434,7 @@ class Device(scan_base.ScanDevice):
             channel.data = numpy.zeros(tuple(size), numpy.float32)
         self.__frame_number += 1
         self.__frame = Frame(self.__frame_number, channels, frame_parameters)
+        self.__probe_frame_parameters = frame_parameters
         self.__record_last_scan_context(frame_parameters)
         self.__scan_simulator.reset_frame()
         self.__scan_simulator.scan_shape_pixels = size
