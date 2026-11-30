@@ -35,6 +35,12 @@ _ = gettext.gettext
 
 
 class CameraSimulatorLike(typing.Protocol):
+    """A simulator of the frames of a camera.
+
+    The probe position which get_frame_data receives is the position of the probe for the frame, within the scan context,
+    or None when the camera doesn't know it, such as while the probe is blanked.
+    """
+
     def close(self) -> None: ...
     def get_counts_per_electron(self) -> float | None: ...
     def get_dimensional_calibrations(self, readout_area: typing.Optional[Geometry.IntRect], binning_shape: typing.Optional[Geometry.IntSize]) -> typing.Sequence[Calibration.Calibration]: ...
@@ -402,19 +408,21 @@ class Camera(camera_base.CameraDevice3):
 
     # runs on the view thread or on the thread of a sequence, never on both at once; see acquire_condition.
     def __direct_acquire(self, cancel_event: threading.Event, do_sync: bool = False) -> bool:
-        # if do_sync is True, the scan device will sync with its acquisition thread before
-        # advancing the pixel. this avoids race conditions of when the pixel count gets reset.
-        # this will be set only for the first frame in a sequence.
+        # do_sync makes the first frame of a sequence wait until the scan starts its frame, so that the scan resets its
+        # pixel count before the camera advances it.
         start = time.perf_counter()
         readout_area = self.readout_area
         binning_shape = self.__get_binning_shape(readout_area, self.__binning)
-        # the scan device is set only during a sequence which clocks the scan.
-        if self.__scan_device:
-            self.__scan_device.advance_pixel(do_sync=do_sync)
+        # the scan device is set only during a sequence which clocks the scan. a frame which clocks the scan is at the
+        # probe position which the scan has before the frame advances it.
+        if self.__scan_device and do_sync:
+            self.__scan_device.wait_until_scanning()
         # the software scan context is used only before any scan, since it follows edits which the scan device hasn't
         # scanned yet.
         scan_context = self.__instrument.last_scan_context or self.__instrument.scan_context
-        xdata = self.__simulator.get_frame_data(Geometry.IntRect.from_tlbr(*readout_area), binning_shape, self.__exposure, scan_context, self.__instrument.probe_position)
+        xdata = self.__simulator.get_frame_data(Geometry.IntRect.from_tlbr(*readout_area), binning_shape, self.__exposure, scan_context, self.__get_current_probe_position())
+        if self.__scan_device:
+            self.__scan_device.advance_pixel()
         self.__acquired_one_event.set()
         elapsed = time.perf_counter() - start
         wait_s = max(self.__exposure - elapsed, 0)
@@ -428,6 +436,20 @@ class Camera(camera_base.CameraDevice3):
             return True
         self.__xdata_buffer = xdata
         return False
+
+    # return the probe position of the camera's frame, or None when the camera doesn't know it.
+    def __get_current_probe_position(self) -> Geometry.FloatPoint | None:
+        # the scan which this camera clocks can end its frame and park the probe before the camera takes its last frame,
+        # so a frame which clocks the scan takes its position from the scan device, whatever the probe state.
+        if self.__scan_device:
+            return self.__scan_device.current_probe_position
+        if self.__instrument.probe_state == "parked":
+            return self.__instrument.probe_position
+        scan_controller = self.__instrument.scan_controller
+        scan_device = scan_controller.scan_device if scan_controller else None
+        if self.__instrument.probe_state == "scanning" and isinstance(scan_device, ScanDevice.Device):
+            return scan_device.current_probe_position
+        return None
 
     # runs on the view thread. it acquires frames while the view plays, and pauses while a sequence runs.
     def __acquisition_thread(self) -> None:

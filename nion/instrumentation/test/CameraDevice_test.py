@@ -117,6 +117,27 @@ class ScanContextRecordingAcquisitionTestContextConfiguration(AcquisitionTestCon
         self.eels_camera_device = CameraDevice.Camera(self.eels_camera_device_id, "eels", "EELS", self.simulator, self.instrument)
 
 
+# a camera simulator whose frames hold the probe position of the frame: the first row its y coordinate, the other rows
+# its x coordinate. a frame without a probe position holds nan.
+class ProbePositionCameraSimulator(AcquisitionTestContextConfiguration.CameraSimulator):
+
+    def get_frame_data(self, readout_area: Geometry.IntRect, binning_shape: Geometry.IntSize, exposure_s: float, scan_context: stem_controller.ScanContext, probe_position: Geometry.FloatPoint | None) -> DataAndMetadata.DataAndMetadata:
+        probe_position = probe_position or Geometry.FloatPoint(y=numpy.nan, x=numpy.nan)
+        data = numpy.full((readout_area.height // binning_shape.height, readout_area.width // binning_shape.width), probe_position.x, numpy.float32)
+        data[0, :] = probe_position.y
+        return DataAndMetadata.new_data_and_metadata(data)
+
+
+# a test configuration whose ronchigram camera has a probe position simulator, and frames of 2 x 7 pixels.
+class ProbePositionAcquisitionTestContextConfiguration(AcquisitionTestContextConfiguration.AcquisitionTestContextConfiguration):
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.ronchigram_camera_device.close()
+        self.ronchigram_camera_device = CameraDevice.Camera(self.ronchigram_camera_device_id, "ronchigram", "Ronchigram", ProbePositionCameraSimulator(), self.instrument)
+        self.ronchigram_camera_device.readout_area = (0, 0, 2, 7)
+
+
 class TestCameraDeviceClass(unittest.TestCase):
 
     def setUp(self) -> None:
@@ -126,6 +147,30 @@ class TestCameraDeviceClass(unittest.TestCase):
     def tearDown(self) -> None:
         self._test_setup = typing.cast(typing.Any, None)
         AcquisitionTestContext.end_leaks(self)
+
+    def test_camera_clocked_frames_are_at_their_scan_pixels(self) -> None:
+        with AcquisitionTestContext.test_context(ProbePositionAcquisitionTestContextConfiguration()) as test_context:
+            scan_hardware_source = test_context.scan_hardware_source
+            camera_hardware_source = test_context.camera_hardware_source
+            scan_frame_parameters = scan_hardware_source.get_current_frame_parameters()
+            scan_frame_parameters.pixel_size = Geometry.IntSize(height=2, width=3)
+            scan_frame_parameters.center_nm = Geometry.FloatPoint()
+            scan_frame_parameters.rotation_rad = 0.0
+            scan_frame_parameters.subscan_pixel_size = None
+            scan_frame_parameters.subscan_fractional_size = None
+            scan_frame_parameters.subscan_fractional_center = None
+            # the exposure is long enough that the scan ends its frame and parks the probe before the camera takes its
+            # last frame.
+            camera_frame_parameters = camera_hardware_source.get_current_frame_parameters()
+            camera_frame_parameters.exposure_ms = 100
+            camera_frame_parameters.binning = 1
+            camera_frame_parameters.processing = None
+            result = scan_hardware_source.grab_synchronized(scan_frame_parameters=scan_frame_parameters, camera=camera_hardware_source, camera_frame_parameters=camera_frame_parameters)
+            assert result
+            expected_data = numpy.empty((2, 3, 2, 7), numpy.float32)
+            expected_data[:, :, 0, :] = (numpy.arange(2) / 2)[:, numpy.newaxis, numpy.newaxis]
+            expected_data[:, :, 1, :] = (numpy.arange(3) / 3)[numpy.newaxis, :, numpy.newaxis]
+            numpy.testing.assert_allclose(result[1][0].data, expected_data, err_msg="a frame is at the wrong pixel of the scan")
 
     def test_camera_data_has_the_units_of_its_simulator(self) -> None:
         with AcquisitionTestContext.test_context(EDXSAcquisitionTestContextConfiguration(), is_eels=True) as test_context:
