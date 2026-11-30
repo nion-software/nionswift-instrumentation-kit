@@ -2408,6 +2408,8 @@ class AcquisitionController(Declarative.Handler):
         self.progress_value_model = typing.cast(typing.Any, None)
         self.button_text_model.close()
         self.button_text_model = typing.cast(typing.Any, None)
+        self.time_usage_model = typing.cast(typing.Any, None)
+        self.space_usage_model = typing.cast(typing.Any, None)
         for handler_entry in self.__handlers.values():
             if not handler_entry.used:
                 handler_entry.handler.close()
