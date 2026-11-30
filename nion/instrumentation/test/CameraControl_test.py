@@ -3,6 +3,7 @@ import copy
 import dataclasses
 import functools
 import json
+import math
 import pathlib
 import random
 import tempfile
@@ -1637,6 +1638,51 @@ class TestCameraControlClass(unittest.TestCase):
             drift_log_data_item = next((data_item for data_item in document_controller.document_model.data_items if data_item.title == "Drift Log"), None)
             self.assertIsNotNone(drift_log_data_item)
             self.assertEqual(scan_hardware_source.drift_tracker.measurement_count, drift_log_data_item.data.shape[-1])
+
+    def test_acquisition_panel_drift_region_correction_measures_only_the_drift_region(self):
+        with self._test_context(is_eels=True) as test_context:
+            document_controller = test_context.document_controller
+            scan_hardware_source = test_context.scan_hardware_source
+            scan_hardware_source.drift_enabled = True
+            scan_hardware_source.drift_region = Geometry.FloatRect.from_center_and_size(Geometry.FloatPoint(0.5, 0.5), Geometry.FloatSize(0.25, 0.25))
+            scan_frame_parameters = scan_hardware_source.apply_scan_context_subscan(scan_hardware_source.get_current_frame_parameters(), (8, 4))
+            # track the drift of the frames and of the drift region.
+            acquisition_device = scan_base.SynchronizedScanAcquisitionDevice(scan_hardware_source, scan_frame_parameters,
+                                                                             test_context.camera_hardware_source,
+                                                                             test_context.camera_hardware_source.get_frame_parameters(0),
+                                                                             "eels_spectrum", drift_correction_enabled=True, drift_interval_lines=2, drift_interval_scans=0,
+                                                                             drift_channel_id=scan_hardware_source.drift_channel_id, drift_region=scan_hardware_source.drift_region,
+                                                                             drift_rotation=0.0)
+
+            # these stand in for the component handlers, which build the device and the method for the acquisition panel.
+            class DeviceComponent:
+                def build_acquisition_device(self) -> Acquisition.AcquisitionDeviceLike:
+                    return acquisition_device
+
+            class MethodComponent:
+                def build_acquisition_method(self) -> Acquisition.AcquisitionMethodLike:
+                    return Acquisition.BasicAcquisitionMethod()
+
+            acquisition_configuration = AcquisitionPanel.AcquisitionConfiguration(ApplicationDataInMemory())
+            acquisition_preferences = AcquisitionPreferences.AcquisitionPreferences(ApplicationDataInMemory())
+            ac = AcquisitionPanel.AcquisitionController(document_controller, acquisition_configuration, acquisition_preferences)
+            with contextlib.closing(ac):
+                ac.start_acquisition(DeviceComponent(), MethodComponent(), AcquisitionPanel.DataChannelProvider(document_controller), lambda: None, None)
+                start_time = time.time()
+                while ac.is_acquiring_model.value:
+                    document_controller.periodic()
+                    time.sleep(1/200)
+                    self.assertTrue(time.time() - start_time < TIMEOUT)
+                self.assertFalse(ac.is_error)
+            # the drift region is scanned at the start of each of the four sections, and each scan after the first gives a
+            # measurement. the sample in the test configuration does not drift.
+            drift_tracker = scan_hardware_source.drift_tracker
+            self.assertEqual(3, drift_tracker.measurement_count)
+            drift_log_data_item = next((data_item for data_item in document_controller.document_model.data_items if data_item.title == "Drift Log"), None)
+            self.assertIsNotNone(drift_log_data_item)
+            self.assertEqual(3, drift_log_data_item.data.shape[-1])
+            total_delta_nm = drift_tracker.total_delta_nm
+            self.assertLess(math.hypot(total_delta_nm.width, total_delta_nm.height), 1.0)
 
     def test_acquisition_panel_acquisition_restarts_view(self):
         with self._test_context() as test_context:

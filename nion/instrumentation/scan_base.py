@@ -3149,10 +3149,7 @@ class SynchronizedScanAcquisitionDevice(Acquisition.AcquisitionDeviceLike):
         # configure the scan uuid and scan frame parameters.
         scan_count = 1
 
-        # set up drift correction, if enabled in the scan control panel. this can be used for intra-scan drift
-        # correction. the synchronized acquisition can also utilize the drift tracker associated with the scan
-        # hardware source directly, which watches the first channel for drift in sequences of scans. the drift
-        # tracker is separate at the moment.
+        # set up drift correction from the drift region, if enabled in the scan control panel.
         drift_correction_functor: typing.Optional[Acquisition.DataStreamFunctor] = None
         section_height: typing.Optional[int] = None
         drift_tracker = scan_hardware_source.drift_tracker
@@ -3167,7 +3164,9 @@ class SynchronizedScanAcquisitionDevice(Acquisition.AcquisitionDeviceLike):
                 self.__drift_rotation
             )
             section_height = self.__drift_interval_lines
-        enable_drift_tracker = drift_tracker is not None and self.__drift_correction_enabled
+        # the tracker compares each image with its first image, so the acquisition tracks whole frames only when it does not track
+        # the drift region.
+        enable_drift_tracker = drift_tracker is not None and self.__drift_correction_enabled and drift_correction_functor is None
 
         # build the magnification device controller, here until this is fully separated and available as part of the STEM controller
         magnification_device_controller = STEMController.MagnificationDeviceController(scan_frame_parameters.fov_nm, scan_frame_parameters.rotation_rad)
