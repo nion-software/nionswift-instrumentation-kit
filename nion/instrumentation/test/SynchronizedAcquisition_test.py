@@ -105,6 +105,11 @@ class FrameIndexCamera(CameraDevice.Camera):
         self.called_families: set[str] = set()
         self.cancel_family: str | None = None
 
+    # like a released driver, the camera doesn't declare that it acquires scans through its sequence methods.
+    @property
+    def is_scan_sequence_supported(self) -> bool:
+        return False
+
     def acquire_sequence_begin(self, camera_frame_parameters: camera_base.CameraFrameParameters, count: int, **kwargs: typing.Any) -> camera_base.PartialData:
         self.called_families.add("acquire_sequence")
         return super().acquire_sequence_begin(camera_frame_parameters, count, **kwargs)

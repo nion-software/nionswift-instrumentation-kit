@@ -349,6 +349,11 @@ class Camera(camera_base.CameraDevice3):
         data_element["properties"] = properties
         return data_element
 
+    # the sequence methods acquire scans, returning their frames flat.
+    @property
+    def is_scan_sequence_supported(self) -> bool:
+        return True
+
     # the view stays paused until the sequence ends, since a canceled sequence may still be acquiring a frame on its
     # own thread.
     def acquire_sequence_cancel(self) -> None:
