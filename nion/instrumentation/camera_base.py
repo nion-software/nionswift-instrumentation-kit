@@ -338,12 +338,8 @@ class CameraDevice(typing.Protocol):
         The camera device should wait up to update_period seconds for data and populate PartialData with data and
         information about the acquisition.
 
-        The valid_count field of PartialData indicates how many items are valid in xdata. The grab_synchronized method
-        will keep track of the last valid item and copy data from the last valid item to valid_count into the acquisition
-        data and then update last valid item with valid_count.
-
-        The xdata field of PartialData must be filled with the data allocated during acquire_synchronized_begin. The
-        section of data up to valid_rows must remain valid until the last Python reference to xdata is released.
+        The device fills the xdata field of PartialData with the data which it allocates in acquire_sequence_begin, and
+        keeps the frames up to valid_count valid while any Python reference to xdata remains.
 
         Returns PartialData.
         """
@@ -394,8 +390,8 @@ class CameraDevice(typing.Protocol):
         The camera device should wait up to update_period seconds for data and populate PartialData with data and
         information about the acquisition.
 
-        The xdata field of PartialData must be filled with the data allocated during acquire_synchronized_begin. The
-        section of data up to valid_rows must remain valid until the last Python reference to xdata is released.
+        The device fills the xdata field of PartialData with the data which it allocates in acquire_single_begin, and
+        keeps the section of data up to valid_rows valid while any Python reference to xdata remains.
         """
         partial_data = self.acquire_sequence_continue(update_period=update_period, **kwargs)
         xdata = partial_data.xdata
@@ -448,8 +444,8 @@ class CameraDevice3(typing.Protocol):
     Camera devices can support several modes of operation:
         - continue acquire (acquire single images repeatedly for viewing)
         - single acquire (acquire one image)
-        - sequence acquire (acquire n continuous images)
-        - synchronized acquire (synchronized with scan controller)
+        - sequence acquire (acquire n images, such as the frames of a scan which the camera clocks)
+        - synchronized acquire (deprecated; see is_scan_sequence_supported)
 
     It is recommended to implement all optional methods that are not deprecated. Some methods are deprecated but still
     valid for backward compatibility.
@@ -767,25 +763,32 @@ class CameraDevice3(typing.Protocol):
         """
         return dict()
 
+    @property
+    def is_scan_sequence_supported(self) -> bool:
+        """Return whether the device acquires the frames of a scan through its sequence methods.
+
+        A device which returns True receives a scan through acquire_sequence_prepare and acquire_sequence_begin, as a
+        sequence of the scan's frames, counting the flyback frames. It returns the frames flat, with the frame index as a
+        leading sequence or collection axis, in the order it takes them, and supplies valid_count in its PartialData.
+        Synchronized acquisition arranges them in the scan's shape. The default is False. A device which returns False
+        receives a scan through its acquire_synchronized methods instead.
+
+        This property is transitional: it and the deprecated acquire_synchronized methods serve devices which don't
+        acquire scans through their sequence methods.
+        """
+        return False
+
     def acquire_synchronized_prepare(self, camera_frame_parameters: CameraFrameParameters, collection_shape: DataAndMetadata.ShapeType, **kwargs: typing.Any) -> None:
-        """Begin synchronized acquire.
+        """Prepare synchronized acquire.
 
-        The camera device can allocate memory to accommodate the collection_shape and begin acquisition immediately.
-
-        The camera device will typically populate the PartialData with the data array (xdata), is_complete set to
-        False, is_canceled set to False, and valid_rows and valid_count set to 0.
-
-        Returns PartialData.
+        Deprecated: use acquire_sequence_prepare; see is_scan_sequence_supported.
         """
         return
 
     def acquire_synchronized_begin(self, camera_frame_parameters: CameraFrameParameters, collection_shape: DataAndMetadata.ShapeType, **kwargs: typing.Any) -> PartialData:
         """Begin synchronized acquire.
 
-        The camera device can allocate memory to accommodate the collection_shape and begin acquisition immediately.
-
-        The camera device will typically populate the PartialData with the data array (xdata), is_complete set to
-        False, is_canceled set to False, and valid_rows and valid_count set to 0.
+        Deprecated: use acquire_sequence_begin; see is_scan_sequence_supported.
 
         Returns PartialData.
         """
@@ -794,19 +797,7 @@ class CameraDevice3(typing.Protocol):
     def acquire_synchronized_continue(self, *, update_period: float = 1.0, **kwargs: typing.Any) -> PartialData:
         """Continue synchronized acquire.
 
-        The camera device should wait up to update_period seconds for data and populate PartialData with data and
-        information about the acquisition.
-
-        Deprecated: The valid_rows field of PartialData indicates how many rows are valid in xdata. The
-        grab_synchronized method will keep track of the last valid row and copy data from the last valid row to
-        valid_rows into the acquisition data and then update last valid row with valid_rows.
-
-        The valid_count field of PartialData indicates how many items are valid in xdata. The grab_synchronized method
-        will keep track of the last valid item and copy data from the last valid item to valid_count into the acquisition
-        data and then update last valid item with valid_count.
-
-        The xdata field of PartialData must be filled with the data allocated during acquire_synchronized_begin. The
-        section of data up to valid_rows must remain valid until the last Python reference to xdata is released.
+        Deprecated: use acquire_sequence_continue; see is_scan_sequence_supported.
 
         Returns PartialData.
         """
@@ -815,36 +806,29 @@ class CameraDevice3(typing.Protocol):
     def acquire_synchronized_end(self, **kwargs: typing.Any) -> None:
         """Clean up synchronized acquire.
 
-        The camera device can clean up anything internal that was required for acquisition.
-
-        The memory returned during acquire_synchronized_begin or acquire_synchronized_continue must remain valid until
-        the last Python reference to that memory is released.
+        Deprecated: use acquire_sequence_end; see is_scan_sequence_supported.
         """
         ...
 
     def acquire_synchronized_cancel(self) -> None:
         """Request to cancel a synchronized acquisition.
 
-        Future calls to acquire_synchronized_continue should have the is_cancelled flag set.
+        Deprecated: use acquire_sequence_cancel; see is_scan_sequence_supported.
         """
         pass
 
     def acquire_sequence_prepare(self, camera_frame_parameters: CameraFrameParameters, count: int, **kwargs: typing.Any) -> None:
-        """Begin sequence acquire.
+        """Prepare sequence acquire.
 
-        The camera device can allocate memory to accommodate the count and begin acquisition immediately.
-
-        The camera device will typically populate the PartialData with the data array (xdata), is_complete set to
-        False, is_canceled set to False, and valid_rows and valid_count set to 0.
-
-        Returns PartialData.
+        The camera device can allocate memory to accommodate the count frames, and arm itself so that acquisition can
+        begin immediately.
         """
         return
 
     def acquire_sequence_begin(self, camera_frame_parameters: CameraFrameParameters, count: int, **kwargs: typing.Any) -> PartialData:
         """Begin sequence acquire.
 
-        The camera device can allocate memory to accommodate the count and begin acquisition immediately.
+        The camera device can allocate memory to accommodate the count frames and begin acquisition immediately.
 
         The camera device will typically populate the PartialData with the data array (xdata), is_complete set to
         False, is_canceled set to False, and valid_rows and valid_count set to 0.
@@ -859,12 +843,8 @@ class CameraDevice3(typing.Protocol):
         The camera device should wait up to update_period seconds for data and populate PartialData with data and
         information about the acquisition.
 
-        The valid_count field of PartialData indicates how many items are valid in xdata. The grab_synchronized method
-        will keep track of the last valid item and copy data from the last valid item to valid_count into the acquisition
-        data and then update last valid item with valid_count.
-
-        The xdata field of PartialData must be filled with the data allocated during acquire_synchronized_begin. The
-        section of data up to valid_rows must remain valid until the last Python reference to xdata is released.
+        The device fills the xdata field of PartialData with the data which it allocates in acquire_sequence_begin, and
+        keeps the frames up to valid_count valid while any Python reference to xdata remains.
 
         Returns PartialData.
         """
@@ -916,8 +896,8 @@ class CameraDevice3(typing.Protocol):
         The camera device should wait up to update_period seconds for data and populate PartialData with data and
         information about the acquisition.
 
-        The xdata field of PartialData must be filled with the data allocated during acquire_synchronized_begin. The
-        section of data up to valid_rows must remain valid until the last Python reference to xdata is released.
+        The device fills the xdata field of PartialData with the data which it allocates in acquire_single_begin, and
+        keeps the section of data up to valid_rows valid while any Python reference to xdata remains.
         """
         partial_data = self.acquire_sequence_continue(update_period=update_period, **kwargs)
         xdata = partial_data.xdata
@@ -1392,7 +1372,7 @@ class PartialData:
 
     The xdata should be the entire data array.
 
-    valid_count gives the number of valid pixels.
+    valid_count gives the number of valid frames, counting in the order the device takes them.
 
     valid_rows is deprecated and does not need to be supplied if valid_count is supplied.
 
@@ -1430,9 +1410,9 @@ class CameraHardwareSource(HardwareSource.HardwareSource, typing.Protocol):
     def acquire_synchronized_end(self) -> None: ...
     def acquire_synchronized_prepare(self, data_shape: DataAndMetadata.ShapeType, **kwargs: typing.Any) -> None: ...
     def acquire_synchronized(self, data_shape: DataAndMetadata.ShapeType, **kwargs: typing.Any) -> typing.Sequence[ImportExportManager.DataElementType]: ...
-    def acquire_sequence_prepare(self, n: int, **kwargs: typing.Any) -> None: ...
+    def acquire_sequence_prepare(self, n: int, *, collection_shape: DataAndMetadata.ShapeType | None = None, **kwargs: typing.Any) -> None: ...
     def acquire_sequence(self, n: int) -> typing.Sequence[ImportExportManager.DataElementType]: ...
-    def acquire_sequence_begin(self, camera_frame_parameters: CameraFrameParameters, count: int, **kwargs: typing.Any) -> PartialData: ...
+    def acquire_sequence_begin(self, camera_frame_parameters: CameraFrameParameters, count: int, *, collection_shape: DataAndMetadata.ShapeType | None = None, **kwargs: typing.Any) -> PartialData: ...
     def acquire_sequence_continue(self, *, update_period: float = 1.0) -> PartialData: ...
     def acquire_sequence_end(self) -> None: ...
     def acquire_sequence_cancel(self) -> None: ...
@@ -1554,6 +1534,11 @@ class CameraHardwareSource3(HardwareSource.ConcreteHardwareSource, CameraHardwar
         self.__record_frame_parameters_changed_event_listener = self.__camera_settings.record_frame_parameters_changed_event.listen(self.__record_frame_parameters_changed)
 
         self._update_period_for_testing: typing.Optional[float] = None
+
+        # whether the sequence in progress uses the device's deprecated acquire_synchronized methods. prepare, begin and
+        # end write it on the thread which runs the sequence. cancel may read it on another thread; reading a bool needs
+        # no lock.
+        self.__is_sequence_synchronized = False
 
         # add optional support for settings. to enable auto settings handling, the camera settings object must define
         # a settings_id property (which can just be the camera id), an apply_settings method which takes a settings
@@ -1928,24 +1913,92 @@ class CameraHardwareSource3(HardwareSource.ConcreteHardwareSource, CameraHardwar
     def get_pixel_angle(self) -> typing.Optional[float]:
         return self.__get_camera_calibrator().get_pixel_angle()
 
-    def acquire_sequence_prepare(self, n: int, **kwargs: typing.Any) -> None:
-        # added this because it turns out it is needed - sequence/sync prepare needs to go before
-        # the scan is started.
-        acquire_sequence_prepare = getattr(self.__camera, "acquire_sequence_prepare", None)
-        if callable(acquire_sequence_prepare):
-            acquire_sequence_prepare(self.get_current_frame_parameters(), n, **kwargs)
+    # whether the device acquires the frames of a scan through its sequence methods, as its optional declaration says.
+    @property
+    def __is_scan_sequence_supported(self) -> bool:
+        return bool(getattr(self.__camera, "is_scan_sequence_supported", False))
 
-    def acquire_sequence_begin(self, camera_frame_parameters: CameraFrameParameters, count: int, **kwargs: typing.Any) -> PartialData:
-        return self.__camera.acquire_sequence_begin(camera_frame_parameters, count, **kwargs)
+    # return the collection shape of a sequence of count frames, (count,) by default. raise ValueError if the shape has
+    # no axes or more than the two collection axes which data can have, or if it doesn't have count frames.
+    @staticmethod
+    def __get_sequence_collection_shape(count: int, collection_shape: DataAndMetadata.ShapeType | None) -> DataAndMetadata.ShapeType:
+        collection_shape = tuple(collection_shape) if collection_shape is not None else (count,)
+        if not 1 <= len(collection_shape) <= 2:
+            raise ValueError(f"The collection shape {collection_shape} does not have one or two axes.")
+        if math.prod(collection_shape) != count:
+            raise ValueError(f"The collection shape {collection_shape} does not have {count} frames.")
+        return collection_shape
+
+    # whether the device acquires the sequence with its deprecated acquire_synchronized methods. it does for a scan,
+    # whose collection shape has two axes, unless it declares is_scan_sequence_supported.
+    def __uses_synchronized_methods(self, collection_shape: DataAndMetadata.ShapeType) -> bool:
+        return len(collection_shape) > 1 and not self.__is_scan_sequence_supported
+
+    def acquire_sequence_prepare(self, n: int, *, collection_shape: DataAndMetadata.ShapeType | None = None, **kwargs: typing.Any) -> None:
+        """Prepare a sequence of n frames, which have the collection shape, (n,) by default.
+
+        Call it before starting the scan of a synchronized acquisition, since the device may arm itself here.
+
+        Raises ValueError if the collection shape does not have one or two axes, or does not have n frames.
+        """
+        collection_shape = self.__get_sequence_collection_shape(n, collection_shape)
+        camera_frame_parameters = self.get_current_frame_parameters()
+        try:
+            self.__is_sequence_synchronized = self.__uses_synchronized_methods(collection_shape)
+            if self.__is_sequence_synchronized:
+                acquire_synchronized_prepare = getattr(self.__camera, "acquire_synchronized_prepare", None)
+                if callable(acquire_synchronized_prepare):
+                    acquire_synchronized_prepare(camera_frame_parameters, collection_shape, **kwargs)
+            else:
+                acquire_sequence_prepare = getattr(self.__camera, "acquire_sequence_prepare", None)
+                if callable(acquire_sequence_prepare):
+                    acquire_sequence_prepare(camera_frame_parameters, n, **kwargs)
+        except BaseException:
+            # a caller doesn't end a sequence which fails to prepare, so a later cancel goes to the sequence methods, as
+            # it does when no sequence is in progress.
+            self.__is_sequence_synchronized = False
+            raise
+
+    def acquire_sequence_begin(self, camera_frame_parameters: CameraFrameParameters, count: int, *, collection_shape: DataAndMetadata.ShapeType | None = None, **kwargs: typing.Any) -> PartialData:
+        """Begin a sequence of count frames, which have the collection shape, (count,) by default.
+
+        Returns the partial data of the sequence. Its data holds the frames flat from a device which acquires a scan
+        through its sequence methods, and as the device returns them otherwise.
+
+        Raises ValueError if the collection shape does not have one or two axes, or does not have count frames.
+        """
+        try:
+            collection_shape = self.__get_sequence_collection_shape(count, collection_shape)
+            self.__is_sequence_synchronized = self.__uses_synchronized_methods(collection_shape)
+            if self.__is_sequence_synchronized:
+                return self.__camera.acquire_synchronized_begin(camera_frame_parameters, collection_shape, **kwargs)
+            return self.__camera.acquire_sequence_begin(camera_frame_parameters, count, **kwargs)
+        except BaseException:
+            # a caller doesn't end a sequence which fails to begin, so a later cancel goes to the sequence methods, as
+            # it does when no sequence is in progress.
+            self.__is_sequence_synchronized = False
+            raise
 
     def acquire_sequence_continue(self, *, update_period: float = 1.0) -> PartialData:
+        update_period = self._update_period_for_testing if self._update_period_for_testing is not None else update_period
+        if self.__is_sequence_synchronized:
+            return self.__camera.acquire_synchronized_continue(update_period=update_period)
         return self.__camera.acquire_sequence_continue(update_period=update_period)
 
     def acquire_sequence_end(self) -> None:
-        self.__camera.acquire_sequence_end()
+        try:
+            if self.__is_sequence_synchronized:
+                self.__camera.acquire_synchronized_end()
+            else:
+                self.__camera.acquire_sequence_end()
+        finally:
+            self.__is_sequence_synchronized = False
 
     def acquire_sequence_cancel(self) -> None:
-        self.__camera.acquire_sequence_cancel()
+        if self.__is_sequence_synchronized:
+            self.__camera.acquire_synchronized_cancel()
+        else:
+            self.__camera.acquire_sequence_cancel()
 
     def get_acquire_sequence_metrics(self, frame_parameters: CameraFrameParameters) -> typing.Mapping[str, typing.Any]:
         get_acquire_sequence_metrics = getattr(self.__camera, "get_acquire_sequence_metrics", None)
@@ -2117,21 +2170,33 @@ def crop_and_calibrate(uncropped_xdata: DataAndMetadata.DataAndMetadata, flyback
                        scan_calibrations: typing.Optional[DataAndMetadata.CalibrationListType],
                        data_calibrations: DataAndMetadata.CalibrationListType,
                        data_intensity_calibration: typing.Optional[Calibration.Calibration],
-                       metadata: DataAndMetadata.MetadataType) -> DataAndMetadata.DataAndMetadata:
+                       metadata: DataAndMetadata.MetadataType,
+                       scan_shape: DataAndMetadata.ShapeType | None = None) -> DataAndMetadata.DataAndMetadata:
     data_shape = uncropped_xdata.data_shape
-    collection_shape = uncropped_xdata.collection_dimension_shape
-    scan_calibrations = scan_calibrations or uncropped_xdata.collection_dimensional_calibrations
     uncropped_data = uncropped_xdata.data
     assert uncropped_data is not None, "Device data was None."
-    if flyback_pixels > 0:
-        data = uncropped_data.reshape(*collection_shape, *data_shape[len(collection_shape):])[:, flyback_pixels:collection_shape[1], :]
+    # data with one navigation axis holds the frames flat, as a device returns them through its sequence methods, and as
+    # some devices return them through their synchronized methods. arrange them in the rows of the scan's shape, which
+    # counts the flyback frames. data with two navigation axes already has its rows.
+    if scan_shape is not None and len(scan_shape) == 2 and len(uncropped_xdata.navigation_dimension_shape) == 1:
+        collection_shape = tuple(scan_shape)
+        datum_shape = tuple(uncropped_xdata.datum_dimension_shape)
+        scan_calibrations = scan_calibrations or [Calibration.Calibration(), Calibration.Calibration()]
+        data_descriptor = DataAndMetadata.DataDescriptor(False, 2, len(datum_shape))
     else:
-        data = uncropped_data.reshape(*collection_shape, *data_shape[len(collection_shape):])
+        collection_shape = tuple(uncropped_xdata.collection_dimension_shape)
+        datum_shape = tuple(data_shape[len(collection_shape):])
+        scan_calibrations = scan_calibrations or uncropped_xdata.collection_dimensional_calibrations
+        data_descriptor = uncropped_xdata.data_descriptor
+    if flyback_pixels > 0:
+        data = uncropped_data.reshape(*collection_shape, *datum_shape)[:, flyback_pixels:collection_shape[1], :]
+    else:
+        data = uncropped_data.reshape(*collection_shape, *datum_shape)
     dimensional_calibrations = tuple(scan_calibrations) + tuple(data_calibrations)
     return DataAndMetadata.new_data_and_metadata(data, data_intensity_calibration,
                                                  dimensional_calibrations,
                                                  dict(metadata), None,
-                                                 uncropped_xdata.data_descriptor, None,
+                                                 data_descriptor, None,
                                                  None)
 
 
@@ -2164,7 +2229,7 @@ class CameraDeviceStreamInterface(typing.Protocol):
 
 
 class CameraDeviceSynchronizedStreamDelegate(CameraDeviceStreamInterface):
-    """An interface using the 'synchronized' style methods of the camera."""
+    """An interface acquiring a camera sequence collected over a scan, cropping the flyback frames from its rows."""
     def __init__(self, camera_hardware_source: CameraHardwareSource, camera_frame_parameters: CameraFrameParameters, flyback_pixels: int = 0, additional_metadata: typing.Optional[DataAndMetadata.MetadataType] = None) -> None:
         self.__camera_hardware_source = camera_hardware_source
         self.__camera_frame_parameters = camera_frame_parameters
@@ -2201,16 +2266,17 @@ class CameraDeviceSynchronizedStreamDelegate(CameraDeviceStreamInterface):
         self.__camera_frame_parameters_original = self.__camera_hardware_source.get_current_frame_parameters()
         self.__camera_hardware_source.set_current_frame_parameters(camera_frame_parameters)
         collection_shape = (stream_args.slice_rect.height, stream_args.slice_rect.width + self.__flyback_pixels)  # includes flyback pixels
-        self.__camera_hardware_source.acquire_synchronized_prepare(collection_shape, index_stack=index_stack)
-        return int(numpy.prod(collection_shape, dtype=numpy.uint64))  # type: ignore
+        count = math.prod(collection_shape)
+        self.__camera_hardware_source.acquire_sequence_prepare(count, collection_shape=collection_shape, index_stack=index_stack)
+        return count
 
     def start_stream(self, stream_args: Acquisition.DataStreamArgs) -> None:
         self.__slice = list(stream_args.slice)
         collection_shape = (stream_args.slice_rect.height, stream_args.slice_rect.width + self.__flyback_pixels)  # includes flyback pixels
-        self.__partial_data_info = self.__camera_hardware_source.acquire_synchronized_begin(self.__camera_frame_parameters, collection_shape)
+        self.__partial_data_info = self.__camera_hardware_source.acquire_sequence_begin(self.__camera_frame_parameters, math.prod(collection_shape), collection_shape=collection_shape)
 
     def finish_stream(self) -> None:
-        self.__camera_hardware_source.acquire_synchronized_end()
+        self.__camera_hardware_source.acquire_sequence_end()
         # restore camera frame parameters.
         assert self.__camera_frame_parameters_original
         self.__camera_hardware_source.set_current_frame_parameters(self.__camera_frame_parameters_original)
@@ -2251,7 +2317,8 @@ class CameraDeviceSynchronizedStreamDelegate(CameraDeviceStreamInterface):
             # note: collection calibrations will be added in the collections stream
             data_calibrations = self.__camera_hardware_source.get_camera_calibrations(self.__camera_frame_parameters)
             data_intensity_calibration = self.__camera_hardware_source.get_camera_intensity_calibration(self.__camera_frame_parameters)
-            cropped_xdata = crop_and_calibrate(uncropped_xdata, self.__flyback_pixels, None, data_calibrations, data_intensity_calibration, metadata)
+            scan_shape = (self.__slice[0].stop - self.__slice[0].start, width + self.__flyback_pixels)
+            cropped_xdata = crop_and_calibrate(uncropped_xdata, self.__flyback_pixels, None, data_calibrations, data_intensity_calibration, metadata, scan_shape)
             # convert the valid count to valid index. valid count includes flyback pixels. valid index does not.
             valid_index = valid_count // (width + self.__flyback_pixels) * width + max(0, valid_count % (width + self.__flyback_pixels) - self.__flyback_pixels)
             return CameraDeviceStreamPartialData(valid_index, is_complete, cropped_xdata)
@@ -2260,7 +2327,7 @@ class CameraDeviceSynchronizedStreamDelegate(CameraDeviceStreamInterface):
     def continue_data(self, partial_data: typing.Optional[CameraDeviceStreamPartialData]) -> None:
         # acquire the next section and continue
         if not partial_data or not partial_data.is_complete:
-            self.__partial_data_info = self.__camera_hardware_source.acquire_synchronized_continue()
+            self.__partial_data_info = self.__camera_hardware_source.acquire_sequence_continue()
         else:
             self.__partial_data_info = typing.cast(typing.Any, None)
 

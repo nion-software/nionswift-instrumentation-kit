@@ -2189,6 +2189,18 @@ class TestCameraControlClass(unittest.TestCase):
     def planned_test_hot_start_acquisition_from_thread_with_custom_parameters_produces_data(self):
         pass
 
+    def test_sequence_with_an_invalid_collection_shape_raises_value_error(self) -> None:
+        with self._test_context() as test_context:
+            camera_hardware_source = test_context.camera_hardware_source
+            camera_frame_parameters = camera_hardware_source.get_current_frame_parameters()
+            # a shape of no axes, a shape of three axes, and a shape which doesn't have the count's frames.
+            for collection_shape, count in (((), 1), ((2, 3, 4), 24), ((2, 3), 5)):
+                with self.subTest(collection_shape=collection_shape, count=count):
+                    with self.assertRaises(ValueError):
+                        camera_hardware_source.acquire_sequence_prepare(count, collection_shape=collection_shape)
+                    with self.assertRaises(ValueError):
+                        camera_hardware_source.acquire_sequence_begin(camera_frame_parameters, count, collection_shape=collection_shape)
+
 
 if __name__ == '__main__':
     unittest.main()
