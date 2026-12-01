@@ -12,9 +12,9 @@ The time/space usage is calculated based on the acquisition method and the devic
 changed parameters and fires an event when the time/space usage changes. The acquisition method listens to the device
 time/space usage changed event and its own parameters, and then calculates its own time/space usage based on the
 device time/space usage, and then fires its event. The UI watches for the acquisition method time/space usage changed
-event and updates the UI accordingly. The acquisition method must be able to ask the device for its time/space usage
-based on exposure time since the acquisition method may modify the low level exposure time as it implements its
-method."""
+event and asks its backend for the time/space usage, which the data stream backend takes from the acquisition method.
+The acquisition method must be able to ask the device for its time/space usage based on exposure time since the
+acquisition method may modify the low level exposure time as it implements its method."""
 
 from __future__ import annotations
 
@@ -313,8 +313,8 @@ class AcquisitionMethodComponentHandler(ComponentHandler):
 
     Also, define a time/space usage event that can be used to notify the UI of changes in the time/space usage.
 
-    Track the device component, listen to its time space usage changed event, and fire the time space usage event
-    for this object when it changes.
+    Listen to the device component's time space usage changed event, and fire the time space usage event for this
+    object when it changes.
 
     Define a _fire_time_space_usage_changed_event that can be fired by subclasses when they detect a change in
     time/space usage.
@@ -326,15 +326,12 @@ class AcquisitionMethodComponentHandler(ComponentHandler):
 
     def __init__(self, display_name: str, configuration: Schema.Entity) -> None:
         super().__init__(display_name)
-        self.__device_component: AcquisitionDeviceComponentHandler | None = None
         self.__time_space_usage_changed_event_listener: Event.EventListener | None = None
         self.time_space_usage_changed_event = Event.Event()
 
     def set_device_component(self, device_component: AcquisitionDeviceComponentHandler | None) -> None:
-        # set the device component for this acquisition method. called by TimeSpaceUsageStream, which tracks the
-        # method/device required for time/space usage. this is needed because the acquisition method may use the
-        # device to know the unit of time/space usage being rolled into the time/space usage for the method.
-        self.__device_component = device_component
+        # listen to the device component's time space usage changed event, and relay it as this component's event.
+        # called by TimeSpaceUsageStream, which tracks the method/device required for time/space usage.
         if device_component:
             self.__time_space_usage_changed_event_listener = device_component.time_space_usage_changed_event.listen(weak_partial(AcquisitionMethodComponentHandler.__time_space_usage_changed, self))
             self.time_space_usage_changed_event.fire()
@@ -345,13 +342,6 @@ class AcquisitionMethodComponentHandler(ComponentHandler):
     def __time_space_usage_changed(self) -> None:
         # when the device's time space usage changes, fire the same event from this handler.
         self.time_space_usage_changed_event.fire()
-
-    def get_time_space_usage(self) -> TimeSpaceUsage:
-        device_component = self.__device_component
-        if device_component:
-            return self._get_time_space_usage(device_component)
-        else:
-            return TimeSpaceUsage(None, None)
 
     def _fire_time_space_usage_changed_event(self) -> None:
         self.time_space_usage_changed_event.fire()
@@ -2127,18 +2117,22 @@ class StreamStreamer(Stream.ValueStream[T], typing.Generic[T]):
 
 
 class TimeSpaceUsageStream(Stream.ValueStream[TimeSpaceUsage]):
-    """A time/space usage stream based on the method and device components.
+    """A stream of the time/space usage which the backend estimates for the method and device components.
 
     When the selected method or device component changes, this object informs the method component of the new device
-    so it can get the unit time/space usage from the device and use it in its own time/space usage calculation. It
-    also listens for the method to fire time space usage changed events, updating the value of this stream when that
-    happens.
+    so that the method component fires its time space usage changed event when the device's time/space usage changes.
+    It also listens for the method to fire time space usage changed events, updating the value of this stream from the
+    backend when that happens.
     """
 
-    def __init__(self, method_component_stream: Stream.AbstractStream[AcquisitionMethodComponentHandler], device_component_stream: Stream.AbstractStream[AcquisitionDeviceComponentHandler]) -> None:
+    def __init__(self,
+                 method_component_stream: Stream.AbstractStream[AcquisitionMethodComponentHandler],
+                 device_component_stream: Stream.AbstractStream[AcquisitionDeviceComponentHandler],
+                 backend: AcquisitionBackend) -> None:
         super().__init__()
         self.__method_component_stream = method_component_stream
         self.__device_component_stream = device_component_stream
+        self.__backend = backend
         self.__method_component_stream_listener = method_component_stream.value_stream.listen(weak_partial(TimeSpaceUsageStream.__method_component_changed, self))
         self.__device_component_stream_listener = device_component_stream.value_stream.listen(weak_partial(TimeSpaceUsageStream.__device_component_changed, self))
         self.__time_space_usage_changed_event_listener: Event.EventListener | None = None
@@ -2155,13 +2149,14 @@ class TimeSpaceUsageStream(Stream.ValueStream[TimeSpaceUsage]):
         if method_component:
             method_component.set_device_component(self.__device_component_stream.value)
             self.__time_space_usage_changed_event_listener = method_component.time_space_usage_changed_event.listen(weak_partial(TimeSpaceUsageStream.__time_space_usage_changed, self, method_component))
-            self.value = method_component.get_time_space_usage()
+            self.__time_space_usage_changed(method_component)
         else:
             self.__time_space_usage_changed_event_listener = None
             self.value = TimeSpaceUsage(None, None)
 
     def __time_space_usage_changed(self, method_component: AcquisitionMethodComponentHandler) -> None:
-        self.value = method_component.get_time_space_usage()
+        device_component = self.__device_component_stream.value
+        self.value = self.__backend.get_time_space_usage(device_component, method_component) if device_component else TimeSpaceUsage(None, None)
 
 
 class BytesToStringConverter(Converter.ConverterLike[float, str]):
@@ -2238,13 +2233,143 @@ class DataChannelProvider(Acquisition.DataChannelProviderLike):
         return data_item_data_channel
 
 
+class PanelAcquisition(typing.Protocol):
+    """One acquisition which a backend started, running or finished.
+
+    The acquisition runs to its end whether or not its caller keeps it. Its data items are live while it runs, and are no
+    longer live once it has ended and its caller has released it.
+    """
+
+    @property
+    def is_error(self) -> bool:
+        """Return whether the acquisition failed."""
+        ...
+
+    @property
+    def data_item_map(self) -> typing.Mapping[Acquisition.Channel, DataItem.DataItem]:
+        """Return the data item which the acquisition writes for each of its channels."""
+        ...
+
+    def abort(self) -> None:
+        """Abort the acquisition, which ends once its devices stop."""
+        ...
+
+
+class AcquisitionBackend(typing.Protocol):
+    """Runs the acquisition which the panel's device and method components describe, and estimates its time and space."""
+
+    def get_time_space_usage(self, device_component: AcquisitionDeviceComponentHandler, method_component: AcquisitionMethodComponentHandler) -> TimeSpaceUsage:
+        """Return the time in seconds and the size in bytes of the acquisition which the device and method components describe.
+
+        Either is None when the backend can't estimate it, such as when the device isn't available. The panel calls this
+        when its selected components change, and each time the method component fires its time space usage changed
+        event, on the thread which fires it, which isn't always the main thread.
+        """
+        ...
+
+    def start_acquisition(self,
+                          device_component: AcquisitionDeviceComponentHandler,
+                          method_component: AcquisitionMethodComponentHandler,
+                          progress_value_model: Model.PropertyModel[int],
+                          is_acquiring_model: Model.PropertyModel[bool],
+                          finished_callback_fn: typing.Callable[[], None],
+                          error_handler: typing.Callable[[Exception], None] | None) -> PanelAcquisition:
+        """Start the acquisition and return it.
+
+        The acquisition sets the progress value model and the is acquiring model as it runs, and calls the finished
+        callback once it ends, whether it completes, is aborted, or fails. The is acquiring model is already true when
+        this method returns. A failure goes to the error handler. An error while building or starting the acquisition is
+        raised from this method, and the finished callback isn't called.
+
+        The acquisition stops a playing view of its devices before it starts, and restarts that view once it ends.
+
+        The acquisition sets both models on the main thread. The finished callback runs on the main thread after this
+        method returns, and the error handler may run on any thread, such as the acquisition's own. The acquisition creates
+        its data items after this method returns.
+        """
+        ...
+
+
+class DataStreamPanelAcquisition(PanelAcquisition):
+    """An acquisition which runs as a data stream, and the data items which it writes."""
+
+    def __init__(self, acquisition: Acquisition.Acquisition, data_channel_provider: DataChannelProvider) -> None:
+        self.__acquisition = acquisition
+        self.__data_channel_provider = data_channel_provider
+
+    @property
+    def is_finished(self) -> bool:
+        return self.__acquisition.is_finished
+
+    @property
+    def is_error(self) -> bool:
+        return self.__acquisition.is_error
+
+    @property
+    def data_item_map(self) -> typing.Mapping[Acquisition.Channel, DataItem.DataItem]:
+        return self.__data_channel_provider._data_item_map
+
+    def abort(self) -> None:
+        self.__acquisition.abort_acquire()
+
+
+class DataStreamAcquisitionBackend(AcquisitionBackend):
+    """Runs the panel's acquisitions as data streams which the device and method components build."""
+
+    def __init__(self, document_controller: DocumentController.DocumentController) -> None:
+        self.__document_controller = document_controller
+
+    def get_time_space_usage(self, device_component: AcquisitionDeviceComponentHandler, method_component: AcquisitionMethodComponentHandler) -> TimeSpaceUsage:
+        # the method component builds its estimate on that of the device component.
+        return method_component._get_time_space_usage(device_component)
+
+    def start_acquisition(self,
+                          device_component: AcquisitionDeviceComponentHandler,
+                          method_component: AcquisitionMethodComponentHandler,
+                          progress_value_model: Model.PropertyModel[int],
+                          is_acquiring_model: Model.PropertyModel[bool],
+                          finished_callback_fn: typing.Callable[[], None],
+                          error_handler: typing.Callable[[Exception], None] | None) -> PanelAcquisition:
+        # starting acquisition means building the device data stream using the acquisition device component and
+        # then wrapping the device data stream using the acquisition method component.
+
+        document_controller = self.__document_controller
+
+        data_channel_provider = DataChannelProvider(document_controller)
+
+        stem_device_controller = STEMController.STEMDeviceController()
+
+        device_map = dict[str, STEMController.DeviceController]()
+        device_map["stem"] = stem_device_controller
+
+        acquisition_device = device_component.build_acquisition_device()
+        device_data_stream = acquisition_device.build_acquisition_device_data_stream(device_map)
+        data_stream = method_component.build_acquisition_method().wrap_acquisition_device_data_stream(device_data_stream, device_map)
+        drift_tracker = acquisition_device.drift_tracker
+        drift_logger = DriftTracker.DriftLogger(document_controller.document_model, drift_tracker, document_controller.event_loop) if drift_tracker else None
+
+        acquisition = Acquisition.start_acquire(data_stream,
+                                                data_stream.title or _("Acquire"),
+                                                data_stream.channel_names,
+                                                data_channel_provider,
+                                                drift_logger,
+                                                progress_value_model,
+                                                is_acquiring_model,
+                                                document_controller.event_loop,
+                                                finished_callback_fn,
+                                                error_handler=error_handler)
+
+        return DataStreamPanelAcquisition(acquisition, data_channel_provider)
+
+
 class AcquisitionController(Declarative.Handler):
     """The acquisition controller is the top level declarative component handler for the acquisition panel UI.
 
     The acquisition controller allows the user to select an acquisition method (such as basic, sequence, serial, etc.)
     and an acquisition device (synchronized scan/camera, scan, camera, etc.).
 
-    It also implements the basic acquisition start button, progress bar, drift logger (optional), and data display.
+    It also implements the basic acquisition start button and progress bar, and runs each acquisition through its
+    backend, which estimates the acquisition's time and space, builds it, logs drift (optional), and displays the data.
     """
 
     def __init__(self, document_controller: DocumentController.DocumentController, acquisition_configuration: AcquisitionConfiguration, acquisition_preferences: Observable.Observable) -> None:
@@ -2351,8 +2476,11 @@ class AcquisitionController(Declarative.Handler):
 
         self.button_enabled_model = Model.StreamValueModel(StreamStreamer[bool](Stream.MapStream[AcquisitionDeviceComponentHandler, Stream.AbstractStream[bool]](self.__device_component_stream, get_acquire_valid_value_stream)))
 
-        # create the stream of time/space usage with method/device component streams as inputs.
-        time_space_usage_stream = TimeSpaceUsageStream(self.__method_component_stream, self.__device_component_stream)
+        # the backend which estimates and runs the acquisitions.
+        self.__backend: AcquisitionBackend = DataStreamAcquisitionBackend(document_controller)
+
+        # create the stream of time/space usage with method/device component streams and the backend as inputs.
+        time_space_usage_stream = TimeSpaceUsageStream(self.__method_component_stream, self.__device_component_stream, self.__backend)
 
         # break out the time and space for use in the UI.
         self.time_usage_model = Model.StreamValueModel[float](Stream.MapStream(time_space_usage_stream, operator.attrgetter("time")))
@@ -2360,7 +2488,7 @@ class AcquisitionController(Declarative.Handler):
 
         # define a progress task and acquisition. these are ephemeral and get closed after use in _acquire_data_stream.
         self.__progress_task: typing.Optional[asyncio.Task[None]] = None
-        self.__acquisition: typing.Optional[Acquisition.Acquisition] = None
+        self.__acquisition: PanelAcquisition | None = None
 
         self.bytes_converter = BytesToStringConverter()
         self.time_converter = TimeToStringConverter()
@@ -2418,7 +2546,7 @@ class AcquisitionController(Declarative.Handler):
 
     # the acquisition which the panel holds, for testing.
     @property
-    def _acquisition(self) -> Acquisition.Acquisition | None:
+    def _acquisition(self) -> PanelAcquisition | None:
         return self.__acquisition
 
     @property
@@ -2463,7 +2591,7 @@ class AcquisitionController(Declarative.Handler):
         # handle acquire button, which can either start or stop acquisition. the acquisition thread finishes before its
         # finished callback releases the acquisition on the event loop, so a press until then aborts.
         if self.__acquisition:
-            self.__acquisition.abort_acquire()
+            self.__acquisition.abort()
         else:
             device_component = self.__device_component_stream.value
             assert device_component
@@ -2474,41 +2602,19 @@ class AcquisitionController(Declarative.Handler):
             def handle_acquire_finished() -> None:
                 self.__acquisition = None
 
-            self.__acquisition = self.start_acquisition(device_component, method_component, DataChannelProvider(self.document_controller), handle_acquire_finished, None)
+            self.__acquisition = self.start_acquisition(device_component, method_component, handle_acquire_finished, None)
 
     def start_acquisition(self,
                           device_component: AcquisitionDeviceComponentHandler,
                           method_component: AcquisitionMethodComponentHandler,
-                          data_channel_provider: Acquisition.DataChannelProviderLike,
                           finished_callback_fn: typing.Callable[[], None],
-                          error_handler: typing.Callable[[Exception], None] | None) -> Acquisition.Acquisition:
-        # starting acquisition means building the device data stream using the acquisition device component and
-        # then wrapping the device data stream using the acquisition method component.
-
-        stem_device_controller = STEMController.STEMDeviceController()
-
-        device_map: typing.Dict[str, STEMController.DeviceController] = dict()
-        device_map["stem"] = stem_device_controller
-
-        acquisition_device = device_component.build_acquisition_device()
-        device_data_stream = acquisition_device.build_acquisition_device_data_stream(device_map)
-        data_stream = method_component.build_acquisition_method().wrap_acquisition_device_data_stream(device_data_stream, device_map)
-        drift_tracker = acquisition_device.drift_tracker
-        drift_logger = DriftTracker.DriftLogger(self.document_controller.document_model, drift_tracker, self.document_controller.event_loop) if drift_tracker else None
-
+                          error_handler: typing.Callable[[Exception], None] | None) -> PanelAcquisition:
+        """Start the acquisition which the device and method components describe, and return it."""
+        acquisition = self.__backend.start_acquisition(device_component, method_component, self.progress_value_model, self.is_acquiring_model, finished_callback_fn, error_handler)
+        # begin the acquisition in the session only once the backend has started it, so that a build or a start which
+        # fails doesn't advance the acquisition index. the data items take the index when they are created, which is later.
         Acquisition.session_manager.begin_acquisition(self.document_controller.document_model)
-
-        return Acquisition.start_acquire(data_stream,
-                                         data_stream.title or _("Acquire"),
-                                         data_stream.channel_names,
-                                         data_channel_provider,
-                                         drift_logger,
-                                         self.progress_value_model,
-                                         self.is_acquiring_model,
-                                         self.document_controller.event_loop,
-                                         finished_callback_fn,
-                                         error_handler=error_handler)
-
+        return acquisition
 
     def create_handler(self, component_id: str, container: typing.Any = None, item: typing.Any = None, **kwargs: typing.Any) -> typing.Optional[Declarative.HandlerLike]:
         # this is called to construct contained declarative component handlers within this handler.
@@ -2524,30 +2630,24 @@ class AcquisitionController(Declarative.Handler):
         method_component = self.__acquisition_method_component.current_item
         assert method_component
 
-        data_channel_provider = DataChannelProvider(self.document_controller)
-
         is_finished = False
 
         def handle_acquire_finished() -> None:
             nonlocal is_finished
             is_finished = True
 
-        self.__acquisition = self.start_acquisition(device_component, method_component, data_channel_provider, handle_acquire_finished, None)
+        acquisition = self.start_acquisition(device_component, method_component, handle_acquire_finished, None)
+        self.__acquisition = acquisition
 
-        # wait for the acquisition to finish. use this technique instead of looking at the acquisition.is_finished
-        # since it may set slightly earlier.
+        # wait for the acquisition to finish.
         while not is_finished:
             await asyncio.sleep(0.1)
 
         await asyncio.sleep(0.1)  # give the acquisition a chance to cleanup
 
-        success = not self.__acquisition.is_error
+        acquire_result = _AcquireResult(not acquisition.is_error, dict(acquisition.data_item_map))
 
-        acquire_result = _AcquireResult(success, data_channel_provider._data_item_map)
-
-        self.__acquisition = typing.cast(typing.Any, None)
-
-        data_channel_provider = typing.cast(typing.Any, None)  # release the reference to the data channel provider so it garbage collects
+        self.__acquisition = None
 
         return acquire_result
 

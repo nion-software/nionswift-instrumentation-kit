@@ -1254,7 +1254,7 @@ class TestCameraControlClass(unittest.TestCase):
                 with contextlib.closing(h):
                     h2 = AcquisitionPanel.SequenceAcquisitionMethodComponentHandler(c2, acquisition_preferences)
                     with contextlib.closing(h2):
-                        ac.start_acquisition(h, h2, AcquisitionPanel.DataChannelProvider(document_controller), lambda: None, None)
+                        ac.start_acquisition(h, h2, lambda: None, None)
                         start_time = time.time()
                         while ac.is_acquiring_model.value:
                             document_controller.periodic()
@@ -1587,7 +1587,7 @@ class TestCameraControlClass(unittest.TestCase):
             acquisition_preferences = AcquisitionPreferences.AcquisitionPreferences(ApplicationDataInMemory())
             ac = AcquisitionPanel.AcquisitionController(document_controller, acquisition_configuration, acquisition_preferences)
             with contextlib.closing(ac):
-                ac.start_acquisition(DeviceComponent(), MethodComponent(), AcquisitionPanel.DataChannelProvider(document_controller), lambda: None, None)
+                ac.start_acquisition(DeviceComponent(), MethodComponent(), lambda: None, None)
                 start_time = time.time()
                 while ac.is_acquiring_model.value:
                     document_controller.periodic()
@@ -1624,7 +1624,7 @@ class TestCameraControlClass(unittest.TestCase):
             acquisition_preferences = AcquisitionPreferences.AcquisitionPreferences(ApplicationDataInMemory())
             ac = AcquisitionPanel.AcquisitionController(document_controller, acquisition_configuration, acquisition_preferences)
             with contextlib.closing(ac):
-                ac.start_acquisition(DeviceComponent(), MethodComponent(), AcquisitionPanel.DataChannelProvider(document_controller), lambda: None, None)
+                ac.start_acquisition(DeviceComponent(), MethodComponent(), lambda: None, None)
                 start_time = time.time()
                 while ac.is_acquiring_model.value:
                     document_controller.periodic()
@@ -1667,7 +1667,7 @@ class TestCameraControlClass(unittest.TestCase):
             acquisition_preferences = AcquisitionPreferences.AcquisitionPreferences(ApplicationDataInMemory())
             ac = AcquisitionPanel.AcquisitionController(document_controller, acquisition_configuration, acquisition_preferences)
             with contextlib.closing(ac):
-                ac.start_acquisition(DeviceComponent(), MethodComponent(), AcquisitionPanel.DataChannelProvider(document_controller), lambda: None, None)
+                ac.start_acquisition(DeviceComponent(), MethodComponent(), lambda: None, None)
                 start_time = time.time()
                 while ac.is_acquiring_model.value:
                     document_controller.periodic()
