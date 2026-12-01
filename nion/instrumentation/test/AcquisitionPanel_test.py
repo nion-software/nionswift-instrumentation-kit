@@ -3,13 +3,20 @@ import time
 import typing
 import unittest
 
+import numpy
+
+from nion.data import Calibration
+from nion.data import DataAndMetadata
 from nion.device_kit import CameraDevice
+from nion.instrumentation import Acquisition
 from nion.instrumentation import AcquisitionPreferences
+from nion.instrumentation import camera_base
 from nion.instrumentation import HardwareSource
 from nion.instrumentation import stem_controller
 from nion.instrumentation.test import AcquisitionTestContext
 from nion.instrumentation.test import AcquisitionTestContextConfiguration
 from nion.swift import Application
+from nion.swift import DocumentController
 from nion.swift.model import ApplicationData
 from nion.swift.model import Schema
 from nion.swift.test import TestContext
@@ -55,6 +62,81 @@ class NoCameraAcquisitionTestContextConfiguration(AcquisitionTestContextConfigur
         if not self.__are_cameras_registered:
             self.ronchigram_camera_device.close()
             self.eels_camera_device.close()
+
+
+# a test configuration whose ronchigram or EELS camera is a frame index camera of the given class.
+class FrameIndexAcquisitionTestContextConfiguration(AcquisitionTestContextConfiguration.AcquisitionTestContextConfiguration):
+
+    def __init__(self, *, is_eels: bool, camera_class: type[AcquisitionTestContextConfiguration.FrameIndexCamera]) -> None:
+        super().__init__()
+        if is_eels:
+            self.eels_camera_device.close()
+            self.frame_index_camera = camera_class(self.eels_camera_device_id, self.instrument, camera_type="eels")
+            self.eels_camera_device = self.frame_index_camera
+        else:
+            self.ronchigram_camera_device.close()
+            self.frame_index_camera = camera_class(self.ronchigram_camera_device_id, self.instrument)
+            self.ronchigram_camera_device = self.frame_index_camera
+
+
+# a frame index camera whose sequence begin fails, as a camera which fails to arm does.
+class FailingSequenceBeginFrameIndexCamera(AcquisitionTestContextConfiguration.FrameIndexCamera):
+
+    def acquire_sequence_begin(self, camera_frame_parameters: camera_base.CameraFrameParameters, count: int, **kwargs: typing.Any) -> camera_base.PartialData:
+        raise RuntimeError("The camera failed to begin.")
+
+
+# return an acquisition controller with a camera sequence of four frames of the camera channel and exposure, selected the
+# way the test dialog selects it. a test presses the Acquire button by calling handle_button, which doesn't use its widget.
+def make_camera_sequence_controller(document_controller: DocumentController.DocumentController, camera_hardware_source: camera_base.CameraHardwareSource,
+                                    camera_channel_id: str, *, exposure: float = 0.005) -> AcquisitionPanel.AcquisitionController:
+    acquisition_configuration = AcquisitionPanel.AcquisitionConfiguration(ApplicationData.ApplicationData())
+    acquisition_preferences = AcquisitionPreferences.AcquisitionPreferences(ApplicationData.ApplicationData())
+    acquisition_controller = AcquisitionPanel.AcquisitionController(document_controller, acquisition_configuration, acquisition_preferences)
+    acquisition_controller._device_component_id = "camera"
+    acquisition_controller._method_component_id = "sequence-acquire"
+    camera_component = typing.cast(AcquisitionPanel.CameraAcquisitionDeviceComponentHandler, acquisition_controller._get_device_component_handler("camera"))
+    camera_component._set_camera_hardware_source(camera_hardware_source.hardware_source_id, camera_channel_id, exposure)
+    AcquisitionPanel.find_component(acquisition_configuration, "acquisition_method_components", "acquisition_method_component_sequence_acquire").count = 4
+    return acquisition_controller
+
+
+# run the document controller's periodic until the condition holds, and return whether it held within the timeout.
+def run_periodic_until(document_controller: DocumentController.DocumentController, condition: typing.Callable[[], bool], timeout: float = 30.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while not condition():
+        if time.monotonic() > deadline:
+            return False
+        document_controller.periodic()
+        time.sleep(0.005)
+    return True
+
+
+# an acquisition controller in a widget, as the panel makes it, with the given device and method components selected the
+# way the test dialog selects them, together with its configuration. the widget makes the handlers of the series and
+# tableau controls, through which a change of a control's values reaches the estimate. the preferences offer defocus as
+# a 1D control and the stage position as a 2D control.
+@contextlib.contextmanager
+def acquisition_controller_in_widget(document_controller: DocumentController.DocumentController, device_component_id: str, method_component_id: str
+                                     ) -> typing.Iterator[tuple[AcquisitionPanel.AcquisitionController, AcquisitionPanel.AcquisitionConfiguration]]:
+    acquisition_configuration = AcquisitionPanel.AcquisitionConfiguration(ApplicationData.ApplicationData())
+    acquisition_preferences = AcquisitionPreferences.AcquisitionPreferences(ApplicationData.ApplicationData())
+    for control_id, device_control_id in (("defocus", "C10"), ("stage_position", "stage_position_m")):
+        control_customization = AcquisitionPreferences.ControlCustomizationSchema.create(None, {"control_id": control_id, "device_control_id": device_control_id, "delay": 0.0})
+        acquisition_preferences._append_item("control_customizations", control_customization)
+    acquisition_controller = AcquisitionPanel.AcquisitionController(document_controller, acquisition_configuration, acquisition_preferences)
+    # the widget closes the acquisition controller when it closes.
+    widget = Declarative.DeclarativeWidget(document_controller.ui, document_controller.event_loop, acquisition_controller)
+    with contextlib.closing(widget):
+        acquisition_controller._device_component_id = device_component_id
+        acquisition_controller._method_component_id = method_component_id
+        yield acquisition_controller, acquisition_configuration
+
+
+# return the control values of the control in the control values list of the method component's configuration.
+def find_control_values(acquisition_configuration: AcquisitionPanel.AcquisitionConfiguration, method_component_entity_id: str, control_values_list_key: str, control_id: str) -> Schema.Entity:
+    method_component_entity = AcquisitionPanel.find_component(acquisition_configuration, "acquisition_method_components", method_component_entity_id)
+    return next(control_values for control_values in method_component_entity._get_array_items(control_values_list_key) if control_values.control_id == control_id)
 
 
 class TestCameraControlClass(unittest.TestCase):
@@ -294,3 +376,262 @@ class TestCameraControlClass(unittest.TestCase):
                 scan_specifier_value_stream.remove_ref()
                 scan_hardware_source_stream.remove_ref()
                 camera_hardware_source_stream.remove_ref()
+
+    # return a test context whose ronchigram or EELS camera is a frame index camera of the given class, and the camera.
+    # the panel takes its binning from the camera's current frame parameters, so they bin by 1; their exposure of 20 ms
+    # differs from the panel's.
+    def __frame_index_test_context(self, *,
+                                   is_eels: bool = False,
+                                   camera_class: type[AcquisitionTestContextConfiguration.FrameIndexCamera] = AcquisitionTestContextConfiguration.FrameIndexCamera
+                                   ) -> tuple[AcquisitionTestContext.AcquisitionTestContext, AcquisitionTestContextConfiguration.FrameIndexCamera]:
+        configuration = FrameIndexAcquisitionTestContextConfiguration(is_eels=is_eels, camera_class=camera_class)
+        test_context = AcquisitionTestContext.test_context(configuration, is_eels=is_eels)
+        camera_frame_parameters = test_context.camera_hardware_source.get_current_frame_parameters()
+        camera_frame_parameters.binning = 1
+        camera_frame_parameters.exposure_ms = 20
+        test_context.camera_hardware_source.set_current_frame_parameters(camera_frame_parameters)
+        return test_context, configuration.frame_index_camera
+
+    def test_camera_sequence_puts_each_frame_at_its_index(self) -> None:
+        frame_indexes = numpy.arange(4)
+        cases = (
+            ("ronchigram", False, numpy.broadcast_to(frame_indexes[:, numpy.newaxis, numpy.newaxis], (4, 3, 11)), DataAndMetadata.DataDescriptor(True, 0, 2),
+             [Calibration.Calibration(), Calibration.Calibration(scale=1.0, units="rad"), Calibration.Calibration(scale=1.0, units="rad")]),
+            # each spectrum is the sum of the three rows of its frame.
+            ("eels_spectrum", True, numpy.broadcast_to(3 * frame_indexes[:, numpy.newaxis], (4, 11)), DataAndMetadata.DataDescriptor(True, 0, 1),
+             [Calibration.Calibration(), Calibration.Calibration(scale=1.0, units="eV")]),
+            ("eels_image", True, numpy.broadcast_to(frame_indexes[:, numpy.newaxis, numpy.newaxis], (4, 3, 11)), DataAndMetadata.DataDescriptor(True, 0, 2),
+             [Calibration.Calibration(), Calibration.Calibration(), Calibration.Calibration(scale=1.0, units="eV")]),
+        )
+        for camera_channel_id, is_eels, expected_data, expected_data_descriptor, expected_dimensional_calibrations in cases:
+            with self.subTest(camera_channel_id=camera_channel_id):
+                test_context, camera = self.__frame_index_test_context(is_eels=is_eels)
+                with test_context:
+                    document_controller = test_context.document_controller
+                    with contextlib.closing(make_camera_sequence_controller(document_controller, test_context.camera_hardware_source, camera_channel_id)) as acquisition_controller:
+                        acquisition_controller.handle_button(typing.cast(typing.Any, None))
+                        self.assertTrue(run_periodic_until(document_controller, lambda: not acquisition_controller.is_acquiring_model.value), "the sequence didn't finish")
+                        self.assertEqual(1, len(test_context.document_model.data_items))
+                        xdata = test_context.document_model.data_items[0].xdata
+                        assert xdata
+                        self.assertEqual(expected_data_descriptor, xdata.data_descriptor)
+                        self.assertEqual(numpy.float32, xdata.data_dtype)
+                        self.assertTrue(numpy.array_equal(expected_data, xdata._data_ex), "a frame of the sequence is wrong or missing")
+                        self.assertEqual(Calibration.Calibration(units="counts"), xdata.intensity_calibration)
+                        self.assertEqual(expected_dimensional_calibrations, list(xdata.dimensional_calibrations))
+
+    def test_camera_sequence_numbers_each_acquisition(self) -> None:
+        for camera_channel_id, is_eels, signal_name in (("ronchigram", False, "Ronchigram"), ("eels_spectrum", True, "EELS"), ("eels_image", True, "EELS Image")):
+            with self.subTest(camera_channel_id=camera_channel_id):
+                test_context, camera = self.__frame_index_test_context(is_eels=is_eels)
+                with test_context:
+                    document_controller = test_context.document_controller
+                    with contextlib.closing(make_camera_sequence_controller(document_controller, test_context.camera_hardware_source, camera_channel_id)) as acquisition_controller:
+                        for acquisition_index in (1, 2):
+                            acquisition_controller.handle_button(typing.cast(typing.Any, None))
+                            self.assertTrue(run_periodic_until(document_controller, lambda: not acquisition_controller.is_acquiring_model.value), "the sequence didn't finish")
+                            data_item = test_context.document_model.data_items[-1]
+                            self.assertEqual(f"Sequence {signal_name} {acquisition_index}", data_item.title)
+                            self.assertEqual(acquisition_index, data_item.session_metadata["project_acquisition_index"])
+
+    def test_camera_sequence_has_the_camera_and_instrument_metadata(self) -> None:
+        test_context, camera = self.__frame_index_test_context(is_eels=True)
+        with test_context:
+            document_controller = test_context.document_controller
+            with contextlib.closing(make_camera_sequence_controller(document_controller, test_context.camera_hardware_source, "eels_spectrum")) as acquisition_controller:
+                acquisition_controller.handle_button(typing.cast(typing.Any, None))
+                self.assertTrue(run_periodic_until(document_controller, lambda: not acquisition_controller.is_acquiring_model.value), "the sequence didn't finish")
+                metadata = test_context.document_model.data_items[0].metadata
+                # the sequence acquires with the panel's exposure of 5 ms, which differs from the camera's current exposure.
+                self.assertEqual(0.005, metadata["hardware_source"]["exposure"])
+                self.assertEqual(test_context.instrument.counts_per_electron, metadata["hardware_source"]["counts_per_electron"])
+                self.assertEqual(test_context.instrument.GetVal("EHT"), metadata["instrument"]["high_tension"])
+
+    def test_camera_sequence_leaves_the_current_camera_frame_parameters(self) -> None:
+        test_context, camera = self.__frame_index_test_context(is_eels=True)
+        with test_context:
+            document_controller = test_context.document_controller
+            camera_frame_parameters = test_context.camera_hardware_source.get_current_frame_parameters()
+            with contextlib.closing(make_camera_sequence_controller(document_controller, test_context.camera_hardware_source, "eels_spectrum")) as acquisition_controller:
+                acquisition_controller.handle_button(typing.cast(typing.Any, None))
+                self.assertTrue(run_periodic_until(document_controller, lambda: not acquisition_controller.is_acquiring_model.value), "the sequence didn't finish")
+            self.assertEqual(camera_frame_parameters.as_dict(), test_context.camera_hardware_source.get_current_frame_parameters().as_dict(), "the sequence changed the camera's settings")
+
+    def test_camera_sequence_restarts_a_playing_camera_view(self) -> None:
+        test_context, camera = self.__frame_index_test_context()
+        with test_context:
+            document_controller = test_context.document_controller
+            camera_hardware_source = test_context.camera_hardware_source
+            camera_hardware_source.start_playing(sync_timeout=3.0)
+            try:
+                with contextlib.closing(make_camera_sequence_controller(document_controller, camera_hardware_source, "ronchigram")) as acquisition_controller:
+                    acquisition_controller.handle_button(typing.cast(typing.Any, None))
+                    self.assertFalse(camera_hardware_source.is_playing, "the camera view kept playing during the sequence")
+                    self.assertTrue(run_periodic_until(document_controller, lambda: not acquisition_controller.is_acquiring_model.value), "the sequence didn't finish")
+                self.assertTrue(camera_hardware_source.is_playing, "the camera view didn't restart after the sequence")
+            finally:
+                camera_hardware_source.stop_playing(sync_timeout=3.0)
+
+    def test_camera_sequence_failure_is_reported(self) -> None:
+        test_context, camera = self.__frame_index_test_context(camera_class=FailingSequenceBeginFrameIndexCamera)
+        with test_context:
+            document_controller = test_context.document_controller
+            with contextlib.closing(make_camera_sequence_controller(document_controller, test_context.camera_hardware_source, "ronchigram")) as acquisition_controller:
+                acquire_task = document_controller.event_loop.create_task(acquisition_controller._acquire())
+                self.assertTrue(run_periodic_until(document_controller, acquire_task.done), "the acquisition didn't finish")
+                self.assertFalse(acquire_task.result().success)
+
+    def test_camera_sequence_result_is_live_while_acquiring(self) -> None:
+        test_context, camera = self.__frame_index_test_context()
+        with test_context:
+            document_controller = test_context.document_controller
+            simulator = camera.frame_index_simulator
+            # the camera delivers each frame separately, and pauses before the third of four frames.
+            test_context.camera_hardware_source._update_period_for_testing = 0.001
+            simulator.pause_frame_index = 2
+            with contextlib.closing(make_camera_sequence_controller(document_controller, test_context.camera_hardware_source, "ronchigram")) as acquisition_controller:
+                acquisition_controller.handle_button(typing.cast(typing.Any, None))
+                try:
+                    self.assertTrue(run_periodic_until(document_controller, simulator.paused_event.is_set, 10.0), "the camera didn't reach its pause")
+                    data_item = test_context.document_model.data_items[0]
+                    self.assertTrue(data_item.is_live, "the result isn't live while the sequence acquires it")
+                finally:
+                    simulator.resume_event.set()
+                    run_periodic_until(document_controller, lambda: not acquisition_controller.is_acquiring_model.value)
+
+    def test_acquire_for_test_dialog_returns_data_item(self) -> None:
+        # the result's channel is the camera's for an EELS spectrum too, and the test dialog script depends on that.
+        for camera_channel_id, is_eels, expected_data_shape in (("ronchigram", False, (4, 3, 11)), ("eels_spectrum", True, (4, 11))):
+            with self.subTest(camera_channel_id=camera_channel_id):
+                test_context, camera = self.__frame_index_test_context(is_eels=is_eels)
+                with test_context:
+                    document_controller = test_context.document_controller
+                    camera_hardware_source = test_context.camera_hardware_source
+                    with contextlib.closing(make_camera_sequence_controller(document_controller, camera_hardware_source, camera_channel_id)) as acquisition_controller:
+                        acquire_task = document_controller.event_loop.create_task(acquisition_controller._acquire())
+                        self.assertTrue(run_periodic_until(document_controller, acquire_task.done), "the acquisition didn't finish")
+                        acquire_result = acquire_task.result()
+                        self.assertTrue(acquire_result.success)
+                        self.assertEqual({Acquisition.Channel(camera_hardware_source.hardware_source_id): test_context.document_model.data_items[0]}, acquire_result.data_item_map)
+                        self.assertEqual(expected_data_shape, test_context.document_model.data_items[0].data_shape)
+                        self.assertFalse(test_context.document_model.data_items[0].is_live, "the result is still live after the acquisition")
+
+    def test_acquire_button_starts_and_cancels_a_camera_sequence(self) -> None:
+        test_context, camera = self.__frame_index_test_context()
+        with test_context:
+            document_controller = test_context.document_controller
+            simulator = camera.frame_index_simulator
+            # the camera pauses during its first frame, and the test presses the button again there.
+            simulator.pause_frame_index = 0
+            with contextlib.closing(make_camera_sequence_controller(document_controller, test_context.camera_hardware_source, "ronchigram", exposure=5.0)) as acquisition_controller:
+                acquisition_controller.handle_button(typing.cast(typing.Any, None))
+                try:
+                    self.assertTrue(run_periodic_until(document_controller, simulator.paused_event.is_set, 10.0), "the camera didn't begin its first frame")
+                    acquisition_controller.handle_button(typing.cast(typing.Any, None))
+                finally:
+                    simulator.resume_event.set()
+                # the rest of the sequence would take three more exposures of 5 s.
+                self.assertTrue(run_periodic_until(document_controller, lambda: not acquisition_controller.is_acquiring_model.value, 5.0), "the sequence didn't stop when the button was pressed again")
+                self.assertEqual("Acquire", acquisition_controller.button_text_model.value)
+                # the acquisition's tasks end during the next periodic.
+                document_controller.periodic()
+                self.assertFalse(test_context.document_model.data_items[0].is_live, "the result is still live after the sequence stopped")
+
+    def test_camera_sequence_estimate_counts_frames(self) -> None:
+        # each frame is 3 x 11 float32 pixels, and each spectrum has the size of one row of its frame. the camera, its exposure
+        # and the count change after the panel selects the components, so the estimate has to follow each change.
+        for camera_channel_id, is_eels, expected_space in (("ronchigram", False, 528), ("eels_spectrum", True, 176)):
+            with self.subTest(camera_channel_id=camera_channel_id):
+                test_context, _ = self.__frame_index_test_context(is_eels=is_eels)
+                with test_context:
+                    with acquisition_controller_in_widget(test_context.document_controller, "camera", "sequence-acquire") as (acquisition_controller, acquisition_configuration):
+                        camera_component = typing.cast(AcquisitionPanel.CameraAcquisitionDeviceComponentHandler, acquisition_controller._get_device_component_handler("camera"))
+                        camera_component._set_camera_hardware_source(test_context.camera_hardware_source.hardware_source_id, camera_channel_id, 0.005)
+                        AcquisitionPanel.find_component(acquisition_configuration, "acquisition_method_components", "acquisition_method_component_sequence_acquire").count = 4
+                        self.assertAlmostEqual(0.02, acquisition_controller.time_usage_model.value, msg="the panel shows the wrong time for the sequence")
+                        self.assertEqual(expected_space, acquisition_controller.space_usage_model.value, "the panel shows the wrong size for the sequence")
+
+    def test_camera_basic_estimate_is_one_frame(self) -> None:
+        test_context, _ = self.__frame_index_test_context()
+        with test_context:
+            with acquisition_controller_in_widget(test_context.document_controller, "camera", "basic-acquire") as (acquisition_controller, acquisition_configuration):
+                camera_component = typing.cast(AcquisitionPanel.CameraAcquisitionDeviceComponentHandler, acquisition_controller._get_device_component_handler("camera"))
+                camera_component._set_camera_hardware_source(test_context.camera_hardware_source.hardware_source_id, "ronchigram", 0.005)
+                # one frame of 3 x 11 float32 pixels.
+                self.assertAlmostEqual(0.005, acquisition_controller.time_usage_model.value, msg="the panel shows the wrong time for the frame")
+                self.assertEqual(132, acquisition_controller.space_usage_model.value, "the panel shows the wrong size for the frame")
+
+    def test_camera_series_estimate_adds_control_time(self) -> None:
+        test_context, _ = self.__frame_index_test_context()
+        with test_context:
+            with acquisition_controller_in_widget(test_context.document_controller, "camera", "series-acquire") as (acquisition_controller, acquisition_configuration):
+                camera_component = typing.cast(AcquisitionPanel.CameraAcquisitionDeviceComponentHandler, acquisition_controller._get_device_component_handler("camera"))
+                camera_component._set_camera_hardware_source(test_context.camera_hardware_source.hardware_source_id, "ronchigram", 0.005)
+                series_component = typing.cast(AcquisitionPanel.SeriesAcquisitionMethodComponentHandler, acquisition_controller._get_method_component_handler("series-acquire"))
+                series_component._control_combo_box_handler._set_item_by_id("defocus")
+                find_control_values(acquisition_configuration, "acquisition_method_component_series_acquire", "control_values_list", "defocus").count = 3
+                # three frames of 3 x 11 float32 pixels, each taking its exposure and 0.2 s to set the control.
+                self.assertAlmostEqual(0.615, acquisition_controller.time_usage_model.value, msg="the panel shows the wrong time for the series")
+                self.assertEqual(396, acquisition_controller.space_usage_model.value, "the panel shows the wrong size for the series")
+
+    def test_camera_tableau_estimate_adds_control_time(self) -> None:
+        test_context, _ = self.__frame_index_test_context()
+        with test_context:
+            with acquisition_controller_in_widget(test_context.document_controller, "camera", "tableau-acquire") as (acquisition_controller, acquisition_configuration):
+                camera_component = typing.cast(AcquisitionPanel.CameraAcquisitionDeviceComponentHandler, acquisition_controller._get_device_component_handler("camera"))
+                camera_component._set_camera_hardware_source(test_context.camera_hardware_source.hardware_source_id, "ronchigram", 0.005)
+                tableau_component = typing.cast(AcquisitionPanel.TableauAcquisitionMethodComponentHandler, acquisition_controller._get_method_component_handler("tableau-acquire"))
+                tableau_component._control_combo_box_handler._set_item_by_id("stage_position")
+                find_control_values(acquisition_configuration, "acquisition_method_component_tableau_acquire", "x_control_values_list", "stage_position").count = 3
+                find_control_values(acquisition_configuration, "acquisition_method_component_tableau_acquire", "y_control_values_list", "stage_position").count = 2
+                # a grid of 2 x 3 frames of 3 x 11 float32 pixels, each taking its exposure and 0.2 s to set the control.
+                self.assertAlmostEqual(1.23, acquisition_controller.time_usage_model.value, msg="the panel shows the wrong time for the tableau")
+                self.assertEqual(792, acquisition_controller.space_usage_model.value, "the panel shows the wrong size for the tableau")
+
+    def test_camera_multiple_estimate_counts_sections_and_sums(self) -> None:
+        test_context, _ = self.__frame_index_test_context()
+        with test_context:
+            with acquisition_controller_in_widget(test_context.document_controller, "camera", "multiple-acquire") as (acquisition_controller, acquisition_configuration):
+                camera_component = typing.cast(AcquisitionPanel.CameraAcquisitionDeviceComponentHandler, acquisition_controller._get_device_component_handler("camera"))
+                camera_component._set_camera_hardware_source(test_context.camera_hardware_source.hardware_source_id, "ronchigram", 0.005)
+                multiple_entity = AcquisitionPanel.find_component(acquisition_configuration, "acquisition_method_components", "acquisition_method_component_multiple_acquire")
+                multiple_entity._remove_all_items("sections")
+                # the sections have the panel's exposure, so the expected time doesn't depend on which of the two the estimate takes.
+                multiple_entity._append_item("sections", AcquisitionPanel.MultipleAcquireEntrySchema.create(None, {"offset": 0.0, "exposure": 0.005, "count": 2, "include_sum": False}))
+                multiple_entity._append_item("sections", AcquisitionPanel.MultipleAcquireEntrySchema.create(None, {"offset": 10.0, "exposure": 0.005, "count": 3, "include_sum": True}))
+                # five frames of 3 x 11 float32 pixels, and the sum of the second section.
+                self.assertAlmostEqual(0.025, acquisition_controller.time_usage_model.value, msg="the panel shows the wrong time for the sections")
+                self.assertEqual(792, acquisition_controller.space_usage_model.value, "the panel shows the wrong size for the sections")
+
+    def test_scan_estimate_counts_flyback_and_channels(self) -> None:
+        with self.__test_context() as test_context:
+            scan_hardware_source = test_context.scan_hardware_source
+            scan_frame_parameters = scan_hardware_source.get_current_frame_parameters()
+            scan_frame_parameters.size = Geometry.IntSize(8, 12)
+            scan_frame_parameters.pixel_time_us = 10.0
+            scan_hardware_source.set_current_frame_parameters(scan_frame_parameters)
+            scan_hardware_source.set_channel_enabled(0, True)
+            scan_hardware_source.set_channel_enabled(1, True)
+            with acquisition_controller_in_widget(test_context.document_controller, "scan", "basic-acquire") as (acquisition_controller, acquisition_configuration):
+                scan_component = typing.cast(AcquisitionPanel.ScanAcquisitionDeviceComponentHandler, acquisition_controller._get_device_component_handler("scan"))
+                scan_component._set_scan_hardware_source(scan_hardware_source.hardware_source_id)
+                # 8 lines of 12 pixels and 2 flyback pixels at 10 us each, and two channels of 8 x 12 float32 pixels.
+                self.assertAlmostEqual(0.00112, acquisition_controller.time_usage_model.value, msg="the panel shows the wrong time for the scan")
+                self.assertEqual(768, acquisition_controller.space_usage_model.value, "the panel shows the wrong size for the scan")
+
+    def test_synchronized_scan_estimate_takes_frame_per_pixel(self) -> None:
+        test_context, _ = self.__frame_index_test_context()
+        with test_context:
+            scan_hardware_source = test_context.scan_hardware_source
+            scan_hardware_source.scan_context.fov_nm = 100.0
+            scan_hardware_source.scan_context.size = Geometry.IntSize(50, 100)
+            scan_hardware_source.scan_context.rotation_rad = 0.0
+            scan_hardware_source.scan_context.center_nm = Geometry.IntPoint(0, 0)
+            with acquisition_controller_in_widget(test_context.document_controller, "synchronized-scan", "basic-acquire") as (acquisition_controller, acquisition_configuration):
+                synchronized_scan_component = typing.cast(AcquisitionPanel.SynchronizedScanAcquisitionDeviceComponentHandler, acquisition_controller._get_device_component_handler("synchronized-scan"))
+                synchronized_scan_component._set_scan_hardware_source(scan_hardware_source.hardware_source_id, 6)
+                synchronized_scan_component._set_camera_hardware_source(test_context.camera_hardware_source.hardware_source_id, "ronchigram", 0.005)
+                # the scan context's aspect gives 3 lines of 6 pixels, with 2 flyback pixels in each line, each pixel taking the
+                # camera's exposure. each pixel has a frame of 3 x 11 float32 pixels and a float32 value of the enabled channel.
+                self.assertAlmostEqual(0.12, acquisition_controller.time_usage_model.value, msg="the panel shows the wrong time for the synchronized scan")
+                self.assertEqual(2448, acquisition_controller.space_usage_model.value, "the panel shows the wrong size for the synchronized scan")
