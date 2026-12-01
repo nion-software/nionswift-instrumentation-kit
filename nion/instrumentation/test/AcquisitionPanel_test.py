@@ -335,7 +335,7 @@ class TestCameraControlClass(unittest.TestCase):
             acquisition_controller = AcquisitionPanel.AcquisitionController(document_controller, acquisition_configuration, acquisition_preferences)
             with contextlib.closing(acquisition_controller):
                 acquisition_controller.handle_button(typing.cast(typing.Any, None))
-                acquisition = acquisition_controller._acquisition
+                acquisition = typing.cast(AcquisitionPanel.DataStreamPanelAcquisition, acquisition_controller._acquisition)
                 assert acquisition
                 # start the acquisition thread, and then let it finish while the event loop is busy, as the user
                 # interface may be, so that the finished callback has not run when Cancel is pressed.
