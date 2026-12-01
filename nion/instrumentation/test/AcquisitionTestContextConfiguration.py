@@ -17,6 +17,7 @@ from nion.data import DataAndMetadata
 from nion.device_kit import CameraDevice
 from nion.device_kit import InstrumentDevice
 from nion.device_kit import ScanDevice
+from nion.instrumentation import camera_base
 from nion.instrumentation import scan_base
 from nion.instrumentation import stem_controller
 from nion.utils import Geometry
@@ -133,6 +134,65 @@ class CameraSimulator:
         shape = readout_area.size
         data = numpy.random.rand(shape.height // binning_shape.height, shape.width // binning_shape.width) * exposure_s
         return DataAndMetadata.new_data_and_metadata(data)
+
+
+# a camera simulator whose frames are filled with their index, counting from 0, so that a test can tell where each frame
+# arrived. it sets paused_event and waits for resume_event before the frame at pause_frame_index, as a camera which waits
+# for a trigger does.
+class FrameIndexCameraSimulator(CameraSimulator):
+
+    def __init__(self, dimensional_units: typing.Sequence[str], *, counts_per_electron: float | None) -> None:
+        super().__init__(dimensional_units, counts_per_electron=counts_per_electron)
+        self.__frame_index = 0
+        self.pause_frame_index: int | None = None
+        self.paused_event = threading.Event()
+        self.resume_event = threading.Event()
+
+    # runs on the thread of the camera's acquisition.
+    def get_frame_data(self, readout_area: Geometry.IntRect, binning_shape: Geometry.IntSize, exposure_s: float, scan_context: stem_controller.ScanContext, probe_position: typing.Optional[Geometry.FloatPoint]) -> DataAndMetadata.DataAndMetadata:
+        if self.__frame_index == self.pause_frame_index:
+            self.paused_event.set()
+            self.resume_event.wait(10.0)
+        data = numpy.full((readout_area.height // binning_shape.height, readout_area.width // binning_shape.width), self.__frame_index, numpy.float32)
+        self.__frame_index += 1
+        return DataAndMetadata.new_data_and_metadata(data)
+
+
+# a simulated camera of the given camera type with 3 x 11 frames from a frame index simulator. its calibration units are
+# those of the test configuration's EELS camera for the type eels, and of its ronchigram camera for any other type, and
+# its counts per electron are the instrument's. the camera records the method families which begin its acquisitions, by
+# the prefix of their method names, such as acquire_sequence. it records only the family of the first cancel method which
+# a cancel reaches, since the simulated camera's synchronized cancel calls its sequence cancel.
+class FrameIndexCamera(CameraDevice.Camera):
+
+    def __init__(self, camera_id: str, instrument: InstrumentDevice.Instrument, *, camera_type: str = "ronchigram") -> None:
+        dimensional_units = ("", "eV") if camera_type == "eels" else ("rad", "rad")
+        self.frame_index_simulator = FrameIndexCameraSimulator(dimensional_units, counts_per_electron=instrument.counts_per_electron)
+        super().__init__(camera_id, camera_type, "Frame Index Camera", self.frame_index_simulator, instrument)
+        self.readout_area = (0, 0, 3, 11)
+        self.called_families: set[str] = set()
+        self.cancel_family: str | None = None
+
+    # like a released driver, the camera doesn't declare that it acquires scans through its sequence methods.
+    @property
+    def is_scan_sequence_supported(self) -> bool:
+        return False
+
+    def acquire_sequence_begin(self, camera_frame_parameters: camera_base.CameraFrameParameters, count: int, **kwargs: typing.Any) -> camera_base.PartialData:
+        self.called_families.add("acquire_sequence")
+        return super().acquire_sequence_begin(camera_frame_parameters, count, **kwargs)
+
+    def acquire_sequence_cancel(self) -> None:
+        self.cancel_family = self.cancel_family or "acquire_sequence"
+        super().acquire_sequence_cancel()
+
+    def acquire_synchronized_begin(self, camera_frame_parameters: camera_base.CameraFrameParameters, collection_shape: DataAndMetadata.ShapeType, **kwargs: typing.Any) -> camera_base.PartialData:
+        self.called_families.add("acquire_synchronized")
+        return super().acquire_synchronized_begin(camera_frame_parameters, collection_shape, **kwargs)
+
+    def acquire_synchronized_cancel(self) -> None:
+        self.cancel_family = self.cancel_family or "acquire_synchronized"
+        super().acquire_synchronized_cancel()
 
 
 class ValueManager(InstrumentDevice.ValueManagerLike):

@@ -15,7 +15,6 @@ from nion.swift.model import ApplicationData
 from nion.swift.model import Metadata
 from nion.swift.test import TestContext
 from nion.utils import Geometry
-from nion.device_kit import CameraDevice
 from nion.device_kit import InstrumentDevice
 from nion.instrumentation import Acquisition
 from nion.instrumentation import camera_base
@@ -71,65 +70,9 @@ class ScanMoverFunctor(Acquisition.DataStreamFunctor):
         return ScanMover(self.__scan_hardware_source, self.__drift, self.__functor.apply(data_stream))
 
 
-# a camera simulator whose frames are filled with their index, counting from 0, so that a test can tell where each frame
-# arrived. it sets paused_event and waits for resume_event before the frame at pause_frame_index, as a camera which waits
-# for a trigger does.
-class FrameIndexCameraSimulator(AcquisitionTestContextConfiguration.CameraSimulator):
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.__frame_index = 0
-        self.pause_frame_index: int | None = None
-        self.paused_event = threading.Event()
-        self.resume_event = threading.Event()
-
-    # runs on the thread of the camera's acquisition.
-    def get_frame_data(self, readout_area: Geometry.IntRect, binning_shape: Geometry.IntSize, exposure_s: float, scan_context: STEMControllerModule.ScanContext, probe_position: typing.Optional[Geometry.FloatPoint]) -> DataAndMetadata.DataAndMetadata:
-        if self.__frame_index == self.pause_frame_index:
-            self.paused_event.set()
-            self.resume_event.wait(10.0)
-        data = numpy.full((readout_area.height // binning_shape.height, readout_area.width // binning_shape.width), self.__frame_index, numpy.float32)
-        self.__frame_index += 1
-        return DataAndMetadata.new_data_and_metadata(data)
-
-
-# a simulated camera with 3 x 11 frames from a frame index simulator. the camera records the method families which begin
-# its acquisitions, by the prefix of their method names, such as acquire_sequence. it records only the family of the first
-# cancel method which a cancel reaches, since the simulated camera's synchronized cancel calls its sequence cancel.
-class FrameIndexCamera(CameraDevice.Camera):
-
-    def __init__(self, camera_id: str, instrument: InstrumentDevice.Instrument) -> None:
-        self.frame_index_simulator = FrameIndexCameraSimulator()
-        super().__init__(camera_id, "ronchigram", "Frame Index Camera", self.frame_index_simulator, instrument)
-        self.readout_area = (0, 0, 3, 11)
-        self.called_families: set[str] = set()
-        self.cancel_family: str | None = None
-
-    # like a released driver, the camera doesn't declare that it acquires scans through its sequence methods.
-    @property
-    def is_scan_sequence_supported(self) -> bool:
-        return False
-
-    def acquire_sequence_begin(self, camera_frame_parameters: camera_base.CameraFrameParameters, count: int, **kwargs: typing.Any) -> camera_base.PartialData:
-        self.called_families.add("acquire_sequence")
-        return super().acquire_sequence_begin(camera_frame_parameters, count, **kwargs)
-
-    def acquire_sequence_cancel(self) -> None:
-        self.cancel_family = self.cancel_family or "acquire_sequence"
-        super().acquire_sequence_cancel()
-
-    def acquire_synchronized_begin(self, camera_frame_parameters: camera_base.CameraFrameParameters, collection_shape: DataAndMetadata.ShapeType, **kwargs: typing.Any) -> camera_base.PartialData:
-        self.called_families.add("acquire_synchronized")
-        return super().acquire_synchronized_begin(camera_frame_parameters, collection_shape, **kwargs)
-
-    def acquire_synchronized_cancel(self) -> None:
-        self.cancel_family = self.cancel_family or "acquire_synchronized"
-        super().acquire_synchronized_cancel()
-
-
 # a frame index camera which declares that it acquires scans through its sequence methods, and which doesn't implement
 # its synchronized begin. its sequence begin returns the frames flat, as it does for any sequence.
-class SequenceOnlyFrameIndexCamera(FrameIndexCamera):
+class SequenceOnlyFrameIndexCamera(AcquisitionTestContextConfiguration.FrameIndexCamera):
 
     @property
     def is_scan_sequence_supported(self) -> bool:
@@ -140,21 +83,21 @@ class SequenceOnlyFrameIndexCamera(FrameIndexCamera):
 
 
 # a frame index camera whose synchronized begin fails, as a camera which fails to arm does.
-class FailingBeginFrameIndexCamera(FrameIndexCamera):
+class FailingBeginFrameIndexCamera(AcquisitionTestContextConfiguration.FrameIndexCamera):
 
     def acquire_synchronized_begin(self, camera_frame_parameters: camera_base.CameraFrameParameters, collection_shape: DataAndMetadata.ShapeType, **kwargs: typing.Any) -> camera_base.PartialData:
         raise RuntimeError("The camera failed to begin.")
 
 
 # a frame index camera whose synchronized begin returns the frames flat, along one collection axis.
-class FlatSynchronizedFrameIndexCamera(FrameIndexCamera):
+class FlatSynchronizedFrameIndexCamera(AcquisitionTestContextConfiguration.FrameIndexCamera):
 
     def acquire_synchronized_begin(self, camera_frame_parameters: camera_base.CameraFrameParameters, collection_shape: DataAndMetadata.ShapeType, **kwargs: typing.Any) -> camera_base.PartialData:
         return super().acquire_synchronized_begin(camera_frame_parameters, (math.prod(collection_shape),), **kwargs)
 
 
 # a frame index camera whose synchronized prepare fails, as a camera which fails to arm does.
-class FailingPrepareFrameIndexCamera(FrameIndexCamera):
+class FailingPrepareFrameIndexCamera(AcquisitionTestContextConfiguration.FrameIndexCamera):
 
     def acquire_synchronized_prepare(self, camera_frame_parameters: camera_base.CameraFrameParameters, collection_shape: DataAndMetadata.ShapeType, **kwargs: typing.Any) -> None:
         raise RuntimeError("The camera failed to prepare.")
@@ -1618,19 +1561,21 @@ class TestSynchronizedAcquisitionClass(unittest.TestCase):
 
     # TODO: check for counts per electron
 
-    # return a test context whose ronchigram camera is a frame index camera of the given type. the camera delivers four
+    # return a test context whose ronchigram camera is a frame index camera of the given class. the camera delivers four
     # frames for each continue, so that a scan arrives in parts which don't align with its rows.
-    def __frame_index_test_context(self, camera_type: typing.Callable[[str, InstrumentDevice.Instrument], FrameIndexCamera]) -> tuple[AcquisitionTestContext.AcquisitionTestContext, FrameIndexCamera]:
+    def __frame_index_test_context(self,
+                                   camera_class: typing.Callable[[str, InstrumentDevice.Instrument], AcquisitionTestContextConfiguration.FrameIndexCamera]
+                                   ) -> tuple[AcquisitionTestContext.AcquisitionTestContext, AcquisitionTestContextConfiguration.FrameIndexCamera]:
         configuration = AcquisitionTestContextConfiguration.AcquisitionTestContextConfiguration()
         configuration.ronchigram_camera_device.close()
-        camera = camera_type(configuration.ronchigram_camera_device_id, configuration.instrument)
+        camera = camera_class(configuration.ronchigram_camera_device_id, configuration.instrument)
         configuration.ronchigram_camera_device = camera
         test_context = AcquisitionTestContext.test_context(configuration)
         test_context.camera_hardware_source._update_period_for_testing = 0.022
         return test_context, camera
 
     def test_sequence_acquisition_puts_each_frame_at_its_sequence_index(self) -> None:
-        test_context, camera = self.__frame_index_test_context(FrameIndexCamera)
+        test_context, camera = self.__frame_index_test_context(AcquisitionTestContextConfiguration.FrameIndexCamera)
         with test_context:
             camera_hardware_source = test_context.camera_hardware_source
             camera_frame_parameters = camera_hardware_source.get_current_frame_parameters()
@@ -1646,13 +1591,13 @@ class TestSynchronizedAcquisitionClass(unittest.TestCase):
 
     def test_synchronized_acquisition_puts_each_frame_at_its_scan_position(self) -> None:
         cases = (
-            (FrameIndexCamera, "acquire_synchronized"),
+            (AcquisitionTestContextConfiguration.FrameIndexCamera, "acquire_synchronized"),
             (FlatSynchronizedFrameIndexCamera, "acquire_synchronized"),
             (SequenceOnlyFrameIndexCamera, "acquire_sequence"),
         )
-        for camera_type, family in cases:
-            with self.subTest(camera_type=camera_type.__name__):
-                test_context, camera = self.__frame_index_test_context(camera_type)
+        for camera_class, family in cases:
+            with self.subTest(camera_class=camera_class.__name__):
+                test_context, camera = self.__frame_index_test_context(camera_class)
                 with test_context:
                     scan_hardware_source = test_context.scan_hardware_source
                     camera_hardware_source = test_context.camera_hardware_source
@@ -1676,9 +1621,9 @@ class TestSynchronizedAcquisitionClass(unittest.TestCase):
                     self.assertEqual({family}, camera.called_families)
 
     def test_cancel_of_a_synchronized_acquisition_goes_to_the_methods_which_began_it(self) -> None:
-        for camera_type, family in ((SequenceOnlyFrameIndexCamera, "acquire_sequence"), (FrameIndexCamera, "acquire_synchronized")):
-            with self.subTest(camera_type=camera_type.__name__):
-                test_context, camera = self.__frame_index_test_context(camera_type)
+        for camera_class, family in ((SequenceOnlyFrameIndexCamera, "acquire_sequence"), (AcquisitionTestContextConfiguration.FrameIndexCamera, "acquire_synchronized")):
+            with self.subTest(camera_class=camera_class.__name__):
+                test_context, camera = self.__frame_index_test_context(camera_class)
                 with test_context:
                     scan_hardware_source = test_context.scan_hardware_source
                     camera_hardware_source = test_context.camera_hardware_source
