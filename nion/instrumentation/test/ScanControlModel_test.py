@@ -242,6 +242,37 @@ class TestScanControlClass(unittest.TestCase):
             self.assertIsNone(model.subscan_width_str)
             self.assertEqual("700", model.placeholder_subscan_width_str)
 
+    def test_subscan_width_sets_line_pixel_length_while_line_scan_is_on(self):
+        with self._test_context() as test_context:
+            document_controller = test_context.document_controller
+            scan_hardware_source = typing.cast(ScanBase.ScanHardwareSource, test_context.scan_hardware_source)
+            model = ScanControlPanel.ScanControlPanelModel(scan_hardware_source, document_controller)
+            scan_panel_controller = ScanControlPanel.ScanPanelController(document_controller, scan_hardware_source)
+            widget = Declarative.DeclarativeWidget(document_controller.ui, document_controller.event_loop, scan_panel_controller)
+            try:
+                self._acquire_one(document_controller, scan_hardware_source)
+                model.line_scan_checkbox_checked = True
+                line_pixel_length = scan_hardware_source.get_current_frame_parameters().subscan_pixel_size.width
+                self.assertEqual(str(line_pixel_length), model.placeholder_subscan_width_str)
+                # the subscan width is the line's pixel length, and leaves the subscan's pixel width unchanged.
+                model.subscan_width_str = "40"
+                self.assertEqual("40", model.subscan_width_str)
+                self.assertEqual(40, scan_hardware_source.get_current_frame_parameters().line_scan_pixel_length)
+                self.assertEqual(40, scan_hardware_source.get_current_frame_parameters().subscan_pixel_size.width)
+                self.assertIsNone(scan_hardware_source.get_current_frame_parameters().subscan_pixel_width_override)
+                scan_panel_controller.handle_increase_subscan_width(widget)
+                self.assertEqual(80, scan_hardware_source.get_current_frame_parameters().line_scan_pixel_length)
+                scan_panel_controller.handle_decrease_subscan_width(widget)
+                self.assertEqual(40, scan_hardware_source.get_current_frame_parameters().line_scan_pixel_length)
+                # with the line scan off, the subscan width is the subscan's pixel width again.
+                model.line_scan_checkbox_checked = False
+                self.assertIsNone(model.subscan_width_str)
+                model.subscan_width_str = "30"
+                self.assertEqual(30, scan_hardware_source.get_current_frame_parameters().subscan_pixel_width_override)
+                self.assertEqual(40, scan_hardware_source.get_current_frame_parameters().line_scan_pixel_length)
+            finally:
+                widget.close()
+
     def test_increase_decrease_fields(self):
         # test that the scan panel's step buttons work for pixel time, fov, width, height, and subscan width
         with self._test_context() as test_context:
