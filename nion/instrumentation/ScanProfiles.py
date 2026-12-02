@@ -906,11 +906,23 @@ class ProfileConfigurationModel(Observable.Observable):
 
     def __apply_active_profile(self) -> None:
         # the values of the parameters the active profile includes become the current values. every current value is written to the
-        # frame parameters, including the subscan values while the subscan is off, so that the scan device's subscan
-        # region and rotation, which turning the subscan on uses, are the current ones.
+        # frame parameters, including the subscan values while the subscan is off or the line scan is on, so that the scan
+        # device's subscan region and rotation, which turning the subscan on uses, are the current ones.
         self.__current_values.copy_values_from(self.__active_profile, included_by=self.__active_profile)
         frame_parameters = self.__scan_hardware_source.get_current_frame_parameters()
         self.__current_values.write_to_frame_parameters(frame_parameters)
+        subscan_fractional_size = frame_parameters.subscan_fractional_size
+        subscan_fractional_center = frame_parameters.subscan_fractional_center
+        if frame_parameters.line_scan_vector and subscan_fractional_size and subscan_fractional_center:
+            # while the line scan is on, the scan device takes only the line from the frame parameters, so the subscan
+            # region and rotation are set on it directly. the changes are not followed until the frame parameters are set.
+            was_synchronizing = self.__is_synchronizing
+            self.__is_synchronizing = True
+            try:
+                self.__scan_hardware_source.subscan_region = Geometry.FloatRect.from_center_and_size(subscan_fractional_center, subscan_fractional_size)
+                self.__scan_hardware_source.subscan_rotation = frame_parameters.subscan_rotation
+            finally:
+                self.__is_synchronizing = was_synchronizing
         self.__scan_hardware_source.set_current_frame_parameters(frame_parameters)
 
     def __notify_profiles_changed(self) -> None:

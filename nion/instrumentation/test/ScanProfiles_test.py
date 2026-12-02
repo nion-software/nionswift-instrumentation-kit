@@ -609,6 +609,42 @@ class TestScanProfilesClass(unittest.TestCase):
             self.assertAlmostEqual(10.0, active_profile.subscan_field_width_nm)
             self.assertAlmostEqual(30.0, active_profile.subscan_position_x_percent)
 
+    def test_turning_subscan_on_uses_the_subscan_of_the_active_scan_profile_edited_while_the_line_scan_is_on(self) -> None:
+        with self._test_context() as test_context:
+            scan_hardware_source = typing.cast(ScanBase.ScanHardwareSource, test_context.scan_hardware_source)
+            active_profile = scan_hardware_source.scan_profiles.active_profile
+            fov_nm = scan_hardware_source.get_current_frame_parameters().fov_nm
+            scan_hardware_source.line_scan_enabled = True
+            active_profile.subscan_field_width_nm = fov_nm * 0.2
+            active_profile.subscan_position_x_percent = 30.0
+            active_profile.subscan_rotation = 10.0
+            scan_hardware_source.line_scan_enabled = False
+            scan_hardware_source.subscan_enabled = True
+            frame_parameters = scan_hardware_source.get_current_frame_parameters()
+            subscan_fractional_size = frame_parameters.subscan_fractional_size
+            subscan_fractional_center = frame_parameters.subscan_fractional_center
+            assert subscan_fractional_size and subscan_fractional_center
+            self.assertAlmostEqual(0.2, subscan_fractional_size.width)
+            self.assertAlmostEqual(0.3, subscan_fractional_center.x)
+            self.assertAlmostEqual(10.0, math.degrees(frame_parameters.subscan_rotation))
+            self.assertAlmostEqual(fov_nm * 0.2, active_profile.subscan_field_width_nm)
+            self.assertAlmostEqual(30.0, active_profile.subscan_position_x_percent)
+
+    def test_activating_scan_profile_while_the_line_scan_is_on_sets_the_scan_device_subscan_region(self) -> None:
+        with self._test_context() as test_context:
+            scan_hardware_source = typing.cast(ScanBase.ScanHardwareSource, test_context.scan_hardware_source)
+            profile_configuration_model = scan_hardware_source.scan_profiles
+            profile = profile_configuration_model.profiles[1]
+            profile.subscan_field_width_nm = profile.field_width * 0.2
+            profile.subscan_position_x_percent = 30.0
+            scan_hardware_source.line_scan_enabled = True
+            profile_configuration_model.active_profile_index = 1
+            self.assertAlmostEqual(0.2, scan_hardware_source.subscan_region.width)
+            self.assertAlmostEqual(0.3, scan_hardware_source.subscan_region.center.x)
+            # the profile being activated keeps its own values.
+            self.assertAlmostEqual(profile.field_width, scan_hardware_source.get_current_frame_parameters().fov_nm)
+            self.assertAlmostEqual(30.0, profile.subscan_position_x_percent)
+
     def test_turning_subscan_on_uses_the_subscan_size_of_a_scan_profile_which_includes_only_the_size(self) -> None:
         with self._test_context() as test_context:
             scan_hardware_source = typing.cast(ScanBase.ScanHardwareSource, test_context.scan_hardware_source)
