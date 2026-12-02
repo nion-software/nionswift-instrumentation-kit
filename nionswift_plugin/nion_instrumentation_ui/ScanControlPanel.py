@@ -874,11 +874,13 @@ class ScanControlPanelModel(Observable.Observable):
         if self.__height != frame_parameters.pixel_size.height:
             self.__height = frame_parameters.pixel_size.height
             self.notify_property_changed("height_str")
-        if self.__subscan_pixel_width_override != frame_parameters.subscan_pixel_width_override:
-            self.__subscan_pixel_width_override = frame_parameters.subscan_pixel_width_override
+        # while the line scan is on, the subscan width is the line's pixel length, which has its own frame parameter.
+        subscan_pixel_width_override = frame_parameters.line_scan_pixel_length if frame_parameters.line_scan_vector else frame_parameters.subscan_pixel_width_override
+        if self.__subscan_pixel_width_override != subscan_pixel_width_override:
+            self.__subscan_pixel_width_override = subscan_pixel_width_override
             self.notify_property_changed("subscan_width_str")
         subscan_pixel_size = frame_parameters.subscan_pixel_size or frame_parameters.scan_size
-        subscan_width = frame_parameters.subscan_pixel_width_override or subscan_pixel_size.width
+        subscan_width = subscan_pixel_width_override or subscan_pixel_size.width
         if self.__placeholder_subscan_pixel_width_override != subscan_width:
             self.__placeholder_subscan_pixel_width_override = subscan_width
             self.notify_property_changed("placeholder_subscan_width_str")
@@ -1095,7 +1097,10 @@ class ScanControlPanelModel(Observable.Observable):
     def subscan_width_str(self, value_str: str | None) -> None:
         value = max(1, Converter.IntegerToStringConverter().convert_back(value_str) or 1) if value_str else None
         frame_parameters = copy.copy(self.__frame_parameters)
-        frame_parameters.subscan_pixel_width_override = value
+        if frame_parameters.line_scan_vector:
+            frame_parameters.line_scan_pixel_length = value
+        else:
+            frame_parameters.subscan_pixel_width_override = value
         ScanControlActions.set_current_frame_parameters(self.__scan_hardware_source, frame_parameters)
 
     @property

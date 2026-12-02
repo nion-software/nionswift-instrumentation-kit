@@ -191,14 +191,24 @@ class IncreaseHeightAction(FrameParametersStepAction):
             frame_parameters.pixel_size = Geometry.IntSize(pixel_size.height * 2, pixel_size.width)
 
 
+def _set_subscan_width(frame_parameters: scan_base.ScanFrameParameters, step: typing.Callable[[int], int]) -> None:
+    # while the line scan is on, the subscan width is the line's pixel length, which has its own frame parameter.
+    is_line_scan = bool(frame_parameters.line_scan_vector)
+    subscan_pixel_size = frame_parameters.subscan_pixel_size or frame_parameters.scan_size
+    subscan_width_override = frame_parameters.line_scan_pixel_length if is_line_scan else frame_parameters.subscan_pixel_width_override
+    subscan_width = step(subscan_width_override or subscan_pixel_size.width)
+    if is_line_scan:
+        frame_parameters.line_scan_pixel_length = subscan_width
+    else:
+        frame_parameters.subscan_pixel_width_override = subscan_width
+
+
 class DecreaseSubscanWidthAction(FrameParametersStepAction):
     action_id = "scan.decrease_subscan_width"
     action_name = _("Decrease Subscan Width")
 
     def _step_frame_parameters(self, frame_parameters: scan_base.ScanFrameParameters, context: Window.ActionContext) -> None:
-        subscan_pixel_size = frame_parameters.subscan_pixel_size or frame_parameters.scan_size
-        subscan_width = frame_parameters.subscan_pixel_width_override or subscan_pixel_size.width
-        frame_parameters.subscan_pixel_width_override = subscan_width // 2
+        _set_subscan_width(frame_parameters, lambda subscan_width: subscan_width // 2)
 
 
 class IncreaseSubscanWidthAction(FrameParametersStepAction):
@@ -206,9 +216,7 @@ class IncreaseSubscanWidthAction(FrameParametersStepAction):
     action_name = _("Increase Subscan Width")
 
     def _step_frame_parameters(self, frame_parameters: scan_base.ScanFrameParameters, context: Window.ActionContext) -> None:
-        subscan_pixel_size = frame_parameters.subscan_pixel_size or frame_parameters.scan_size
-        subscan_width = frame_parameters.subscan_pixel_width_override or subscan_pixel_size.width
-        frame_parameters.subscan_pixel_width_override = subscan_width * 2
+        _set_subscan_width(frame_parameters, lambda subscan_width: subscan_width * 2)
 
 
 class PMTAction(ScanAction):
