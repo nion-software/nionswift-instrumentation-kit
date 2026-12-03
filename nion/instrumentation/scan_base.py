@@ -389,7 +389,7 @@ def update_scan_properties(properties: typing.MutableMapping[str, typing.Any], s
                                    int(scan_frame_parameters.pixel_size.height * scan_frame_parameters.subscan_fractional_size.width))
     else:
         properties["scan_size"] = scan_frame_parameters.pixel_size.as_tuple()
-    if scan_frame_parameters.line_scan_pixel_length is not None:
+    if scan_frame_parameters.line_scan_vector and scan_frame_parameters.line_scan_pixel_length is not None:
         properties["scan_length"] = scan_frame_parameters.line_scan_pixel_length
     if scan_frame_parameters.subscan_fractional_center is not None:
         properties["subscan_fractional_center"] = scan_frame_parameters.subscan_fractional_center.as_tuple()

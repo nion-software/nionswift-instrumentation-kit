@@ -2912,6 +2912,19 @@ class TestScanControlClass(unittest.TestCase):
             line_scan_graphic_vector = line_scan_graphic.vector
             self.assertEqual(line_scan_vector, (line_scan_graphic_vector[0].as_tuple(), line_scan_graphic_vector[1].as_tuple()))
 
+    def test_scan_after_line_scan_is_off_does_not_record_line_scan_length(self):
+        with self._test_context() as test_context:
+            scan_hardware_source = test_context.scan_hardware_source
+            scan_hardware_source.line_scan_enabled = True
+            frame_parameters = scan_hardware_source.get_current_frame_parameters()
+            frame_parameters.line_scan_pixel_length = 40
+            scan_hardware_source.set_current_frame_parameters(frame_parameters)
+            scan_hardware_source.line_scan_enabled = False
+            scan_hardware_source.start_playing(sync_timeout=5.0)
+            xdata = scan_hardware_source.get_next_xdatas_to_finish(5.0)[0]
+            scan_hardware_source.stop_playing(sync_timeout=5.0)
+            self.assertNotIn("scan_length", xdata.metadata["scan"])
+
     def test_removing_subscan_graphic_disables_subscan(self):
         with self._test_context() as test_context:
             document_controller = test_context.document_controller
