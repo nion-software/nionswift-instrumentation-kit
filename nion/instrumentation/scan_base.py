@@ -414,7 +414,11 @@ def update_scan_data_element_spatial_calibrations(data_element: typing.MutableMa
     center_x_nm = scan_frame_parameters.center_nm.x
     center_y_nm = scan_frame_parameters.center_nm.y
     fov_nm = scan_frame_parameters.fov_nm  # context fov_nm, not actual fov_nm returned from low level
-    if scan_frame_parameters.pixel_size[0] > scan_frame_parameters.pixel_size[1]:
+    if scan_frame_parameters.line_scan_vector and scan_frame_parameters.subscan_fractional_size and scan_frame_parameters.subscan_pixel_size:
+        # a line is one context pixel high, so its pixel size comes from its length, which is a fraction of the context width.
+        context_width_nm = fov_nm * scan_frame_parameters.pixel_size.width / max(scan_frame_parameters.pixel_size)
+        pixel_size_nm = context_width_nm * scan_frame_parameters.subscan_fractional_size.width / scan_frame_parameters.subscan_pixel_size.width
+    elif scan_frame_parameters.pixel_size[0] > scan_frame_parameters.pixel_size[1]:
         fractional_size = scan_frame_parameters.subscan_fractional_size[0] if scan_frame_parameters.subscan_fractional_size else 1.0
         pixel_size = scan_frame_parameters.subscan_pixel_size[0] if scan_frame_parameters.subscan_pixel_size else scan_frame_parameters.pixel_size[0]
         pixel_size_nm = fov_nm * fractional_size / pixel_size
