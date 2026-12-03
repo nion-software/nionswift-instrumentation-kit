@@ -2925,6 +2925,22 @@ class TestScanControlClass(unittest.TestCase):
             scan_hardware_source.stop_playing(sync_timeout=5.0)
             self.assertNotIn("scan_length", xdata.metadata["scan"])
 
+    def test_line_scan_length_does_not_change_calibrated_length_of_line_in_tall_context(self):
+        with self._test_context() as test_context:
+            scan_hardware_source = test_context.scan_hardware_source
+            frame_parameters = scan_hardware_source.get_current_frame_parameters()
+            frame_parameters.fov_nm = 100.0
+            frame_parameters.pixel_size = Geometry.IntSize(height=256, width=128)
+            frame_parameters.line_scan_pixel_length = 40
+            scan_hardware_source.set_current_frame_parameters(frame_parameters)
+            # the context is 100nm high and 50nm wide, so a horizontal line across half of its width is 25nm long.
+            scan_hardware_source.line_scan_vector = ((0.5, 0.25), (0.5, 0.75))
+            scan_hardware_source.line_scan_enabled = True
+            scan_hardware_source.start_playing(sync_timeout=5.0)
+            xdata = scan_hardware_source.get_next_xdatas_to_finish(5.0)[0]
+            scan_hardware_source.stop_playing(sync_timeout=5.0)
+            self.assertAlmostEqual(25.0, xdata.dimensional_calibrations[1].convert_to_calibrated_size(xdata.data_shape[1]))
+
     def test_removing_subscan_graphic_disables_subscan(self):
         with self._test_context() as test_context:
             document_controller = test_context.document_controller
