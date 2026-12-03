@@ -273,6 +273,25 @@ class TestScanControlClass(unittest.TestCase):
             finally:
                 widget.close()
 
+    def test_decrease_subscan_width_stops_at_one(self):
+        with self._test_context() as test_context:
+            document_controller = test_context.document_controller
+            scan_hardware_source = typing.cast(ScanBase.ScanHardwareSource, test_context.scan_hardware_source)
+            model = ScanControlPanel.ScanControlPanelModel(scan_hardware_source, document_controller)
+            scan_panel_controller = ScanControlPanel.ScanPanelController(document_controller, scan_hardware_source)
+            widget = Declarative.DeclarativeWidget(document_controller.ui, document_controller.event_loop, scan_panel_controller)
+            try:
+                self._acquire_one(document_controller, scan_hardware_source)
+                model.subscan_width_str = "1"
+                scan_panel_controller.handle_decrease_subscan_width(widget)
+                self.assertEqual("1", model.subscan_width_str)
+                model.line_scan_checkbox_checked = True
+                model.subscan_width_str = "1"
+                scan_panel_controller.handle_decrease_subscan_width(widget)
+                self.assertEqual("1", model.subscan_width_str)
+            finally:
+                widget.close()
+
     def test_increase_decrease_fields(self):
         # test that the scan panel's step buttons work for pixel time, fov, width, height, and subscan width
         with self._test_context() as test_context:

@@ -216,7 +216,7 @@ class DecreaseSubscanWidthAction(FrameParametersStepAction):
     def _step_frame_parameters(self, frame_parameters: scan_base.ScanFrameParameters, context: Window.ActionContext) -> None:
         subscan_pixel_size = frame_parameters.subscan_pixel_size or frame_parameters.scan_size
         subscan_width = get_subscan_width_override(frame_parameters) or subscan_pixel_size.width
-        set_subscan_width_override(frame_parameters, subscan_width // 2)
+        set_subscan_width_override(frame_parameters, max(1, subscan_width // 2))
 
 
 class IncreaseSubscanWidthAction(FrameParametersStepAction):
