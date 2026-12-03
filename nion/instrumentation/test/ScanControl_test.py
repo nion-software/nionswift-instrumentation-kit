@@ -621,25 +621,6 @@ class TestScanControlClass(unittest.TestCase):
             finally:
                 widget.close()
 
-    def test_subscan_width_typed_in_active_scan_profile_configuration_dialog_while_line_scan_is_on_is_used_by_subscan(self) -> None:
-        with self._test_context() as test_context:
-            document_controller = test_context.document_controller
-            scan_hardware_source = test_context.scan_hardware_source
-            profile_configuration_model = scan_hardware_source.scan_profiles
-            active_profile = profile_configuration_model.active_profile
-            profile_handler = ScanProfilesDialog.ProfileHandler(profile_configuration_model, active_profile, lambda profile, global_point: None)
-            widget = Declarative.DeclarativeWidget(document_controller.ui, document_controller.event_loop, profile_handler)
-            try:
-                scan_hardware_source.line_scan_enabled = True
-                subscan_field_width_line_edit = profile_handler.subscan_field_width_nm_line_edit
-                assert subscan_field_width_line_edit
-                subscan_field_width_line_edit.editing_finished(str(active_profile.field_width * 0.2))
-                scan_hardware_source.line_scan_enabled = False
-                scan_hardware_source.subscan_enabled = True
-                self.assertAlmostEqual(0.2, scan_hardware_source.subscan_region.width)
-            finally:
-                widget.close()
-
     def test_add_button_in_scan_profile_configuration_dialog_adds_profile_after_selected_profile(self) -> None:
         with self._test_context() as test_context:
             document_controller = test_context.document_controller

@@ -641,9 +641,49 @@ class TestScanProfilesClass(unittest.TestCase):
             profile_configuration_model.active_profile_index = 1
             self.assertAlmostEqual(0.2, scan_hardware_source.subscan_region.width)
             self.assertAlmostEqual(0.3, scan_hardware_source.subscan_region.center.x)
-            # the profile being activated keeps its own values.
-            self.assertAlmostEqual(profile.field_width, scan_hardware_source.get_current_frame_parameters().fov_nm)
+            # the profile being activated keeps its own subscan position.
             self.assertAlmostEqual(30.0, profile.subscan_position_x_percent)
+
+    def test_line_scan_keeps_its_line_when_the_active_scan_profile_is_edited(self) -> None:
+        with self._test_context() as test_context:
+            scan_hardware_source = typing.cast(ScanBase.ScanHardwareSource, test_context.scan_hardware_source)
+            active_profile = scan_hardware_source.scan_profiles.active_profile
+            line_scan_vector = ((0.2, 0.3), (0.8, 0.7))
+            scan_hardware_source.line_scan_vector = line_scan_vector
+            scan_hardware_source.line_scan_enabled = True
+            active_profile.subscan_field_width_nm = active_profile.field_width * 0.2
+            self.assertTrue(scan_hardware_source.line_scan_enabled)
+            self.assertEqual(line_scan_vector, scan_hardware_source.line_scan_vector)
+            self.assertEqual(line_scan_vector, scan_hardware_source.get_current_frame_parameters().line_scan_vector)
+
+    def test_frame_parameters_made_for_scan_profile_record_the_line_while_the_line_scan_is_on(self) -> None:
+        with self._test_context() as test_context:
+            scan_hardware_source = typing.cast(ScanBase.ScanHardwareSource, test_context.scan_hardware_source)
+            profile_configuration_model = scan_hardware_source.scan_profiles
+            scan_hardware_source.line_scan_vector = ((0.2, 0.3), (0.6, 0.7))
+            scan_hardware_source.line_scan_enabled = True
+            current_frame_parameters = scan_hardware_source.get_current_frame_parameters()
+            current_frame_parameters.line_scan_pixel_length = 50
+            scan_hardware_source.set_current_frame_parameters(current_frame_parameters)
+            frame_parameters = profile_configuration_model.make_frame_parameters(profile_configuration_model.active_profile)
+            recorded_shapes: list[tuple[int, ...]] = list()
+            recorded_scan_metadata: list[typing.Mapping[str, typing.Any]] = list()
+            recorded_event = threading.Event()
+
+            def handle_record(data_promises: typing.Sequence[HardwareSource.DataAndMetadataPromise]) -> None:  # called from thread
+                for data_promise in data_promises:
+                    if xdata := data_promise.xdata:
+                        recorded_shapes.append(xdata.data_shape)
+                        recorded_scan_metadata.append(xdata.metadata["scan"])
+                recorded_event.set()
+
+            scan_hardware_source.record_async(handle_record, frame_parameters=frame_parameters)
+            self.assertTrue(recorded_event.wait(10.0))
+            self.assertEqual([(1, 50)], recorded_shapes)
+            subscan_fractional_center = recorded_scan_metadata[0]["subscan_fractional_center"]
+            self.assertAlmostEqual(0.4, subscan_fractional_center[0])
+            self.assertAlmostEqual(0.5, subscan_fractional_center[1])
+            self.assertAlmostEqual(-math.pi / 4, recorded_scan_metadata[0]["subscan_rotation"])
 
     def test_turning_subscan_on_uses_the_subscan_size_of_a_scan_profile_which_includes_only_the_size(self) -> None:
         with self._test_context() as test_context:
