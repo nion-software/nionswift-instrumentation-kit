@@ -610,7 +610,7 @@ class ProfileModel(Observable.Observable):
             self.__notify_values_changed()
 
     def write_to_frame_parameters(self, frame_parameters: scan_base.ScanFrameParameters) -> None:
-        """Write every value into the frame parameters, including the subscan values."""
+        """Write every value into the frame parameters, including the subscan values, and clear the line scan vector."""
         frame_parameters.fov_nm = self.__field_width
         frame_parameters.pixel_size = Geometry.IntSize(self.__height, self.__width)
         frame_parameters.pixel_time_us = self.__pixel_time_us
@@ -621,6 +621,8 @@ class ProfileModel(Observable.Observable):
         frame_parameters.subscan_fractional_center = Geometry.FloatPoint(x=self.__subscan_position_x_percent / 100.0, y=self.__subscan_position_y_percent / 100.0)
         frame_parameters.subscan_pixel_width_override = self.__subscan_pixel_width
         frame_parameters.subscan_rotation = self.__subscan_rotation * math.pi / 180.0
+        # the subscan values replace the line scan's, which the scan device keeps and calculates again while the line scan is on.
+        frame_parameters.line_scan_vector = None
 
     def write_values_to_dict(self) -> dict[str, typing.Any]:
         """Return the properties from which the values and the included flags can be restored.
@@ -905,9 +907,8 @@ class ProfileConfigurationModel(Observable.Observable):
         self.__notify_profiles_changed()
 
     def __apply_active_profile(self) -> None:
-        # the values of the parameters the active profile includes become the current values. every current value is written to the
-        # frame parameters, including the subscan values while the subscan is off, so that the scan device's subscan
-        # region and rotation, which turning the subscan on uses, are the current ones.
+        # the values of the parameters the active profile includes become the current values, and every current value,
+        # including the subscan values, is written to the frame parameters.
         self.__current_values.copy_values_from(self.__active_profile, included_by=self.__active_profile)
         frame_parameters = self.__scan_hardware_source.get_current_frame_parameters()
         self.__current_values.write_to_frame_parameters(frame_parameters)
