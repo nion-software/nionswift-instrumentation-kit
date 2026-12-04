@@ -3123,8 +3123,9 @@ class Acquisition:
         self.__task = event_loop.create_task(self.grab_async(on_completion=on_completion, error_handler=error_handler))
 
     def abort_acquire(self) -> None:
-        if self.__data_stream:
-            self.__data_stream.abort_stream()
+        # the acquisition thread may release the data stream during this call, so read it once.
+        if data_stream := self.__data_stream:
+            data_stream.abort_stream()
 
     def wait_acquire(self, timeout: float = 60.0, *, on_periodic: typing.Callable[[], None]) -> None:
         start = time.time()
@@ -3135,8 +3136,9 @@ class Acquisition:
 
     @property
     def progress(self) -> float:
-        if self.__data_stream:
-            return self.__data_stream.progress
+        # the acquisition thread may release the data stream during this call, so read it once.
+        if data_stream := self.__data_stream:
+            return data_stream.progress
         return 0.0
 
     @property
