@@ -116,6 +116,7 @@ import functools
 import gettext
 import logging
 import time
+import traceback
 import typing
 import uuid
 import weakref
@@ -3449,7 +3450,12 @@ def _acquire_data_stream(data_stream: DataStream,
                           progress_task: typing.Optional[asyncio.Task[None]],
                           progress_value_model: Model.PropertyModel[int],
                           is_acquiring_model: Model.PropertyModel[bool]) -> None:
-        acquisition.restore_device_state()
+        # the acquisition has to finish and call its completion function even when restoring the device state fails, so
+        # report the failure here rather than raising it.
+        try:
+            acquisition.restore_device_state()
+        except Exception:
+            traceback.print_exc()
         logger.info(f"{title} finished: {datetime.datetime.now()}" + (" canceled" if acquisition.is_aborted else "") + (" with error" if acquisition.is_error else ""))
         if scan_drift_logger:
             scan_drift_logger.close()
