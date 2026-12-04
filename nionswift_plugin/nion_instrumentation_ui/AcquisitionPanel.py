@@ -2416,6 +2416,11 @@ class AcquisitionController(Declarative.Handler):
         self.__handlers.clear()
         super().close()
 
+    # the acquisition which the panel holds, for testing.
+    @property
+    def _acquisition(self) -> Acquisition.Acquisition | None:
+        return self.__acquisition
+
     @property
     def _method_component_id(self) -> str:
         method_component_handler = typing.cast(AcquisitionMethodComponentHandler | None, self.__acquisition_method_component.selected_item_value_stream.value)
@@ -2455,8 +2460,9 @@ class AcquisitionController(Declarative.Handler):
         return None
 
     def handle_button(self, widget: UserInterfaceModule.Widget) -> None:
-        # handle acquire button, which can either start or stop acquisition.
-        if self.__acquisition and not self.__acquisition.is_finished:
+        # handle acquire button, which can either start or stop acquisition. the acquisition thread finishes before its
+        # finished callback releases the acquisition on the event loop, so a press until then aborts.
+        if self.__acquisition:
             self.__acquisition.abort_acquire()
         else:
             device_component = self.__device_component_stream.value

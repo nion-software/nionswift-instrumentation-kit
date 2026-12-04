@@ -1,4 +1,5 @@
 import contextlib
+import time
 import typing
 import unittest
 
@@ -242,6 +243,34 @@ class TestCameraControlClass(unittest.TestCase):
                 self.assertEqual("eels_image", c.camera_channel_id)
 
             camera_settings_scope()
+
+    def test_cancel_as_acquisition_ends_does_not_start_another(self) -> None:
+        with self.__test_context() as test_context:
+            document_controller = test_context.document_controller
+            acquisition_configuration = AcquisitionPanel.AcquisitionConfiguration(ApplicationData.ApplicationData())
+            acquisition_configuration.acquisition_device_component_id = "camera"
+            acquisition_preferences = AcquisitionPreferences.AcquisitionPreferences(ApplicationData.ApplicationData())
+            acquisition_controller = AcquisitionPanel.AcquisitionController(document_controller, acquisition_configuration, acquisition_preferences)
+            with contextlib.closing(acquisition_controller):
+                acquisition_controller.handle_button(typing.cast(typing.Any, None))
+                acquisition = acquisition_controller._acquisition
+                assert acquisition
+                # start the acquisition thread, and then let it finish while the event loop is busy, as the user
+                # interface may be, so that the finished callback has not run when Cancel is pressed.
+                document_controller.periodic()
+                deadline = time.time() + 10.0
+                while not acquisition.is_finished:
+                    self.assertLess(time.time(), deadline, "the acquisition did not finish")
+                    time.sleep(0.01)
+                acquisition_controller.handle_button(typing.cast(typing.Any, None))
+                self.assertIs(acquisition, acquisition_controller._acquisition)
+                deadline = time.time() + 10.0
+                while acquisition_controller._acquisition and time.time() < deadline:
+                    document_controller.periodic()
+                    time.sleep(0.01)
+                self.assertIsNone(acquisition_controller._acquisition)
+                # release the acquisition, whose data channel holds data item transactions, before the document closes.
+                acquisition = None
 
     def test_scan_drift_interval_without_camera_follows_scan_pixel_time(self) -> None:
         with self.__test_context() as test_context:
