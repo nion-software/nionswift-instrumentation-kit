@@ -1,4 +1,5 @@
 import contextlib
+import threading
 import time
 import typing
 import unittest
@@ -8,6 +9,7 @@ import numpy
 from nion.data import Calibration
 from nion.data import DataAndMetadata
 from nion.device_kit import CameraDevice
+from nion.device_kit import InstrumentDevice
 from nion.instrumentation import Acquisition
 from nion.instrumentation import AcquisitionPreferences
 from nion.instrumentation import camera_base
@@ -86,10 +88,26 @@ class FailingSequenceBeginFrameIndexCamera(AcquisitionTestContextConfiguration.F
         raise RuntimeError("The camera failed to begin.")
 
 
-# return an acquisition controller with a camera sequence of four frames of the camera channel and exposure, selected the
+# a frame index camera which sets preparing_event in its sequence prepare and waits there for resume_event, as a camera
+# which takes a while to arm does.
+class SlowPrepareFrameIndexCamera(AcquisitionTestContextConfiguration.FrameIndexCamera):
+
+    def __init__(self, camera_id: str, instrument: InstrumentDevice.Instrument, *, camera_type: str = "ronchigram") -> None:
+        super().__init__(camera_id, instrument, camera_type=camera_type)
+        self.preparing_event = threading.Event()
+        self.resume_event = threading.Event()
+
+    # runs on the thread of the acquisition.
+    def acquire_sequence_prepare(self, camera_frame_parameters: camera_base.CameraFrameParameters, count: int, **kwargs: typing.Any) -> None:
+        self.preparing_event.set()
+        self.resume_event.wait(10.0)
+        super().acquire_sequence_prepare(camera_frame_parameters, count, **kwargs)
+
+
+# return an acquisition controller with a camera sequence of count frames of the camera channel and exposure, selected the
 # way the test dialog selects it. a test presses the Acquire button by calling handle_button, which doesn't use its widget.
 def make_camera_sequence_controller(document_controller: DocumentController.DocumentController, camera_hardware_source: camera_base.CameraHardwareSource,
-                                    camera_channel_id: str, *, exposure: float = 0.005) -> AcquisitionPanel.AcquisitionController:
+                                    camera_channel_id: str, *, exposure: float = 0.005, count: int = 4) -> AcquisitionPanel.AcquisitionController:
     acquisition_configuration = AcquisitionPanel.AcquisitionConfiguration(ApplicationData.ApplicationData())
     acquisition_preferences = AcquisitionPreferences.AcquisitionPreferences(ApplicationData.ApplicationData())
     acquisition_controller = AcquisitionPanel.AcquisitionController(document_controller, acquisition_configuration, acquisition_preferences)
@@ -97,7 +115,7 @@ def make_camera_sequence_controller(document_controller: DocumentController.Docu
     acquisition_controller._method_component_id = "sequence-acquire"
     camera_component = typing.cast(AcquisitionPanel.CameraAcquisitionDeviceComponentHandler, acquisition_controller._get_device_component_handler("camera"))
     camera_component._set_camera_hardware_source(camera_hardware_source.hardware_source_id, camera_channel_id, exposure)
-    AcquisitionPanel.find_component(acquisition_configuration, "acquisition_method_components", "acquisition_method_component_sequence_acquire").count = 4
+    AcquisitionPanel.find_component(acquisition_configuration, "acquisition_method_components", "acquisition_method_component_sequence_acquire").count = count
     return acquisition_controller
 
 
@@ -536,6 +554,56 @@ class TestCameraControlClass(unittest.TestCase):
                 # the acquisition's tasks end during the next periodic.
                 document_controller.periodic()
                 self.assertFalse(test_context.document_model.data_items[0].is_live, "the result is still live after the sequence stopped")
+
+    def test_camera_sequence_of_one_frame_is_a_single_frame(self) -> None:
+        test_context, _ = self.__frame_index_test_context()
+        with test_context:
+            document_controller = test_context.document_controller
+            camera_hardware_source = test_context.camera_hardware_source
+            with contextlib.closing(make_camera_sequence_controller(document_controller, camera_hardware_source, "ronchigram", count=1)) as acquisition_controller:
+                acquire_task = document_controller.event_loop.create_task(acquisition_controller._acquire())
+                self.assertTrue(run_periodic_until(document_controller, acquire_task.done), "the acquisition didn't finish")
+                # the camera also records the frame into a data item of its own, so the result comes from the map.
+                data_item = acquire_task.result().data_item_map[Acquisition.Channel(camera_hardware_source.hardware_source_id)]
+                self.assertEqual("Sequence Ronchigram 1", data_item.title)
+                xdata = data_item.xdata
+                assert xdata
+                self.assertEqual((3, 11), xdata.data_shape, "the result of one frame isn't a single frame")
+                self.assertEqual(DataAndMetadata.DataDescriptor(False, 0, 2), xdata.data_descriptor, "the result of one frame isn't a single frame")
+
+    def test_cancelled_camera_sequence_leaves_frame_parameters(self) -> None:
+        test_context, camera = self.__frame_index_test_context(is_eels=True)
+        with test_context:
+            document_controller = test_context.document_controller
+            simulator = camera.frame_index_simulator
+            # the camera pauses during its first frame, and the test presses the button again there.
+            simulator.pause_frame_index = 0
+            camera_frame_parameters = test_context.camera_hardware_source.get_current_frame_parameters()
+            with contextlib.closing(make_camera_sequence_controller(document_controller, test_context.camera_hardware_source, "eels_spectrum")) as acquisition_controller:
+                acquisition_controller.handle_button(typing.cast(typing.Any, None))
+                try:
+                    self.assertTrue(run_periodic_until(document_controller, simulator.paused_event.is_set, 10.0), "the camera didn't begin its first frame")
+                    acquisition_controller.handle_button(typing.cast(typing.Any, None))
+                finally:
+                    simulator.resume_event.set()
+                self.assertTrue(run_periodic_until(document_controller, lambda: not acquisition_controller.is_acquiring_model.value), "the sequence didn't stop")
+            self.assertEqual(camera_frame_parameters.as_dict(), test_context.camera_hardware_source.get_current_frame_parameters().as_dict(), "the cancelled sequence changed the camera's settings")
+
+    def test_cancel_while_the_camera_prepares_ends_the_sequence(self) -> None:
+        test_context, frame_index_camera = self.__frame_index_test_context(camera_class=SlowPrepareFrameIndexCamera)
+        camera = typing.cast(SlowPrepareFrameIndexCamera, frame_index_camera)
+        with test_context:
+            document_controller = test_context.document_controller
+            with contextlib.closing(make_camera_sequence_controller(document_controller, test_context.camera_hardware_source, "ronchigram", exposure=10.0)) as acquisition_controller:
+                acquisition_controller.handle_button(typing.cast(typing.Any, None))
+                try:
+                    self.assertTrue(run_periodic_until(document_controller, camera.preparing_event.is_set, 10.0), "the camera didn't begin to prepare")
+                    acquisition_controller.handle_button(typing.cast(typing.Any, None))
+                finally:
+                    camera.resume_event.set()
+                # the sequence would take four exposures of 10 s, so stopping even a frame late misses the limit.
+                self.assertTrue(run_periodic_until(document_controller, lambda: not acquisition_controller.is_acquiring_model.value, 5.0), "the sequence didn't stop when the button was pressed again")
+                self.assertFalse(camera._is_acquire_synchronized_running, "the camera is still acquiring after the sequence stopped")
 
     def test_camera_sequence_estimate_counts_frames(self) -> None:
         # each frame is 3 x 11 float32 pixels, and each spectrum has the size of one row of its frame. the camera, its exposure
