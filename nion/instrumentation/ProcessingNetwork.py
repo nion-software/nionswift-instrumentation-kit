@@ -1,0 +1,210 @@
+"""A processing network, which processes and stores the updates of an orchestrator's tracks.
+
+The network routes each update of a channel to the nodes which its routes name for the channel. A node processes what
+it receives and forwards the result to the nodes connected to it, which form a fixed graph. A node forwards each update
+as it arrives, partial or complete, so that a result is visible while it is acquired.
+
+A node which fails aborts the run of the orchestrator.
+
+This module is experimental. Its interface may change from one release to the next.
+"""
+
+from __future__ import annotations
+
+import abc
+import dataclasses
+import typing
+
+import numpy.typing
+
+from nion.data import DataAndMetadata
+from nion.instrumentation import AcquisitionExecutor
+from nion.instrumentation import AcquisitionOrchestrator
+from nion.swift.model import DataItem
+from nion.swift.model import DocumentModel
+from nion.utils import Event
+
+# the data of an update is an array of any element type.
+_NDArray = numpy.typing.NDArray[typing.Any]
+
+
+class ProcessingNode(abc.ABC):
+    """A node of a processing network, which receives updates and forwards them to the nodes connected to it."""
+
+    def __init__(self) -> None:
+        self.__children = list[ProcessingNode]()
+
+    def connect(self, child: ProcessingNode) -> None:
+        """Connect the child node, so that it receives what this node forwards."""
+        self.__children.append(child)
+
+    def receive(self, channel: AcquisitionExecutor.ExecutorChannel, channel_update: AcquisitionExecutor.ChannelUpdate, is_frame_complete: bool) -> None:
+        """Receive the update of the channel."""
+        self._receive(channel, channel_update, is_frame_complete)
+
+    def track_finished(self, track_id: str) -> None:
+        """Receive the end of the track, whether it completed, aborted, or failed."""
+        self._track_finished(track_id)
+
+    def _forward(self, channel: AcquisitionExecutor.ExecutorChannel, channel_update: AcquisitionExecutor.ChannelUpdate, is_frame_complete: bool) -> None:
+        for child in self.__children:
+            child.receive(channel, channel_update, is_frame_complete)
+
+    @abc.abstractmethod
+    def _receive(self, channel: AcquisitionExecutor.ExecutorChannel, channel_update: AcquisitionExecutor.ChannelUpdate, is_frame_complete: bool) -> None: ...
+
+    def _track_finished(self, track_id: str) -> None:
+        for child in self.__children:
+            child.track_finished(track_id)
+
+
+class AssembledDataSink(typing.Protocol):
+    """The storage of the result of one channel."""
+
+    def update(self, data: _NDArray, src_slice: AcquisitionExecutor.SliceType, dest_slice: AcquisitionExecutor.SliceType,
+               data_metadata: DataAndMetadata.DataMetadata, is_complete: bool) -> None:
+        """Write the source slice of the data into the destination slice of the result.
+
+        The data metadata describes the whole result. is_complete is whether the update completes the current frame.
+        """
+        ...
+
+    def finish(self) -> None:
+        """End the storage of the result, once no update follows."""
+        ...
+
+
+class DataItemAssembledDataSink(AssembledDataSink):
+    """The storage of a channel's result in a data item.
+
+    The data item is live, and the document writes its changes to disk only once the sink finishes, as for the data item
+    of an acquisition through a data stream.
+    """
+
+    def __init__(self, document_model: DocumentModel.DocumentModel) -> None:
+        self.__document_model = document_model
+        self.__data_item: DataItem.DataItem | None = None
+        self.__transaction: DocumentModel.Transaction | None = None
+
+    def begin(self, data_item: DataItem.DataItem) -> None:
+        """Begin writing into the data item, whose data has the shape and data type of the result.
+
+        Call it once, before the first update.
+        """
+        assert self.__data_item is None
+        self.__data_item = data_item
+        data_item.increment_data_ref_count()
+        self.__transaction = self.__document_model.item_transaction(data_item)
+        self.__document_model.begin_data_item_live(data_item)
+
+    def update(self, data: _NDArray, src_slice: AcquisitionExecutor.SliceType, dest_slice: AcquisitionExecutor.SliceType,
+               data_metadata: DataAndMetadata.DataMetadata, is_complete: bool) -> None:
+        assert self.__data_item is not None
+        source_data_and_metadata = DataAndMetadata.new_data_and_metadata(data, data_descriptor=data_metadata.data_descriptor)
+        self.__document_model.update_data_item_partial(self.__data_item, data_metadata, source_data_and_metadata, src_slice, dest_slice)
+
+    def finish(self) -> None:
+        if self.__transaction is not None and self.__data_item is not None:
+            self.__transaction.close()
+            self.__transaction = None
+            self.__document_model.end_data_item_live(self.__data_item)
+            self.__data_item.decrement_data_ref_count()
+
+
+class TransformNode(ProcessingNode):
+    """A node which transforms each update which it receives and forwards the result."""
+
+    def __init__(self, transform: typing.Callable[[AcquisitionExecutor.ChannelUpdate], AcquisitionExecutor.ChannelUpdate]) -> None:
+        super().__init__()
+        self.__transform = transform
+
+    def _receive(self, channel: AcquisitionExecutor.ExecutorChannel, channel_update: AcquisitionExecutor.ChannelUpdate, is_frame_complete: bool) -> None:
+        self._forward(channel, self.__transform(channel_update), is_frame_complete)
+
+
+class ExitNode(ProcessingNode):
+    """A node which writes each update which it receives into its sink, and finishes the sink when the track ends."""
+
+    def __init__(self, sink: AssembledDataSink) -> None:
+        super().__init__()
+        self.__sink = sink
+
+    def _receive(self, channel: AcquisitionExecutor.ExecutorChannel, channel_update: AcquisitionExecutor.ChannelUpdate, is_frame_complete: bool) -> None:
+        dest_slice = channel_update.dest_slice if channel_update.dest_slice is not None else channel_update.data_slice
+        self.__sink.update(channel_update.data, channel_update.data_slice, dest_slice, channel_update.metadata, is_frame_complete)
+        self._forward(channel, channel_update, is_frame_complete)
+
+    def _track_finished(self, track_id: str) -> None:
+        self.__sink.finish()
+        super()._track_finished(track_id)
+
+
+@dataclasses.dataclass(frozen=True)
+class _Route:
+    """A route of the updates of a channel to a node.
+
+    channel: the channel of the updates.
+    track_id: the track of the updates, or None for every track.
+    node: the node which receives the updates.
+    """
+
+    channel: AcquisitionExecutor.ExecutorChannel
+    track_id: str | None
+    node: ProcessingNode
+
+
+class ProcessingNetwork:
+    """Routes the updates of an orchestrator's tracks to the nodes of a processing network."""
+
+    def __init__(self) -> None:
+        self.__routes = list[_Route]()
+        self.__orchestrator: AcquisitionOrchestrator.AcquisitionOrchestrator | None = None
+        self.__listeners = list[Event.EventListener]()
+
+    def add_route(self, node: ProcessingNode, channel: AcquisitionExecutor.ExecutorChannel, *, track_id: str | None = None) -> None:
+        """Route the updates of the channel to the node, and the end of each track from which they come.
+
+        The track id limits the route to the updates of that track.
+        """
+        self.__routes.append(_Route(channel, track_id, node))
+
+    def attach(self, orchestrator: AcquisitionOrchestrator.AcquisitionOrchestrator) -> None:
+        """Begin routing the updates of the orchestrator's tracks."""
+        self.__orchestrator = orchestrator
+        self.__listeners = [
+            orchestrator.update_ready_event.listen(self.__handle_update),
+            orchestrator.track_finished_event.listen(self.__handle_track_finished),
+        ]
+
+    def detach(self) -> None:
+        """Stop routing the updates of the orchestrator's tracks."""
+        self.__listeners = list()
+        self.__orchestrator = None
+
+    # the orchestrator's events catch the exceptions of their listeners, so the network reports a node's failure to the
+    # orchestrator.
+    def __report_error(self, exception: Exception) -> None:
+        if self.__orchestrator is not None:
+            self.__orchestrator.report_error(exception)
+
+    def __handle_update(self, track_id: str, step_id: str, update: AcquisitionExecutor.AcquisitionUpdate) -> None:
+        for channel, channel_update in update.channel_updates.items():
+            for route in self.__routes:
+                if route.channel == channel and route.track_id in (None, track_id):
+                    try:
+                        route.node.receive(channel, channel_update, update.is_frame_complete)
+                    except Exception as exception:
+                        self.__report_error(exception)
+                        return
+
+    def __handle_track_finished(self, track_id: str) -> None:
+        # a node with several routes receives the end of the track once.
+        nodes = list[ProcessingNode]()
+        for route in self.__routes:
+            if route.track_id in (None, track_id) and route.node not in nodes:
+                nodes.append(route.node)
+        for node in nodes:
+            try:
+                node.track_finished(track_id)
+            except Exception as exception:
+                self.__report_error(exception)
