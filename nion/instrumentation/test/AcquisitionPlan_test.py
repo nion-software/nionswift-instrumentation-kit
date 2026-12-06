@@ -1,0 +1,139 @@
+import asyncio
+import time
+import typing
+import unittest
+
+import numpy
+import numpy.typing
+
+from nion.data import DataAndMetadata
+from nion.instrumentation import AcquisitionDescription
+from nion.instrumentation import AcquisitionExecutor
+from nion.instrumentation import AcquisitionPlan
+from nion.instrumentation import ProcessingNetwork
+from nion.instrumentation import camera_base
+from nion.instrumentation.test import AcquisitionTestContext
+from nion.instrumentation.test import AcquisitionTestContextConfiguration
+from nion.swift.test import TestContext
+
+
+# a sink which stores the result in an array, allocated by its first update.
+class NumpyAssembledDataSink(ProcessingNetwork.AssembledDataSink):
+
+    def __init__(self) -> None:
+        self.data: numpy.typing.NDArray[typing.Any] | None = None
+
+    def update(self, data: numpy.typing.NDArray[typing.Any], src_slice: AcquisitionExecutor.SliceType, dest_slice: AcquisitionExecutor.SliceType,
+               data_metadata: DataAndMetadata.DataMetadata, is_complete: bool) -> None:
+        if self.data is None:
+            self.data = numpy.zeros(data_metadata.data_shape, data_metadata.data_dtype)
+        self.data[dest_slice] = data[src_slice]
+
+    def finish(self) -> None:
+        pass
+
+
+# return a unit step of a sequence of count frames of the camera, with the exposure in milliseconds.
+def make_camera_sequence_step(camera_hardware_source: camera_base.CameraHardwareSource, exposure_ms: float, count: int) -> AcquisitionDescription.UnitStep:
+    frame_parameters = camera_hardware_source.get_current_frame_parameters()
+    frame_parameters.exposure_ms = exposure_ms
+    camera_spec = AcquisitionDescription.CameraSpec(camera_hardware_source.hardware_source_id, frame_parameters.as_dict(), (AcquisitionDescription.ChannelSpec(None),))
+    return AcquisitionDescription.UnitStep((camera_spec,), burst_count=count)
+
+
+# run the event loop until the condition holds, and return whether it held within the timeout.
+def run_until(condition: typing.Callable[[], bool], timeout: float = 10.0) -> bool:
+    async def wait_for_condition() -> None:
+        deadline = time.monotonic() + timeout
+        while not condition() and time.monotonic() < deadline:
+            await asyncio.sleep(0.005)
+
+    asyncio.get_event_loop().run_until_complete(wait_for_condition())
+    return condition()
+
+
+class TestAcquisitionPlanClass(unittest.TestCase):
+
+    def setUp(self) -> None:
+        AcquisitionTestContext.begin_leaks()
+        self._test_setup = TestContext.TestSetup()
+
+    def tearDown(self) -> None:
+        self._test_setup = typing.cast(typing.Any, None)
+        AcquisitionTestContext.end_leaks(self)
+
+    def test_estimate_plan_of_a_camera_sequence(self) -> None:
+        with AcquisitionTestContext.test_context() as test_context:
+            camera_hardware_source = test_context.camera_hardware_source
+            height, width = camera_hardware_source.get_expected_dimensions(camera_hardware_source.get_current_frame_parameters())
+            estimate = AcquisitionPlan.estimate_plan(make_camera_sequence_step(camera_hardware_source, 5, 4))
+            self.assertAlmostEqual(0.02, estimate.duration)
+            # four frames of float32 pixels.
+            self.assertEqual(4 * height * width * 4, estimate.storage_bytes)
+
+    def test_acquisition_run_acquires_every_frame_and_finishes(self) -> None:
+        with AcquisitionTestContext.test_context() as test_context:
+            camera_hardware_source = test_context.camera_hardware_source
+            height, width = camera_hardware_source.get_expected_dimensions(camera_hardware_source.get_current_frame_parameters())
+            sink = NumpyAssembledDataSink()
+            network = ProcessingNetwork.ProcessingNetwork()
+            network.add_route(ProcessingNetwork.ExitNode(sink), AcquisitionExecutor.ExecutorChannel(camera_hardware_source.hardware_source_id))
+            run = AcquisitionPlan.AcquisitionRun(make_camera_sequence_step(camera_hardware_source, 5, 4), network)
+            errors = list[Exception | None]()
+            # the listener delivers the event until the test ends.
+            listener = run.finished_event.listen(errors.append)
+            run.start(asyncio.get_event_loop())
+            self.assertTrue(run_until(lambda: run.is_finished), "the run didn't finish")
+            self.assertEqual([None], errors)
+            self.assertFalse(run.is_aborted)
+            assert sink.data is not None
+            self.assertEqual((4, height, width), sink.data.shape)
+            self.assertTrue(numpy.all(sink.data != 0), "a frame of the sequence is missing")
+
+    def test_acquisition_run_abort_reports_no_error(self) -> None:
+        configuration = AcquisitionTestContextConfiguration.AcquisitionTestContextConfiguration()
+        with AcquisitionTestContext.test_context(configuration) as test_context:
+            camera_hardware_source = test_context.camera_hardware_source
+            # the sequence would take four exposures of 2 s, and the run aborts once the camera acquires.
+            run = AcquisitionPlan.AcquisitionRun(make_camera_sequence_step(camera_hardware_source, 2000, 4), ProcessingNetwork.ProcessingNetwork())
+            run.start(asyncio.get_event_loop())
+            self.assertTrue(run_until(lambda: configuration.ronchigram_camera_device._is_acquire_synchronized_running), "the camera didn't begin the sequence")
+            run.abort()
+            self.assertTrue(run_until(lambda: run.is_finished, 5.0), "the run didn't stop")
+            self.assertTrue(run.is_aborted)
+            self.assertIsNone(run.error)
+
+    def test_cancelled_run_stops_the_camera(self) -> None:
+        # the application cancels its tasks when it quits.
+        configuration = AcquisitionTestContextConfiguration.AcquisitionTestContextConfiguration()
+        with AcquisitionTestContext.test_context(configuration) as test_context:
+            camera_hardware_source = test_context.camera_hardware_source
+            camera_frame_parameters = camera_hardware_source.get_current_frame_parameters()
+            event_loop = asyncio.get_event_loop()
+            # the sequence would take four exposures of 2 s.
+            run = AcquisitionPlan.AcquisitionRun(make_camera_sequence_step(camera_hardware_source, 2000, 4), ProcessingNetwork.ProcessingNetwork())
+            errors = list[Exception | None]()
+            # the listener delivers the event until the test ends.
+            listener = run.finished_event.listen(errors.append)
+            tasks_before_run = asyncio.all_tasks(event_loop)
+            run.start(event_loop)
+            (run_task,) = asyncio.all_tasks(event_loop) - tasks_before_run
+            self.assertTrue(run_until(lambda: configuration.ronchigram_camera_device._is_acquire_synchronized_running), "the camera didn't begin the sequence")
+            run_task.cancel()
+            self.assertTrue(run_until(run_task.done, 5.0), "the run's task didn't end")
+            self.assertFalse(configuration.ronchigram_camera_device._is_acquire_synchronized_running, "the camera is still acquiring after the run's task ended")
+            self.assertEqual(camera_frame_parameters.as_dict(), camera_hardware_source.get_current_frame_parameters().as_dict(), "the run changed the camera's settings")
+            self.assertEqual([None], errors)
+            self.assertTrue(run.is_aborted)
+
+    def test_acquisition_run_start_twice_raises(self) -> None:
+        with AcquisitionTestContext.test_context() as test_context:
+            run = AcquisitionPlan.AcquisitionRun(make_camera_sequence_step(test_context.camera_hardware_source, 5, 1), ProcessingNetwork.ProcessingNetwork())
+            run.start(asyncio.get_event_loop())
+            with self.assertRaises(AcquisitionPlan.AcquisitionRunStateError):
+                run.start(asyncio.get_event_loop())
+            self.assertTrue(run_until(lambda: run.is_finished), "the run didn't finish")
+
+
+if __name__ == "__main__":
+    unittest.main()
