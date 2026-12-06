@@ -2117,24 +2117,25 @@ class StreamStreamer(Stream.ValueStream[T], typing.Generic[T]):
 
 
 class TimeSpaceUsageStream(Stream.ValueStream[TimeSpaceUsage]):
-    """A stream of the time/space usage which the backend estimates for the method and device components.
+    """A stream of the time/space usage which the chosen backend estimates for the method and device components.
 
     When the selected method or device component changes, this object informs the method component of the new device
     so that the method component fires its time space usage changed event when the device's time/space usage changes.
-    It also listens for the method to fire time space usage changed events, updating the value of this stream from the
-    backend when that happens.
+    It also listens for the method to fire time space usage changed events, and for the chosen backend to change,
+    updating the value of this stream from the backend when either happens.
     """
 
     def __init__(self,
                  method_component_stream: Stream.AbstractStream[AcquisitionMethodComponentHandler],
                  device_component_stream: Stream.AbstractStream[AcquisitionDeviceComponentHandler],
-                 backend: AcquisitionBackend) -> None:
+                 backend_stream: Stream.AbstractStream[AcquisitionBackend]) -> None:
         super().__init__()
         self.__method_component_stream = method_component_stream
         self.__device_component_stream = device_component_stream
-        self.__backend = backend
+        self.__backend_stream = backend_stream
         self.__method_component_stream_listener = method_component_stream.value_stream.listen(weak_partial(TimeSpaceUsageStream.__method_component_changed, self))
         self.__device_component_stream_listener = device_component_stream.value_stream.listen(weak_partial(TimeSpaceUsageStream.__device_component_changed, self))
+        self.__backend_stream_listener = backend_stream.value_stream.listen(weak_partial(TimeSpaceUsageStream.__backend_changed, self))
         self.__time_space_usage_changed_event_listener: Event.EventListener | None = None
         self.__device_component_changed(device_component_stream.value)
         self.__method_component_changed(method_component_stream.value)
@@ -2154,9 +2155,15 @@ class TimeSpaceUsageStream(Stream.ValueStream[TimeSpaceUsage]):
             self.__time_space_usage_changed_event_listener = None
             self.value = TimeSpaceUsage(None, None)
 
+    def __backend_changed(self, backend: AcquisitionBackend | None) -> None:
+        method_component = self.__method_component_stream.value
+        if method_component:
+            self.__time_space_usage_changed(method_component)
+
     def __time_space_usage_changed(self, method_component: AcquisitionMethodComponentHandler) -> None:
         device_component = self.__device_component_stream.value
-        self.value = self.__backend.get_time_space_usage(device_component, method_component) if device_component else TimeSpaceUsage(None, None)
+        backend = self.__backend_stream.value
+        self.value = backend.get_time_space_usage(device_component, method_component) if device_component and backend else TimeSpaceUsage(None, None)
 
 
 class BytesToStringConverter(Converter.ConverterLike[float, str]):
@@ -2476,11 +2483,11 @@ class AcquisitionController(Declarative.Handler):
 
         self.button_enabled_model = Model.StreamValueModel(StreamStreamer[bool](Stream.MapStream[AcquisitionDeviceComponentHandler, Stream.AbstractStream[bool]](self.__device_component_stream, get_acquire_valid_value_stream)))
 
-        # the backend which estimates and runs the acquisitions.
-        self.__backend: AcquisitionBackend = DataStreamAcquisitionBackend(document_controller)
+        # the stream of the backend which estimates and runs the acquisitions.
+        self.__backend_stream = Stream.ConstantStream[AcquisitionBackend](DataStreamAcquisitionBackend(document_controller))
 
-        # create the stream of time/space usage with method/device component streams and the backend as inputs.
-        time_space_usage_stream = TimeSpaceUsageStream(self.__method_component_stream, self.__device_component_stream, self.__backend)
+        # create the stream of time/space usage with method/device component streams and the backend stream as inputs.
+        time_space_usage_stream = TimeSpaceUsageStream(self.__method_component_stream, self.__device_component_stream, self.__backend_stream)
 
         # break out the time and space for use in the UI.
         self.time_usage_model = Model.StreamValueModel[float](Stream.MapStream(time_space_usage_stream, operator.attrgetter("time")))
@@ -2610,7 +2617,9 @@ class AcquisitionController(Declarative.Handler):
                           finished_callback_fn: typing.Callable[[], None],
                           error_handler: typing.Callable[[Exception], None] | None) -> PanelAcquisition:
         """Start the acquisition which the device and method components describe, and return it."""
-        acquisition = self.__backend.start_acquisition(device_component, method_component, self.progress_value_model, self.is_acquiring_model, finished_callback_fn, error_handler)
+        backend = self.__backend_stream.value
+        assert backend
+        acquisition = backend.start_acquisition(device_component, method_component, self.progress_value_model, self.is_acquiring_model, finished_callback_fn, error_handler)
         # begin the acquisition in the session only once the backend has started it, so that a build or a start which
         # fails doesn't advance the acquisition index. the data items take the index when they are created, which is later.
         Acquisition.session_manager.begin_acquisition(self.document_controller.document_model)
