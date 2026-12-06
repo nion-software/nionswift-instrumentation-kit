@@ -31,6 +31,7 @@ import numpy.typing
 from nion.data import Calibration
 from nion.data import DataAndMetadata
 from nion.instrumentation import Acquisition
+from nion.instrumentation import AcquisitionExecutor
 from nion.instrumentation import AcquisitionPreferences
 from nion.instrumentation import DriftTracker
 from nion.instrumentation import HardwareSource
@@ -2394,6 +2395,194 @@ class CameraDeviceSequenceStreamDelegate(CameraDeviceStreamInterface):
             self.__partial_data_info = self.__camera_hardware_source.acquire_sequence_continue()
         else:
             self.__partial_data_info = typing.cast(typing.Any, None)
+
+
+class CameraAcquisitionExecutor(AcquisitionExecutor.AcquisitionExecutor):
+    """Acquires a sequence of frames through the camera's sequence methods.
+
+    The executor's frame parameters are the camera's current frame parameters while it runs, and it restores the
+    camera's earlier frame parameters when it finishes or aborts. The metadata of each update holds the camera's
+    properties and the instrument's properties, as the metadata of a camera sequence through a data stream does.
+
+    A thread of its own calls the camera's continue method, so that advance, which runs on the event loop, doesn't wait
+    for the camera. The next advance raises an exception which a camera call raised on that thread.
+    """
+
+    def __init__(self, camera_hardware_source: CameraHardwareSource, camera_frame_parameters: CameraFrameParameters, count: int) -> None:
+        super().__init__()
+        self.__camera_hardware_source = camera_hardware_source
+        self.__camera_frame_parameters = copy.deepcopy(camera_frame_parameters)
+        self.__count = count
+        self.__channel = AcquisitionExecutor.ExecutorChannel(camera_hardware_source.hardware_source_id)
+        self.__completed_count = 0
+        self.__is_sequence_begun = False
+
+        # the camera's current frame parameters, kept in prepare and restored in finish or abort, and the instrument's
+        # properties, gathered in prepare.
+        self.__original_camera_frame_parameters: CameraFrameParameters | None = None
+        self.__instrument_metadata: dict[str, typing.Any] = dict()
+
+        # the polling thread and the state which it shares with the event loop thread. the lock protects the latest
+        # calibrated data, its valid count and whether it is complete, and an exception raised by a camera call.
+        self.__polling_thread: threading.Thread | None = None
+        self.__polling_stop_event = threading.Event()
+        self.__polling_lock = threading.Lock()
+        self.__xdata: DataAndMetadata.DataAndMetadata | None = None
+        self.__valid_count = 0
+        self.__is_complete = False
+        self.__polling_error: Exception | None = None
+
+        # a working camera may deliver its frames in batches, or its first frame some time after it begins, so the
+        # timeout allows 60 s between updates, as a camera sequence through a data stream does, or three exposures if
+        # that is longer.
+        self.__timeout = max(60.0, camera_frame_parameters.exposure_ms / 1000.0 * 3.0)
+
+        # a continue call in progress when the cancel arrives returns within a few exposures, so an abort waits that long
+        # for the polling thread, or 10 s if that is longer.
+        self.__abort_wait = max(10.0, camera_frame_parameters.exposure_ms / 1000.0 * 6.0)
+
+    @property
+    def timeout(self) -> float | None:
+        return self.__timeout
+
+    @property
+    def expected_count(self) -> int | None:
+        return self.__count
+
+    @property
+    def completed_count(self) -> int:
+        return self.__completed_count
+
+    @property
+    def estimated_duration(self) -> float | None:
+        return self.__camera_frame_parameters.exposure_ms / 1000.0 * self.__count
+
+    @property
+    def channel_footprints(self) -> typing.Mapping[AcquisitionExecutor.ExecutorChannel, DataAndMetadata.DataMetadata]:
+        # the camera's data type is known only once it acquires, so the footprint takes float32, the data type of the
+        # result of a camera sequence. the frame has the shape of the data which the camera delivers, which is one row
+        # for a camera which delivers a frame of one row as 1D data.
+        frame_data_shape = self.__camera_hardware_source.get_frame_data_shape(self.__camera_frame_parameters)
+        frame_shape = frame_data_shape[-1:] if self.__camera_frame_parameters.processing == "sum_project" else frame_data_shape
+        return {self.__channel: DataAndMetadata.DataMetadata(data_shape=(self.__count,) + frame_shape, data_dtype=numpy.float32)}
+
+    # runs on a worker thread.
+    def _prepare(self) -> None:
+        instrument_controller = typing.cast(InstrumentController, Registry.get_component("stem_controller"))
+        STEMController.update_instrument_properties(self.__instrument_metadata, instrument_controller, self.__camera_hardware_source.camera)
+        self.__original_camera_frame_parameters = self.__camera_hardware_source.get_current_frame_parameters()
+        self.__camera_hardware_source.set_current_frame_parameters(self.__camera_frame_parameters)
+        self.__camera_hardware_source.acquire_sequence_prepare(self.__count)
+
+    # runs on a worker thread.
+    def _start(self) -> None:
+        partial_data = self.__camera_hardware_source.acquire_sequence_begin(self.__camera_frame_parameters, self.__count)
+        self.__is_sequence_begun = True
+        self.__store_partial_data(partial_data)
+        # a daemon thread, so that a camera which never returns from continue doesn't keep the application from exiting.
+        self.__polling_thread = threading.Thread(target=self.__poll_camera, args=(partial_data,), name="camera acquisition polling", daemon=True)
+        self.__polling_thread.start()
+
+    # runs on the polling thread. it ends after a complete or canceled result, after an exception, or when the executor
+    # stops, and leaves ending or canceling the sequence to finish and abort.
+    def __poll_camera(self, partial_data: PartialData) -> None:
+        try:
+            while not partial_data.is_complete and not partial_data.is_canceled and not self.__polling_stop_event.is_set():
+                partial_data = self.__camera_hardware_source.acquire_sequence_continue()
+                self.__store_partial_data(partial_data)
+        except Exception as exception:
+            with self.__polling_lock:
+                self.__polling_error = exception
+
+    # runs on the thread which called the camera. the camera replaces the metadata of its data during its next continue,
+    # so the metadata is copied here.
+    def __store_partial_data(self, partial_data: PartialData) -> None:
+        uncropped_xdata = partial_data.xdata
+        valid_count = partial_data.valid_count
+        assert valid_count is not None
+        acquisition_data = AcquisitionData()
+        acquisition_data.metadata.update(copy.deepcopy(dict(uncropped_xdata.metadata)))
+        self.__camera_hardware_source.update_camera_properties(acquisition_data, self.__camera_frame_parameters)
+        metadata = acquisition_data.metadata
+        # the frame number, integration count and valid rows describe a single frame, which is misleading for a sequence.
+        hardware_source_metadata = metadata.setdefault("hardware_source", dict())
+        for key in ("frame_number", "integration_count", "valid_rows"):
+            hardware_source_metadata.pop(key, None)
+        metadata["instrument"] = copy.deepcopy(self.__instrument_metadata)
+        data_calibrations = self.__camera_hardware_source.get_camera_calibrations(self.__camera_frame_parameters)
+        data_intensity_calibration = self.__camera_hardware_source.get_camera_intensity_calibration(self.__camera_frame_parameters)
+        xdata = crop_and_calibrate(uncropped_xdata, 0, None, data_calibrations, data_intensity_calibration, metadata)
+        with self.__polling_lock:
+            self.__xdata = xdata
+            self.__valid_count = valid_count
+            self.__is_complete = partial_data.is_complete
+
+    # runs on the event loop thread, and calls no camera method. the camera goes on writing later frames into the data
+    # of the stored result, so an update covers only the frames which the result reports as valid.
+    def _advance(self) -> bool:
+        with self.__polling_lock:
+            xdata = self.__xdata
+            valid_count = self.__valid_count
+            is_complete = self.__is_complete
+            polling_error = self.__polling_error
+        assert xdata is not None
+        if valid_count > self.__completed_count:
+            data = xdata.data
+            assert data is not None
+            data_slice = (slice(self.__completed_count, valid_count),) + (slice(None),) * (data.ndim - 1)
+            channel_update = AcquisitionExecutor.ChannelUpdate(data, data_slice, None, xdata.data_metadata)
+            self._send_update(AcquisitionExecutor.AcquisitionUpdate({self.__channel: channel_update}, True))
+            self.__completed_count = valid_count
+        if polling_error is not None:
+            raise polling_error
+        return is_complete
+
+    # runs on a worker thread.
+    def _finish(self) -> None:
+        # the polling thread ends by itself after a complete result. the stop event ends it after its current call
+        # otherwise, so that the sequence doesn't end while the thread still calls the camera.
+        self.__polling_stop_event.set()
+        if self.__polling_thread is not None:
+            self.__polling_thread.join()
+        try:
+            self.__camera_hardware_source.acquire_sequence_end()
+        finally:
+            # an abort which follows, as after a failure of finish, doesn't end the sequence again.
+            self.__is_sequence_begun = False
+            self.__restore_camera_frame_parameters()
+
+    # runs on a worker thread.
+    def _abort(self) -> None:
+        self.__polling_stop_event.set()
+        try:
+            self.__camera_hardware_source.acquire_sequence_cancel()
+            is_polling = False
+            if self.__polling_thread is not None:
+                self.__polling_thread.join(self.__abort_wait)
+                is_polling = self.__polling_thread.is_alive()
+                if is_polling:
+                    logging.debug(f"{self.__camera_hardware_source.hardware_source_id}: the camera didn't return from continue within {self.__abort_wait:.1f} s of the abort.")
+            # abort ends a sequence which began, as finish does. a camera which is still in continue isn't called again.
+            if self.__is_sequence_begun and not is_polling:
+                self.__camera_hardware_source.acquire_sequence_end()
+        finally:
+            self.__restore_camera_frame_parameters()
+
+    def __restore_camera_frame_parameters(self) -> None:
+        if self.__original_camera_frame_parameters is not None:
+            self.__camera_hardware_source.set_current_frame_parameters(self.__original_camera_frame_parameters)
+
+
+def make_camera_sequence_executor(camera_hardware_source: CameraHardwareSource, camera_frame_parameters: CameraFrameParameters,
+                                  count: int, *, processing: str | None = None) -> CameraAcquisitionExecutor:
+    """Return an executor which acquires a sequence of count frames with the frame parameters.
+
+    The processing replaces that of the frame parameters: None for whole frames, or "sum_project" for frames summed into
+    one row by the camera.
+    """
+    camera_frame_parameters = copy.deepcopy(camera_frame_parameters)
+    camera_frame_parameters.processing = processing
+    return CameraAcquisitionExecutor(camera_hardware_source, camera_frame_parameters, count)
 
 
 class CameraDataStream(Acquisition.DataStream):
