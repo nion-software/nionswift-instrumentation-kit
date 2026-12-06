@@ -1,0 +1,146 @@
+import asyncio
+import typing
+import unittest
+
+import numpy
+import numpy.typing
+
+from nion.data import DataAndMetadata
+from nion.instrumentation import AcquisitionExecutor
+from nion.instrumentation import AcquisitionOrchestrator
+from nion.instrumentation import AcquisitionTrack
+from nion.instrumentation import ProcessingNetwork
+from nion.swift.model import DataItem
+from nion.swift.test import TestContext
+
+CHANNEL = AcquisitionExecutor.ExecutorChannel("camera")
+
+
+# run the coroutine to its end on a new event loop. one which takes longer than 10 s fails the test with TimeoutError.
+def run_with_timeout(coroutine: typing.Awaitable[None]) -> None:
+    asyncio.run(asyncio.wait_for(coroutine, 10.0))
+
+
+# return an update of the whole data.
+def make_channel_update(data: numpy.typing.NDArray[typing.Any]) -> AcquisitionExecutor.ChannelUpdate:
+    data_slice = (slice(None),) * data.ndim
+    return AcquisitionExecutor.ChannelUpdate(data, data_slice, None, DataAndMetadata.DataMetadata(data_shape=data.shape, data_dtype=data.dtype))
+
+
+# a sink which stores the result in an array, allocated by its first update, and records whether it finished.
+class NumpyAssembledDataSink(ProcessingNetwork.AssembledDataSink):
+
+    def __init__(self) -> None:
+        self.data: numpy.typing.NDArray[typing.Any] | None = None
+        self.is_finished = False
+
+    def update(self, data: numpy.typing.NDArray[typing.Any], src_slice: AcquisitionExecutor.SliceType, dest_slice: AcquisitionExecutor.SliceType,
+               data_metadata: DataAndMetadata.DataMetadata, is_complete: bool) -> None:
+        if self.data is None:
+            self.data = numpy.zeros(data_metadata.data_shape, data_metadata.data_dtype)
+        self.data[dest_slice] = data[src_slice]
+
+    def finish(self) -> None:
+        self.is_finished = True
+
+
+# an executor without devices which sends count updates of the fill value on its channel, one for each advance.
+class FakeExecutor(AcquisitionExecutor.AcquisitionExecutor):
+
+    def __init__(self, hardware_source_id: str, count: int, fill_value: float = 1.0) -> None:
+        super().__init__()
+        self.__channel = AcquisitionExecutor.ExecutorChannel(hardware_source_id)
+        self.__count = count
+        self.__fill_value = fill_value
+        self.__delivered_count = 0
+
+    def _prepare(self) -> None:
+        pass
+
+    def _start(self) -> None:
+        pass
+
+    def _advance(self) -> bool:
+        self.__delivered_count += 1
+        self._send_update(AcquisitionExecutor.AcquisitionUpdate({self.__channel: make_channel_update(numpy.full((2, 2), self.__fill_value))}, True))
+        return self.__delivered_count >= self.__count
+
+    def _finish(self) -> None:
+        pass
+
+    def _abort(self) -> None:
+        pass
+
+
+class TestProcessingNetworkClass(unittest.TestCase):
+
+    def setUp(self) -> None:
+        TestContext.begin_leaks()
+        self._test_setup = TestContext.TestSetup()
+
+    def tearDown(self) -> None:
+        self._test_setup = typing.cast(typing.Any, None)
+        TestContext.end_leaks(self)
+
+    def test_processing_network_routes_each_channel_to_its_node(self) -> None:
+        scan_sink = NumpyAssembledDataSink()
+        temperature_sink = NumpyAssembledDataSink()
+        network = ProcessingNetwork.ProcessingNetwork()
+        network.add_route(ProcessingNetwork.ExitNode(scan_sink), AcquisitionExecutor.ExecutorChannel("scan"), track_id="scan")
+        network.add_route(ProcessingNetwork.ExitNode(temperature_sink), AcquisitionExecutor.ExecutorChannel("temperature"), track_id="temperature")
+        scan_track = AcquisitionTrack.AcquisitionTrack("scan", [AcquisitionTrack.TrackEntry("0", lambda: FakeExecutor("scan", 2))])
+        temperature_track = AcquisitionTrack.AcquisitionTrack("temperature", [AcquisitionTrack.TrackEntry("0", lambda: FakeExecutor("temperature", 1, 2.0))])
+        orchestrator = AcquisitionOrchestrator.AcquisitionOrchestrator([scan_track, temperature_track], tick_interval=0.001)
+        network.attach(orchestrator)
+        run_with_timeout(orchestrator.run())
+        network.detach()
+        self.assertTrue(numpy.array_equal(numpy.full((2, 2), 1.0), scan_sink.data), "the scan's result holds another channel's data")
+        self.assertTrue(numpy.array_equal(numpy.full((2, 2), 2.0), temperature_sink.data), "the temperature's result holds another channel's data")
+        self.assertTrue(scan_sink.is_finished)
+        self.assertTrue(temperature_sink.is_finished)
+
+    def test_processing_node_failure_aborts_every_track(self) -> None:
+        # the events of the orchestrator catch the exceptions of their listeners, so a node which fails would otherwise
+        # leave the run going.
+        class FailingNode(ProcessingNetwork.ProcessingNode):
+            def _receive(self, channel: AcquisitionExecutor.ExecutorChannel, channel_update: AcquisitionExecutor.ChannelUpdate, is_frame_complete: bool) -> None:
+                raise ValueError("The node failed to process.")
+
+        network = ProcessingNetwork.ProcessingNetwork()
+        network.add_route(FailingNode(), AcquisitionExecutor.ExecutorChannel("scan"))
+        good_track = AcquisitionTrack.AcquisitionTrack("good", [AcquisitionTrack.TrackEntry("0", lambda: FakeExecutor("good", 1000))])
+        scan_track = AcquisitionTrack.AcquisitionTrack("scan", [AcquisitionTrack.TrackEntry("0", lambda: FakeExecutor("scan", 1000))])
+        orchestrator = AcquisitionOrchestrator.AcquisitionOrchestrator([good_track, scan_track], tick_interval=0.001)
+        network.attach(orchestrator)
+        with self.assertRaisesRegex(ValueError, "The node failed to process."):
+            run_with_timeout(orchestrator.run())
+        network.detach()
+        self.assertTrue(good_track.is_aborted)
+        self.assertTrue(scan_track.is_aborted)
+
+    def test_data_item_sink_is_live_until_its_track_ends(self) -> None:
+        with TestContext.create_memory_context() as test_context:
+            document_model = test_context.create_document_model()
+            data_item = DataItem.DataItem()
+            document_model.append_data_item(data_item)
+            data_item.reserve_data(data_shape=(2, 2), data_dtype=numpy.dtype(numpy.float32), data_descriptor=DataAndMetadata.DataDescriptor(False, 0, 2))
+            sink = ProcessingNetwork.DataItemAssembledDataSink(document_model)
+            sink.begin(data_item)
+            try:
+                exit_node = ProcessingNetwork.ExitNode(sink)
+                exit_node.receive(CHANNEL, make_channel_update(numpy.ones((2, 2), numpy.float32)), True)
+                document_model.perform_data_item_updates()
+                self.assertTrue(data_item.is_live)
+                self.assertTrue(document_model.is_in_transaction_state(data_item))
+                exit_node.track_finished("track")
+                self.assertFalse(data_item.is_live)
+                self.assertFalse(document_model.is_in_transaction_state(data_item))
+                self.assertTrue(numpy.array_equal(numpy.ones((2, 2)), data_item.data))
+            finally:
+                # the document doesn't close while its data item is in a transaction, so a failed assertion would hang the
+                # test without this. a second finish has no effect.
+                sink.finish()
+
+
+if __name__ == "__main__":
+    unittest.main()
