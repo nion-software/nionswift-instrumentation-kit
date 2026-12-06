@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import dataclasses
+import datetime
 import functools
 import gettext
 import logging
@@ -29,18 +30,26 @@ import math
 import operator
 import pathlib
 import pkgutil
+import traceback
 import typing
 import weakref
 
 import numpy.typing
 
 # local libraries
+from nion.data import Calibration
+from nion.data import DataAndMetadata
 from nion.instrumentation import Acquisition
+from nion.instrumentation import AcquisitionDescription
+from nion.instrumentation import AcquisitionDescriptionBuilder
+from nion.instrumentation import AcquisitionExecutor
+from nion.instrumentation import AcquisitionPlan
 from nion.instrumentation import AcquisitionPreferences
 from nion.instrumentation import camera_base
 from nion.instrumentation import DataChannel
 from nion.instrumentation import DriftTracker
 from nion.instrumentation import HardwareSource
+from nion.instrumentation import ProcessingNetwork
 from nion.instrumentation import scan_base
 from nion.instrumentation import stem_controller as STEMController
 from nion.swift import DocumentController
@@ -49,6 +58,8 @@ from nion.swift import Panel
 from nion.swift import Workspace
 from nion.swift.model import ApplicationData
 from nion.swift.model import DataItem
+from nion.swift.model import Feature
+from nion.swift.model import Notification
 from nion.swift.model import Schema
 from nion.ui import Application
 from nion.ui import CanvasItem
@@ -68,6 +79,10 @@ from nion.utils import Stream
 from . import HardwareSourceChoice
 
 _ = gettext.gettext
+
+# a developer feature which shows the choice of backend in the acquisition panel.
+backend_choice_feature = Feature.Feature("feature.acquisition_panel_backend_choice", "Show a choice of acquisition backend in the acquisition panel.", False)
+Feature.FeatureManager().add_feature(backend_choice_feature)
 
 # define SI units used in this module
 units_multiplier = {
@@ -353,6 +368,13 @@ class AcquisitionMethodComponentHandler(ComponentHandler):
         # build the device.
         raise NotImplementedError()
 
+    def get_executor_description(self, device_description: ExecutorAcquisitionDescription) -> ExecutorAcquisitionDescription | None:
+        """Return the device description, made into the method's acquisition of that device.
+
+        Returns None if the executor backend doesn't run the method.
+        """
+        return None
+
 
 class BasicAcquisitionMethodComponentHandler(AcquisitionMethodComponentHandler):
     """Basic acquisition method - single acquire from acquisition device with no options.
@@ -418,6 +440,10 @@ class SequenceAcquisitionMethodComponentHandler(AcquisitionMethodComponentHandle
     def build_acquisition_method(self) -> Acquisition.AcquisitionMethodLike:
         length = max(1, self.configuration.count) if self.configuration.count else 1
         return Acquisition.SequenceAcquisitionMethod(length)
+
+    def get_executor_description(self, device_description: ExecutorAcquisitionDescription) -> ExecutorAcquisitionDescription | None:
+        count = max(1, self.configuration.count) if self.configuration.count else 1
+        return dataclasses.replace(device_description, step=dataclasses.replace(device_description.step, burst_count=count), title_base=_("Sequence"))
 
 
 class SeriesControlHandler(Declarative.Handler):
@@ -989,6 +1015,21 @@ class TimeSpaceUsage:
     space: int | None
 
 
+@dataclasses.dataclass(frozen=True)
+class ExecutorAcquisitionDescription:
+    """An acquisition which the executor backend runs, as the panel's device and method components describe it.
+
+    step: the unit step of the acquisition.
+    title_base: the start of the title of each result, such as "Sequence".
+    channel_names: the name of each channel of the executors, which follows the title base in the title of its result.
+    """
+
+    step: AcquisitionDescription.UnitStep
+    title_base: str
+    # a tuple of pairs, so that the description is immutable.
+    channel_names: tuple[tuple[AcquisitionExecutor.ExecutorChannel, str], ...]
+
+
 class AcquisitionDeviceComponentHandler(ComponentHandler):
     """Define methods for acquisition device components."""
 
@@ -1006,6 +1047,13 @@ class AcquisitionDeviceComponentHandler(ComponentHandler):
     def build_acquisition_device(self) -> Acquisition.AcquisitionDeviceLike:
         # build the device.
         raise NotImplementedError()
+
+    def get_executor_description(self) -> ExecutorAcquisitionDescription | None:
+        """Return the description of an acquisition of one frame of the device, with an empty title base.
+
+        Returns None if the executor backend doesn't run the device, or the device isn't available.
+        """
+        return None
 
 
 class ScanSpecifierValueStream(Stream.ValueStream[STEMController.ScanSpecifier]):
@@ -1774,6 +1822,22 @@ class CameraAcquisitionDeviceComponentHandler(AcquisitionDeviceComponentHandler)
 
         return camera_base.CameraAcquisitionDevice(camera_hardware_source, camera_frame_parameters, camera_channel)
 
+    def get_executor_description(self) -> ExecutorAcquisitionDescription | None:
+        camera_hardware_source = self._camera_settings_model.camera_hardware_source
+        camera_frame_parameters = self._camera_settings_model.camera_frame_parameters
+        channel_description = Acquisition.hardware_source_channel_descriptions.get(self._camera_settings_model.camera_channel or str())
+        if not camera_hardware_source or not camera_frame_parameters or not channel_description:
+            return None
+        # the executors acquire frames of two dimensions, whole or summed into spectra by the camera.
+        processing = channel_description.processing_id
+        if processing != "sum_project" and channel_description.data_descriptor.datum_dimension_count != 2:
+            return None
+        camera_frame_parameters.processing = processing
+        hardware_source_id = camera_hardware_source.hardware_source_id
+        camera_spec = AcquisitionDescription.CameraSpec(hardware_source_id, camera_frame_parameters.as_dict(), (AcquisitionDescription.ChannelSpec(processing),))
+        channel_name = camera_hardware_source.get_signal_name(camera_frame_parameters)
+        return ExecutorAcquisitionDescription(AcquisitionDescription.UnitStep((camera_spec,)), str(), ((AcquisitionExecutor.ExecutorChannel(hardware_source_id), channel_name),))
+
     def _set_camera_hardware_source(self, hardware_source_id: str, channel_id: str, exposure: float) -> None:
         hardware_sources = typing.cast(typing.Sequence[HardwareSource.HardwareSource], self._camera_settings_model.hardware_source_choice_model.hardware_source_choice.hardware_sources_model.value)
         for index, hardware_source in enumerate(hardware_sources):
@@ -2123,6 +2187,9 @@ class TimeSpaceUsageStream(Stream.ValueStream[TimeSpaceUsage]):
     so that the method component fires its time space usage changed event when the device's time/space usage changes.
     It also listens for the method to fire time space usage changed events, and for the chosen backend to change,
     updating the value of this stream from the backend when either happens.
+
+    The unsupported reason stream follows the same changes, with the reason which the chosen backend gives for not
+    running the components, or None.
     """
 
     def __init__(self,
@@ -2133,6 +2200,7 @@ class TimeSpaceUsageStream(Stream.ValueStream[TimeSpaceUsage]):
         self.__method_component_stream = method_component_stream
         self.__device_component_stream = device_component_stream
         self.__backend_stream = backend_stream
+        self.unsupported_reason_stream = Stream.ValueStream[str]()
         self.__method_component_stream_listener = method_component_stream.value_stream.listen(weak_partial(TimeSpaceUsageStream.__method_component_changed, self))
         self.__device_component_stream_listener = device_component_stream.value_stream.listen(weak_partial(TimeSpaceUsageStream.__device_component_changed, self))
         self.__backend_stream_listener = backend_stream.value_stream.listen(weak_partial(TimeSpaceUsageStream.__backend_changed, self))
@@ -2154,6 +2222,7 @@ class TimeSpaceUsageStream(Stream.ValueStream[TimeSpaceUsage]):
         else:
             self.__time_space_usage_changed_event_listener = None
             self.value = TimeSpaceUsage(None, None)
+            self.unsupported_reason_stream.value = None
 
     def __backend_changed(self, backend: AcquisitionBackend | None) -> None:
         method_component = self.__method_component_stream.value
@@ -2164,6 +2233,7 @@ class TimeSpaceUsageStream(Stream.ValueStream[TimeSpaceUsage]):
         device_component = self.__device_component_stream.value
         backend = self.__backend_stream.value
         self.value = backend.get_time_space_usage(device_component, method_component) if device_component and backend else TimeSpaceUsage(None, None)
+        self.unsupported_reason_stream.value = backend.get_unsupported_reason(device_component, method_component) if device_component and backend else None
 
 
 class BytesToStringConverter(Converter.ConverterLike[float, str]):
@@ -2274,6 +2344,13 @@ class AcquisitionBackend(typing.Protocol):
         """
         ...
 
+    def get_unsupported_reason(self, device_component: AcquisitionDeviceComponentHandler, method_component: AcquisitionMethodComponentHandler) -> str | None:
+        """Return the reason why the backend doesn't run the acquisition which the components describe, or None if it does.
+
+        The panel calls this when it estimates the acquisition.
+        """
+        ...
+
     def start_acquisition(self,
                           device_component: AcquisitionDeviceComponentHandler,
                           method_component: AcquisitionMethodComponentHandler,
@@ -2330,6 +2407,9 @@ class DataStreamAcquisitionBackend(AcquisitionBackend):
         # the method component builds its estimate on that of the device component.
         return method_component._get_time_space_usage(device_component)
 
+    def get_unsupported_reason(self, device_component: AcquisitionDeviceComponentHandler, method_component: AcquisitionMethodComponentHandler) -> str | None:
+        return None
+
     def start_acquisition(self,
                           device_component: AcquisitionDeviceComponentHandler,
                           method_component: AcquisitionMethodComponentHandler,
@@ -2367,6 +2447,213 @@ class DataStreamAcquisitionBackend(AcquisitionBackend):
                                                 error_handler=error_handler)
 
         return DataStreamPanelAcquisition(acquisition, data_channel_provider)
+
+
+# return the metadata of the result of a camera sequence from that of the executor's frames, which have a leading frame
+# axis. the result makes that axis a sequence axis with an empty calibration, or drops it for a sequence of one frame,
+# and is float32, as the result of a camera sequence through a data stream is.
+def _make_camera_sequence_data_metadata(is_single_frame: bool, data_metadata: DataAndMetadata.DataMetadata) -> DataAndMetadata.DataMetadata:
+    dimensional_calibrations = list(data_metadata.dimensional_calibrations)
+    if is_single_frame:
+        data_shape = tuple(data_metadata.data_shape[1:])
+        dimensional_calibrations = dimensional_calibrations[1:]
+        data_descriptor = DataAndMetadata.DataDescriptor(False, 0, len(data_shape))
+    else:
+        data_shape = tuple(data_metadata.data_shape)
+        dimensional_calibrations[0] = Calibration.Calibration()
+        data_descriptor = DataAndMetadata.DataDescriptor(True, 0, len(data_shape) - 1)
+    return DataAndMetadata.DataMetadata(data_shape=data_shape, data_dtype=numpy.float32,
+                                        intensity_calibration=data_metadata.intensity_calibration,
+                                        dimensional_calibrations=dimensional_calibrations, metadata=data_metadata.metadata,
+                                        timestamp=data_metadata.timestamp, data_descriptor=data_descriptor,
+                                        timezone=data_metadata.timezone, timezone_offset=data_metadata.timezone_offset)
+
+
+# return the update of the result of a camera sequence from an update of the sequence's frames. see
+# _make_camera_sequence_data_metadata.
+def _make_camera_sequence_update(is_single_frame: bool, channel_update: AcquisitionExecutor.ChannelUpdate) -> AcquisitionExecutor.ChannelUpdate:
+    data_metadata = _make_camera_sequence_data_metadata(is_single_frame, channel_update.metadata)
+    data = channel_update.data
+    data_slice = channel_update.data_slice
+    dest_slice = channel_update.dest_slice
+    if is_single_frame:
+        data = data[0]
+        data_slice = data_slice[1:]
+        dest_slice = dest_slice[1:] if dest_slice is not None else None
+    # the result is float32, so the new data of a camera of another data type is converted. the rest of the data isn't,
+    # since the camera goes on writing it.
+    if data.dtype != numpy.float32:
+        dest_slice = dest_slice if dest_slice is not None else data_slice
+        data = data[data_slice].astype(numpy.float32)
+        data_slice = (slice(None),) * data.ndim
+    return AcquisitionExecutor.ChannelUpdate(data, data_slice, dest_slice, data_metadata)
+
+
+class ExecutorPanelAcquisition(PanelAcquisition):
+    """An acquisition which the acquisition executors run, and the data items which it writes."""
+
+    def __init__(self, run: AcquisitionPlan.AcquisitionRun) -> None:
+        self.__run = run
+        # the data item of each channel, which the backend adds as it creates them.
+        self._data_item_map = dict[Acquisition.Channel, DataItem.DataItem]()
+        # the listener to the end of the run, which the backend sets.
+        self._finished_listener: Event.EventListener | None = None
+
+    @property
+    def is_error(self) -> bool:
+        return self.__run.error is not None
+
+    @property
+    def data_item_map(self) -> typing.Mapping[Acquisition.Channel, DataItem.DataItem]:
+        return self._data_item_map
+
+    def abort(self) -> None:
+        """Abort the run. Call it on the main thread."""
+        self.__run.abort()
+
+
+class ExecutorAcquisitionBackend(AcquisitionBackend):
+    """Runs the panel's acquisitions through the acquisition executors, for the components which describe themselves to them."""
+
+    def __init__(self, document_controller: DocumentController.DocumentController) -> None:
+        self.__document_controller = document_controller
+        # the acquisitions which are running, held until they end.
+        self.__acquisitions = set[ExecutorPanelAcquisition]()
+
+    def get_time_space_usage(self, device_component: AcquisitionDeviceComponentHandler, method_component: AcquisitionMethodComponentHandler) -> TimeSpaceUsage:
+        description = self.__get_description(device_component, method_component)
+        if not description:
+            return TimeSpaceUsage(None, None)
+        plan_estimate = AcquisitionPlan.estimate_plan(description.step)
+        return TimeSpaceUsage(plan_estimate.duration, plan_estimate.storage_bytes)
+
+    def get_unsupported_reason(self, device_component: AcquisitionDeviceComponentHandler, method_component: AcquisitionMethodComponentHandler) -> str | None:
+        if not self.__get_description(device_component, method_component):
+            return _("Not supported")
+        return None
+
+    def start_acquisition(self,
+                          device_component: AcquisitionDeviceComponentHandler,
+                          method_component: AcquisitionMethodComponentHandler,
+                          progress_value_model: Model.PropertyModel[int],
+                          is_acquiring_model: Model.PropertyModel[bool],
+                          finished_callback_fn: typing.Callable[[], None],
+                          error_handler: typing.Callable[[Exception], None] | None) -> PanelAcquisition:
+        description = self.__get_description(device_component, method_component)
+        if not description:
+            raise ValueError(self.get_unsupported_reason(device_component, method_component))
+
+        document_controller = self.__document_controller
+        document_model = document_controller.document_model
+        event_loop = document_controller.event_loop
+        step = description.step
+        is_single_frame = step.burst_count == 1
+        title = _("Acquisition") + f" ({description.title_base})"
+        logger = logging.getLogger("acquisition")
+        logger.debug(f"{title}: the executor backend runs the acquisition.")
+
+        # the data item of each channel takes its shape from the executor of the unit step's single track entry. the
+        # backend builds it here once, so that a failure to build raises from start_acquisition before the run starts.
+        channel_footprints = AcquisitionDescriptionBuilder.build_track_entries(step)[0].build().channel_footprints
+
+        # the network routes the updates of each channel through the conversion to the result of a camera sequence and
+        # into the sink of its data item.
+        network = ProcessingNetwork.ProcessingNetwork()
+        sinks = dict[AcquisitionExecutor.ExecutorChannel, ProcessingNetwork.DataItemAssembledDataSink]()
+        for channel, channel_name in description.channel_names:
+            sink = ProcessingNetwork.DataItemAssembledDataSink(document_model)
+            transform_node = ProcessingNetwork.TransformNode(functools.partial(_make_camera_sequence_update, is_single_frame))
+            transform_node.connect(ProcessingNetwork.ExitNode(sink))
+            network.add_route(transform_node, channel)
+            sinks[channel] = sink
+
+        run = AcquisitionPlan.AcquisitionRun(step, network)
+        acquisition = ExecutorPanelAcquisition(run)
+
+        # stop a playing view of each camera, and keep its frame parameters to restart it once the acquisition ends.
+        restart_view_fns = list[typing.Callable[[], None]]()
+        for camera_spec in step.cameras:
+            camera_hardware_source = typing.cast(camera_base.CameraHardwareSource, HardwareSource.HardwareSourceManager().get_hardware_source_for_hardware_source_id(camera_spec.hardware_source_id))
+            if camera_hardware_source.is_playing:
+                def restart_view(camera_hardware_source: camera_base.CameraHardwareSource, camera_frame_parameters: camera_base.CameraFrameParameters) -> None:
+                    camera_hardware_source.set_current_frame_parameters(camera_frame_parameters)
+                    camera_hardware_source.start_playing()
+
+                restart_view_fns.append(functools.partial(restart_view, camera_hardware_source, camera_hardware_source.get_current_frame_parameters()))
+                camera_hardware_source.abort_playing(sync_timeout=60.0)
+
+        # create the data items in a callback on the event loop, which runs after the caller has begun the acquisition,
+        # so that they take its acquisition index, and before the run's task, so that they exist before its first update.
+        def create_data_items() -> None:
+            acquisition_index = Acquisition.session_manager.get_project_acquisition_index(document_model)
+            for channel, channel_name in description.channel_names:
+                data_metadata = _make_camera_sequence_data_metadata(is_single_frame, channel_footprints[channel])
+                large_format = bool(numpy.prod(data_metadata.data_shape, dtype=numpy.int64) > 2048 ** 2 * 10)
+                data_item = DataItem.DataItem(large_format=large_format)
+                data_item.title = f"{description.title_base} {channel_name} {acquisition_index}" if description.title_base else f"{channel_name} {acquisition_index}"
+                document_model.append_data_item(data_item)
+                data_item.reserve_data(data_shape=data_metadata.data_shape, data_dtype=numpy.dtype(numpy.float32), data_descriptor=data_metadata.data_descriptor)
+                session_metadata_dict = ApplicationData.get_session_metadata_dict()
+                Acquisition.session_manager.update_session_metadata_dict(document_model, session_metadata_dict)
+                data_item.session_metadata = session_metadata_dict
+                sinks[channel].begin(data_item)
+                Facade.DocumentWindow(document_controller).display_data_item(Facade.DataItem(data_item))
+                acquisition._data_item_map[Acquisition.Channel(channel.hardware_source_id)] = data_item
+
+        create_data_items_handle = event_loop.call_soon(create_data_items)
+        try:
+            run.start(event_loop)
+        except Exception:
+            create_data_items_handle.cancel()
+            for restart_view_fn in restart_view_fns:
+                restart_view_fn()
+            raise
+
+        # update the progress every 250 ms.
+        async def update_progress() -> None:
+            while True:
+                progress_value_model.value = int(100 * run.progress)
+                await asyncio.sleep(0.25)
+
+        logger.info(f"{title} started: {datetime.datetime.now()}")
+        is_acquiring_model.value = True
+        progress_task = event_loop.create_task(update_progress())
+
+        # runs on the event loop thread, in the run's task, once the run ends.
+        def handle_finished(error: Exception | None) -> None:
+            if error is not None:
+                Notification.notify(Notification.Notification("nion.acquisition.error", "\N{WARNING SIGN} Acquisition", "Acquisition Failed", str(error)))
+                if error_handler:
+                    # the acquisition has to finish even when the error handler fails, so the failure is printed here.
+                    try:
+                        error_handler(error)
+                    except Exception:
+                        traceback.print_exc()
+                else:
+                    traceback.print_exception(error)
+            # the acquisition has to finish and call its finished callback even when restarting a view fails, so the
+            # failure is printed here.
+            for restart_view_fn in restart_view_fns:
+                try:
+                    restart_view_fn()
+                except Exception:
+                    traceback.print_exc()
+            logger.info(f"{title} finished: {datetime.datetime.now()}" + (" canceled" if run.is_aborted else "") + (" with error" if error else ""))
+            is_acquiring_model.value = False
+            progress_task.cancel()
+            progress_value_model.value = 100
+            self.__acquisitions.discard(acquisition)
+            finished_callback_fn()
+
+        acquisition._finished_listener = run.finished_event.listen(handle_finished)
+        self.__acquisitions.add(acquisition)
+        return acquisition
+
+    # return the description of the acquisition which the components describe, or None if one of them doesn't describe
+    # itself to the executors.
+    def __get_description(self, device_component: AcquisitionDeviceComponentHandler, method_component: AcquisitionMethodComponentHandler) -> ExecutorAcquisitionDescription | None:
+        device_description = device_component.get_executor_description()
+        return method_component.get_executor_description(device_description) if device_description else None
 
 
 class AcquisitionController(Declarative.Handler):
@@ -2481,13 +2768,38 @@ class AcquisitionController(Declarative.Handler):
         def get_acquire_valid_value_stream(device_component: typing.Optional[AcquisitionDeviceComponentHandler]) -> Stream.AbstractStream[bool]:
             return device_component.acquire_valid_value_stream if device_component else Stream.ConstantStream(False)
 
-        self.button_enabled_model = Model.StreamValueModel(StreamStreamer[bool](Stream.MapStream[AcquisitionDeviceComponentHandler, Stream.AbstractStream[bool]](self.__device_component_stream, get_acquire_valid_value_stream)))
+        acquire_valid_stream = StreamStreamer[bool](Stream.MapStream[AcquisitionDeviceComponentHandler, Stream.AbstractStream[bool]](self.__device_component_stream, get_acquire_valid_value_stream))
+
+        # the backend choice feature shows a checkbox, which chooses the executor backend while the feature is enabled.
+        # the checkbox isn't saved, so each panel starts with the data stream backend.
+        self.backend_choice_feature_model = Model.PropertyChangedPropertyModel[bool](backend_choice_feature, "enabled")
+        self.use_executor_backend_model = Model.PropertyModel[bool](False)
+
+        data_stream_backend = DataStreamAcquisitionBackend(document_controller)
+        executor_backend = ExecutorAcquisitionBackend(document_controller)
+
+        def choose_backend(is_backend_choice_enabled: bool | None, use_executor_backend: bool | None) -> AcquisitionBackend:
+            return executor_backend if is_backend_choice_enabled and use_executor_backend else data_stream_backend
 
         # the stream of the backend which estimates and runs the acquisitions.
-        self.__backend_stream = Stream.ConstantStream[AcquisitionBackend](DataStreamAcquisitionBackend(document_controller))
+        self.__backend_stream = Stream.CombineLatestStream[bool, AcquisitionBackend]([Stream.PropertyChangedEventStream[bool](self.backend_choice_feature_model, "value"),
+                                                                                      Stream.PropertyChangedEventStream[bool](self.use_executor_backend_model, "value")],
+                                                                                     choose_backend)
 
         # create the stream of time/space usage with method/device component streams and the backend stream as inputs.
         time_space_usage_stream = TimeSpaceUsageStream(self.__method_component_stream, self.__device_component_stream, self.__backend_stream)
+
+        # the reason why the chosen backend doesn't run the selected components, shown beside the checkbox. acquire is
+        # enabled while the device is available and the backend runs the components. while the panel acquires, the
+        # button is Cancel, and a change of the backend or the method doesn't disable it.
+        self.unsupported_reason_model = Model.StreamValueModel[str](time_space_usage_stream.unsupported_reason_stream)
+
+        def is_acquire_enabled(is_acquire_valid: bool | None, unsupported_reason: str | None, is_acquiring: bool | None) -> bool:
+            return bool(is_acquire_valid) and (unsupported_reason is None or bool(is_acquiring))
+
+        self.button_enabled_model = Model.StreamValueModel(Stream.CombineLatestStream[typing.Any, bool]([acquire_valid_stream, time_space_usage_stream.unsupported_reason_stream,
+                                                                                                          Stream.PropertyChangedEventStream(self.is_acquiring_model, "value")],
+                                                                                                         is_acquire_enabled))
 
         # break out the time and space for use in the UI.
         self.time_usage_model = Model.StreamValueModel[float](Stream.MapStream(time_space_usage_stream, operator.attrgetter("time")))
@@ -2521,6 +2833,14 @@ class AcquisitionController(Declarative.Handler):
             ),
             u.create_divider(orientation="horizontal", height=8),
             u.create_row(u.create_label(text="@binding(time_usage_model.value, converter=time_converter)"), u.create_label(text="@binding(space_usage_model.value, converter=bytes_converter)"), u.create_stretch(), spacing=8),
+            # the checkbox sets the height of the row, so that the panel keeps its size as the reason appears and goes.
+            u.create_row(
+                u.create_check_box(text=_("Acquire with executors"), checked="@binding(use_executor_backend_model.value)"),
+                u.create_stretch(),
+                u.create_label(text="@binding(unsupported_reason_model.value)"),
+                spacing=8,
+                visible="@binding(backend_choice_feature_model.value)"
+            ),
             u.create_row(
                 u.create_push_button(text="@binding(button_text_model.value)",
                                      enabled="@binding(button_enabled_model.value)", on_clicked="handle_button",
@@ -2545,6 +2865,11 @@ class AcquisitionController(Declarative.Handler):
         self.button_text_model = typing.cast(typing.Any, None)
         self.time_usage_model = typing.cast(typing.Any, None)
         self.space_usage_model = typing.cast(typing.Any, None)
+        self.unsupported_reason_model = typing.cast(typing.Any, None)
+        self.backend_choice_feature_model.close()
+        self.backend_choice_feature_model = typing.cast(typing.Any, None)
+        self.use_executor_backend_model.close()
+        self.use_executor_backend_model = typing.cast(typing.Any, None)
         for handler_entry in self.__handlers.values():
             if not handler_entry.used:
                 handler_entry.handler.close()

@@ -1,0 +1,549 @@
+import contextlib
+import functools
+import threading
+import time
+import typing
+import unittest
+
+import numpy
+
+from nion.data import Calibration
+from nion.data import DataAndMetadata
+from nion.device_kit import CameraDevice
+from nion.device_kit import InstrumentDevice
+from nion.instrumentation import Acquisition
+from nion.instrumentation import AcquisitionExecutor
+from nion.instrumentation import AcquisitionPreferences
+from nion.instrumentation import camera_base
+from nion.instrumentation import ProcessingNetwork
+from nion.instrumentation.test import AcquisitionTestContext
+from nion.instrumentation.test import AcquisitionTestContextConfiguration
+from nion.swift import DocumentController
+from nion.swift.model import ApplicationData
+from nion.swift.model import DataItem
+from nion.swift.model import Schema
+from nion.swift.test import TestContext
+from nion.ui import Declarative
+from nionswift_plugin.nion_instrumentation_ui import AcquisitionPanel
+
+
+# a test configuration whose spectrometer is an EDXS detector.
+class EDXSAcquisitionTestContextConfiguration(AcquisitionTestContextConfiguration.AcquisitionTestContextConfiguration):
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.eels_camera_device.close()
+        simulator = AcquisitionTestContextConfiguration.CameraSimulator(("", "eV"))
+        self.eels_camera_device = CameraDevice.Camera(self.eels_camera_device_id, "edxs", "EDXS", simulator, self.instrument)
+
+
+# a test configuration whose ronchigram or EELS camera is a frame index camera of the given class.
+class FrameIndexAcquisitionTestContextConfiguration(AcquisitionTestContextConfiguration.AcquisitionTestContextConfiguration):
+
+    def __init__(self, *, is_eels: bool, camera_class: type[AcquisitionTestContextConfiguration.FrameIndexCamera]) -> None:
+        super().__init__()
+        if is_eels:
+            self.eels_camera_device.close()
+            self.frame_index_camera = camera_class(self.eels_camera_device_id, self.instrument, camera_type="eels")
+            self.eels_camera_device = self.frame_index_camera
+        else:
+            self.ronchigram_camera_device.close()
+            self.frame_index_camera = camera_class(self.ronchigram_camera_device_id, self.instrument)
+            self.ronchigram_camera_device = self.frame_index_camera
+
+
+# a frame index camera whose sequence begin fails, as a camera which fails to arm does.
+class FailingSequenceBeginFrameIndexCamera(AcquisitionTestContextConfiguration.FrameIndexCamera):
+
+    def acquire_sequence_begin(self, camera_frame_parameters: camera_base.CameraFrameParameters, count: int, **kwargs: typing.Any) -> camera_base.PartialData:
+        raise RuntimeError("The camera failed to begin.")
+
+
+# a frame index camera which sets preparing_event in its sequence prepare and waits there for resume_event, as a camera
+# which takes a while to arm does.
+class SlowPrepareFrameIndexCamera(AcquisitionTestContextConfiguration.FrameIndexCamera):
+
+    def __init__(self, camera_id: str, instrument: InstrumentDevice.Instrument, *, camera_type: str = "ronchigram") -> None:
+        super().__init__(camera_id, instrument, camera_type=camera_type)
+        self.preparing_event = threading.Event()
+        self.resume_event = threading.Event()
+
+    # runs on the thread of the acquisition.
+    def acquire_sequence_prepare(self, camera_frame_parameters: camera_base.CameraFrameParameters, count: int, **kwargs: typing.Any) -> None:
+        self.preparing_event.set()
+        self.resume_event.wait(10.0)
+        super().acquire_sequence_prepare(camera_frame_parameters, count, **kwargs)
+
+
+# enable the feature which shows the choice of backend for the duration of the context, and restore it afterwards, since
+# the feature is global.
+@contextlib.contextmanager
+def backend_choice_feature_enabled() -> typing.Iterator[None]:
+    was_enabled = AcquisitionPanel.backend_choice_feature.enabled
+    AcquisitionPanel.backend_choice_feature.enabled = True
+    try:
+        yield
+    finally:
+        AcquisitionPanel.backend_choice_feature.enabled = was_enabled
+
+
+# return an acquisition controller with a camera sequence of count frames of the camera channel and exposure, selected the
+# way the test dialog selects it, with the executor backend checked or not. a test presses the Acquire button by calling
+# handle_button, which doesn't use its widget.
+def make_camera_sequence_controller(document_controller: DocumentController.DocumentController, camera_hardware_source: camera_base.CameraHardwareSource,
+                                    camera_channel_id: str, *, exposure: float = 0.005, count: int = 4, is_executor_backend: bool = False) -> AcquisitionPanel.AcquisitionController:
+    acquisition_configuration = AcquisitionPanel.AcquisitionConfiguration(ApplicationData.ApplicationData())
+    acquisition_preferences = AcquisitionPreferences.AcquisitionPreferences(ApplicationData.ApplicationData())
+    acquisition_controller = AcquisitionPanel.AcquisitionController(document_controller, acquisition_configuration, acquisition_preferences)
+    acquisition_controller.use_executor_backend_model.value = is_executor_backend
+    acquisition_controller._device_component_id = "camera"
+    acquisition_controller._method_component_id = "sequence-acquire"
+    camera_component = typing.cast(AcquisitionPanel.CameraAcquisitionDeviceComponentHandler, acquisition_controller._get_device_component_handler("camera"))
+    camera_component._set_camera_hardware_source(camera_hardware_source.hardware_source_id, camera_channel_id, exposure)
+    AcquisitionPanel.find_component(acquisition_configuration, "acquisition_method_components", "acquisition_method_component_sequence_acquire").count = count
+    return acquisition_controller
+
+
+# run the document controller's periodic until the condition holds, and return whether it held within the timeout.
+def run_periodic_until(document_controller: DocumentController.DocumentController, condition: typing.Callable[[], bool], timeout: float = 30.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while not condition():
+        if time.monotonic() > deadline:
+            return False
+        document_controller.periodic()
+        time.sleep(0.005)
+    return True
+
+
+# an acquisition controller in a widget, as the panel makes it, with the given device and method components selected the
+# way the test dialog selects them, together with its configuration. the widget makes the handlers of the series and
+# tableau controls, through which a change of a control's values reaches the estimate. the preferences offer defocus as
+# a 1D control and the stage position as a 2D control.
+@contextlib.contextmanager
+def acquisition_controller_in_widget(document_controller: DocumentController.DocumentController, device_component_id: str, method_component_id: str
+                                     ) -> typing.Iterator[tuple[AcquisitionPanel.AcquisitionController, AcquisitionPanel.AcquisitionConfiguration]]:
+    acquisition_configuration = AcquisitionPanel.AcquisitionConfiguration(ApplicationData.ApplicationData())
+    acquisition_preferences = AcquisitionPreferences.AcquisitionPreferences(ApplicationData.ApplicationData())
+    for control_id, device_control_id in (("defocus", "C10"), ("stage_position", "stage_position_m")):
+        control_customization = AcquisitionPreferences.ControlCustomizationSchema.create(None, {"control_id": control_id, "device_control_id": device_control_id, "delay": 0.0})
+        acquisition_preferences._append_item("control_customizations", control_customization)
+    acquisition_controller = AcquisitionPanel.AcquisitionController(document_controller, acquisition_configuration, acquisition_preferences)
+    # the widget closes the acquisition controller when it closes.
+    widget = Declarative.DeclarativeWidget(document_controller.ui, document_controller.event_loop, acquisition_controller)
+    with contextlib.closing(widget):
+        acquisition_controller._device_component_id = device_component_id
+        acquisition_controller._method_component_id = method_component_id
+        yield acquisition_controller, acquisition_configuration
+
+
+# return the control values of the control in the control values list of the method component's configuration.
+def find_control_values(acquisition_configuration: AcquisitionPanel.AcquisitionConfiguration, method_component_entity_id: str, control_values_list_key: str, control_id: str) -> Schema.Entity:
+    method_component_entity = AcquisitionPanel.find_component(acquisition_configuration, "acquisition_method_components", method_component_entity_id)
+    return next(control_values for control_values in method_component_entity._get_array_items(control_values_list_key) if control_values.control_id == control_id)
+
+
+class TestAcquisitionPanelExecutorClass(unittest.TestCase):
+
+    def setUp(self) -> None:
+        AcquisitionTestContext.begin_leaks()
+        self._test_setup = TestContext.TestSetup()
+
+    def tearDown(self) -> None:
+        self._test_setup = typing.cast(typing.Any, None)
+        AcquisitionTestContext.end_leaks(self)
+
+    # return a test context whose ronchigram or EELS camera is a frame index camera of the given class, and the camera.
+    # the panel takes its binning from the camera's current frame parameters, so they bin by 1; their exposure of 20 ms
+    # differs from the panel's.
+    def __frame_index_test_context(self, *,
+                                   is_eels: bool = False,
+                                   camera_class: type[AcquisitionTestContextConfiguration.FrameIndexCamera] = AcquisitionTestContextConfiguration.FrameIndexCamera
+                                   ) -> tuple[AcquisitionTestContext.AcquisitionTestContext, AcquisitionTestContextConfiguration.FrameIndexCamera]:
+        configuration = FrameIndexAcquisitionTestContextConfiguration(is_eels=is_eels, camera_class=camera_class)
+        test_context = AcquisitionTestContext.test_context(configuration, is_eels=is_eels)
+        camera_frame_parameters = test_context.camera_hardware_source.get_current_frame_parameters()
+        camera_frame_parameters.binning = 1
+        camera_frame_parameters.exposure_ms = 20
+        test_context.camera_hardware_source.set_current_frame_parameters(camera_frame_parameters)
+        return test_context, configuration.frame_index_camera
+
+    def test_camera_sequence_puts_each_frame_at_its_index(self) -> None:
+        frame_indexes = numpy.arange(4)
+        cases = (
+            ("ronchigram", False, numpy.broadcast_to(frame_indexes[:, numpy.newaxis, numpy.newaxis], (4, 3, 11)), DataAndMetadata.DataDescriptor(True, 0, 2),
+             [Calibration.Calibration(), Calibration.Calibration(scale=1.0, units="rad"), Calibration.Calibration(scale=1.0, units="rad")]),
+            # each spectrum is the sum of the three rows of its frame.
+            ("eels_spectrum", True, numpy.broadcast_to(3 * frame_indexes[:, numpy.newaxis], (4, 11)), DataAndMetadata.DataDescriptor(True, 0, 1),
+             [Calibration.Calibration(), Calibration.Calibration(scale=1.0, units="eV")]),
+            ("eels_image", True, numpy.broadcast_to(frame_indexes[:, numpy.newaxis, numpy.newaxis], (4, 3, 11)), DataAndMetadata.DataDescriptor(True, 0, 2),
+             [Calibration.Calibration(), Calibration.Calibration(), Calibration.Calibration(scale=1.0, units="eV")]),
+        )
+        for camera_channel_id, is_eels, expected_data, expected_data_descriptor, expected_dimensional_calibrations in cases:
+            with self.subTest(camera_channel_id=camera_channel_id):
+                test_context, camera = self.__frame_index_test_context(is_eels=is_eels)
+                with test_context, backend_choice_feature_enabled():
+                    document_controller = test_context.document_controller
+                    with contextlib.closing(make_camera_sequence_controller(document_controller, test_context.camera_hardware_source, camera_channel_id,
+                                                                            is_executor_backend=True)) as acquisition_controller:
+                        acquisition_controller.handle_button(typing.cast(typing.Any, None))
+                        self.assertTrue(run_periodic_until(document_controller, lambda: not acquisition_controller.is_acquiring_model.value), "the sequence didn't finish")
+                        self.assertEqual(1, len(test_context.document_model.data_items))
+                        xdata = test_context.document_model.data_items[0].xdata
+                        assert xdata
+                        self.assertEqual(expected_data_descriptor, xdata.data_descriptor)
+                        self.assertEqual(numpy.float32, xdata.data_dtype)
+                        self.assertTrue(numpy.array_equal(expected_data, xdata._data_ex), "a frame of the sequence is wrong or missing")
+                        self.assertEqual(Calibration.Calibration(units="counts"), xdata.intensity_calibration)
+                        self.assertEqual(expected_dimensional_calibrations, list(xdata.dimensional_calibrations))
+
+    def test_camera_sequence_numbers_each_acquisition(self) -> None:
+        for camera_channel_id, is_eels, signal_name in (("ronchigram", False, "Ronchigram"), ("eels_spectrum", True, "EELS"), ("eels_image", True, "EELS Image")):
+            with self.subTest(camera_channel_id=camera_channel_id):
+                test_context, camera = self.__frame_index_test_context(is_eels=is_eels)
+                with test_context, backend_choice_feature_enabled():
+                    document_controller = test_context.document_controller
+                    with contextlib.closing(make_camera_sequence_controller(document_controller, test_context.camera_hardware_source, camera_channel_id,
+                                                                            is_executor_backend=True)) as acquisition_controller:
+                        for acquisition_index in (1, 2):
+                            acquisition_controller.handle_button(typing.cast(typing.Any, None))
+                            self.assertTrue(run_periodic_until(document_controller, lambda: not acquisition_controller.is_acquiring_model.value), "the sequence didn't finish")
+                            data_item = test_context.document_model.data_items[-1]
+                            self.assertEqual(f"Sequence {signal_name} {acquisition_index}", data_item.title)
+                            self.assertEqual(acquisition_index, data_item.session_metadata["project_acquisition_index"])
+
+    def test_camera_sequence_has_the_camera_and_instrument_metadata(self) -> None:
+        test_context, camera = self.__frame_index_test_context(is_eels=True)
+        with test_context, backend_choice_feature_enabled():
+            document_controller = test_context.document_controller
+            with contextlib.closing(make_camera_sequence_controller(document_controller, test_context.camera_hardware_source, "eels_spectrum", is_executor_backend=True)) as acquisition_controller:
+                acquisition_controller.handle_button(typing.cast(typing.Any, None))
+                self.assertTrue(run_periodic_until(document_controller, lambda: not acquisition_controller.is_acquiring_model.value), "the sequence didn't finish")
+                metadata = test_context.document_model.data_items[0].metadata
+                # the sequence acquires with the panel's exposure of 5 ms, which differs from the camera's current exposure.
+                self.assertEqual(0.005, metadata["hardware_source"]["exposure"])
+                self.assertEqual(test_context.instrument.counts_per_electron, metadata["hardware_source"]["counts_per_electron"])
+                self.assertEqual(test_context.instrument.GetVal("EHT"), metadata["instrument"]["high_tension"])
+
+    def test_camera_sequence_leaves_the_current_camera_frame_parameters(self) -> None:
+        test_context, camera = self.__frame_index_test_context(is_eels=True)
+        with test_context, backend_choice_feature_enabled():
+            document_controller = test_context.document_controller
+            camera_frame_parameters = test_context.camera_hardware_source.get_current_frame_parameters()
+            with contextlib.closing(make_camera_sequence_controller(document_controller, test_context.camera_hardware_source, "eels_spectrum", is_executor_backend=True)) as acquisition_controller:
+                acquisition_controller.handle_button(typing.cast(typing.Any, None))
+                self.assertTrue(run_periodic_until(document_controller, lambda: not acquisition_controller.is_acquiring_model.value), "the sequence didn't finish")
+            self.assertEqual(camera_frame_parameters.as_dict(), test_context.camera_hardware_source.get_current_frame_parameters().as_dict(), "the sequence changed the camera's settings")
+
+    def test_camera_sequence_restarts_a_playing_camera_view(self) -> None:
+        test_context, camera = self.__frame_index_test_context()
+        with test_context, backend_choice_feature_enabled():
+            document_controller = test_context.document_controller
+            camera_hardware_source = test_context.camera_hardware_source
+            camera_hardware_source.start_playing(sync_timeout=3.0)
+            try:
+                with contextlib.closing(make_camera_sequence_controller(document_controller, camera_hardware_source, "ronchigram", is_executor_backend=True)) as acquisition_controller:
+                    acquisition_controller.handle_button(typing.cast(typing.Any, None))
+                    self.assertFalse(camera_hardware_source.is_playing, "the camera view kept playing during the sequence")
+                    self.assertTrue(run_periodic_until(document_controller, lambda: not acquisition_controller.is_acquiring_model.value), "the sequence didn't finish")
+                self.assertTrue(camera_hardware_source.is_playing, "the camera view didn't restart after the sequence")
+            finally:
+                camera_hardware_source.stop_playing(sync_timeout=3.0)
+
+    def test_camera_sequence_failure_is_reported(self) -> None:
+        test_context, camera = self.__frame_index_test_context(camera_class=FailingSequenceBeginFrameIndexCamera)
+        with test_context, backend_choice_feature_enabled():
+            document_controller = test_context.document_controller
+            with contextlib.closing(make_camera_sequence_controller(document_controller, test_context.camera_hardware_source, "ronchigram", is_executor_backend=True)) as acquisition_controller:
+                acquire_task = document_controller.event_loop.create_task(acquisition_controller._acquire())
+                self.assertTrue(run_periodic_until(document_controller, acquire_task.done), "the acquisition didn't finish")
+                self.assertFalse(acquire_task.result().success)
+
+    def test_failed_camera_sequence_leaves_frame_parameters(self) -> None:
+        test_context, _ = self.__frame_index_test_context(camera_class=FailingSequenceBeginFrameIndexCamera)
+        with test_context, backend_choice_feature_enabled():
+            document_controller = test_context.document_controller
+            camera_frame_parameters = test_context.camera_hardware_source.get_current_frame_parameters()
+            with contextlib.closing(make_camera_sequence_controller(document_controller, test_context.camera_hardware_source, "ronchigram", is_executor_backend=True)) as acquisition_controller:
+                acquire_task = document_controller.event_loop.create_task(acquisition_controller._acquire())
+                self.assertTrue(run_periodic_until(document_controller, acquire_task.done), "the acquisition didn't finish")
+                self.assertFalse(acquire_task.result().success)
+            self.assertEqual(camera_frame_parameters.as_dict(), test_context.camera_hardware_source.get_current_frame_parameters().as_dict(), "the failed sequence changed the camera's settings")
+
+    def test_camera_sequence_result_is_live_while_acquiring(self) -> None:
+        test_context, camera = self.__frame_index_test_context()
+        with test_context, backend_choice_feature_enabled():
+            document_controller = test_context.document_controller
+            simulator = camera.frame_index_simulator
+            # the camera delivers each frame separately, and pauses before the third of four frames.
+            test_context.camera_hardware_source._update_period_for_testing = 0.001
+            simulator.pause_frame_index = 2
+            with contextlib.closing(make_camera_sequence_controller(document_controller, test_context.camera_hardware_source, "ronchigram", is_executor_backend=True)) as acquisition_controller:
+                acquisition_controller.handle_button(typing.cast(typing.Any, None))
+                try:
+                    self.assertTrue(run_periodic_until(document_controller, simulator.paused_event.is_set, 10.0), "the camera didn't reach its pause")
+                    data_item = test_context.document_model.data_items[0]
+                    self.assertTrue(data_item.is_live, "the result isn't live while the sequence acquires it")
+                finally:
+                    simulator.resume_event.set()
+                    run_periodic_until(document_controller, lambda: not acquisition_controller.is_acquiring_model.value)
+
+    def test_camera_sequence_moves_the_progress_bar(self) -> None:
+        test_context, camera = self.__frame_index_test_context()
+        with test_context, backend_choice_feature_enabled():
+            document_controller = test_context.document_controller
+            simulator = camera.frame_index_simulator
+            # the camera delivers each frame separately, and pauses before the third of four frames.
+            test_context.camera_hardware_source._update_period_for_testing = 0.001
+            simulator.pause_frame_index = 2
+            with contextlib.closing(make_camera_sequence_controller(document_controller, test_context.camera_hardware_source, "ronchigram", is_executor_backend=True)) as acquisition_controller:
+                acquisition_controller.handle_button(typing.cast(typing.Any, None))
+                try:
+                    self.assertTrue(run_periodic_until(document_controller, simulator.paused_event.is_set, 10.0), "the camera didn't reach its pause")
+                    self.assertTrue(run_periodic_until(document_controller, lambda: acquisition_controller.progress_value_model.value > 0, 5.0),
+                                    "the progress bar didn't move during the sequence")
+                    self.assertLess(acquisition_controller.progress_value_model.value, 100)
+                finally:
+                    simulator.resume_event.set()
+                    run_periodic_until(document_controller, lambda: not acquisition_controller.is_acquiring_model.value)
+
+    def test_acquire_for_test_dialog_returns_data_item(self) -> None:
+        # the result's channel is the camera's for an EELS spectrum too, and the test dialog script depends on that.
+        for camera_channel_id, is_eels, expected_data_shape in (("ronchigram", False, (4, 3, 11)), ("eels_spectrum", True, (4, 11))):
+            with self.subTest(camera_channel_id=camera_channel_id):
+                test_context, camera = self.__frame_index_test_context(is_eels=is_eels)
+                with test_context, backend_choice_feature_enabled():
+                    document_controller = test_context.document_controller
+                    camera_hardware_source = test_context.camera_hardware_source
+                    with contextlib.closing(make_camera_sequence_controller(document_controller, camera_hardware_source, camera_channel_id, is_executor_backend=True)) as acquisition_controller:
+                        acquire_task = document_controller.event_loop.create_task(acquisition_controller._acquire())
+                        self.assertTrue(run_periodic_until(document_controller, acquire_task.done), "the acquisition didn't finish")
+                        acquire_result = acquire_task.result()
+                        self.assertTrue(acquire_result.success)
+                        self.assertEqual({Acquisition.Channel(camera_hardware_source.hardware_source_id): test_context.document_model.data_items[0]}, acquire_result.data_item_map)
+                        self.assertEqual(expected_data_shape, test_context.document_model.data_items[0].data_shape)
+                        self.assertFalse(test_context.document_model.data_items[0].is_live, "the result is still live after the acquisition")
+
+    def test_acquire_button_starts_and_cancels_a_camera_sequence(self) -> None:
+        test_context, camera = self.__frame_index_test_context()
+        with test_context, backend_choice_feature_enabled():
+            document_controller = test_context.document_controller
+            simulator = camera.frame_index_simulator
+            # the camera pauses during its first frame, and the test presses the button again there.
+            simulator.pause_frame_index = 0
+            with contextlib.closing(make_camera_sequence_controller(document_controller, test_context.camera_hardware_source, "ronchigram", exposure=5.0,
+                                                                    is_executor_backend=True)) as acquisition_controller:
+                acquisition_controller.handle_button(typing.cast(typing.Any, None))
+                try:
+                    self.assertTrue(run_periodic_until(document_controller, simulator.paused_event.is_set, 10.0), "the camera didn't begin its first frame")
+                    acquisition_controller.handle_button(typing.cast(typing.Any, None))
+                finally:
+                    simulator.resume_event.set()
+                # the rest of the sequence would take three more exposures of 5 s.
+                self.assertTrue(run_periodic_until(document_controller, lambda: not acquisition_controller.is_acquiring_model.value, 5.0), "the sequence didn't stop when the button was pressed again")
+                self.assertEqual("Acquire", acquisition_controller.button_text_model.value)
+                # the acquisition's tasks end during the next periodic.
+                document_controller.periodic()
+                self.assertFalse(test_context.document_model.data_items[0].is_live, "the result is still live after the sequence stopped")
+
+    def test_camera_sequence_of_one_frame_is_a_single_frame(self) -> None:
+        test_context, _ = self.__frame_index_test_context()
+        with test_context, backend_choice_feature_enabled():
+            document_controller = test_context.document_controller
+            camera_hardware_source = test_context.camera_hardware_source
+            with contextlib.closing(make_camera_sequence_controller(document_controller, camera_hardware_source, "ronchigram", count=1, is_executor_backend=True)) as acquisition_controller:
+                acquire_task = document_controller.event_loop.create_task(acquisition_controller._acquire())
+                self.assertTrue(run_periodic_until(document_controller, acquire_task.done), "the acquisition didn't finish")
+                # the camera also records the frame into a data item of its own, so the result comes from the map.
+                data_item = acquire_task.result().data_item_map[Acquisition.Channel(camera_hardware_source.hardware_source_id)]
+                self.assertEqual("Sequence Ronchigram 1", data_item.title)
+                xdata = data_item.xdata
+                assert xdata
+                self.assertEqual((3, 11), xdata.data_shape, "the result of one frame isn't a single frame")
+                self.assertEqual(DataAndMetadata.DataDescriptor(False, 0, 2), xdata.data_descriptor, "the result of one frame isn't a single frame")
+
+    def test_cancelled_camera_sequence_leaves_frame_parameters(self) -> None:
+        test_context, camera = self.__frame_index_test_context(is_eels=True)
+        with test_context, backend_choice_feature_enabled():
+            document_controller = test_context.document_controller
+            simulator = camera.frame_index_simulator
+            # the camera pauses during its first frame, and the test presses the button again there.
+            simulator.pause_frame_index = 0
+            camera_frame_parameters = test_context.camera_hardware_source.get_current_frame_parameters()
+            with contextlib.closing(make_camera_sequence_controller(document_controller, test_context.camera_hardware_source, "eels_spectrum", is_executor_backend=True)) as acquisition_controller:
+                acquisition_controller.handle_button(typing.cast(typing.Any, None))
+                try:
+                    self.assertTrue(run_periodic_until(document_controller, simulator.paused_event.is_set, 10.0), "the camera didn't begin its first frame")
+                    acquisition_controller.handle_button(typing.cast(typing.Any, None))
+                finally:
+                    simulator.resume_event.set()
+                self.assertTrue(run_periodic_until(document_controller, lambda: not acquisition_controller.is_acquiring_model.value), "the sequence didn't stop")
+            self.assertEqual(camera_frame_parameters.as_dict(), test_context.camera_hardware_source.get_current_frame_parameters().as_dict(), "the cancelled sequence changed the camera's settings")
+
+    def test_cancel_while_the_camera_prepares_ends_the_sequence(self) -> None:
+        test_context, frame_index_camera = self.__frame_index_test_context(camera_class=SlowPrepareFrameIndexCamera)
+        camera = typing.cast(SlowPrepareFrameIndexCamera, frame_index_camera)
+        with test_context, backend_choice_feature_enabled():
+            document_controller = test_context.document_controller
+            with contextlib.closing(make_camera_sequence_controller(document_controller, test_context.camera_hardware_source, "ronchigram", exposure=10.0,
+                                                                    is_executor_backend=True)) as acquisition_controller:
+                acquisition_controller.handle_button(typing.cast(typing.Any, None))
+                try:
+                    self.assertTrue(run_periodic_until(document_controller, camera.preparing_event.is_set, 10.0), "the camera didn't begin to prepare")
+                    acquisition_controller.handle_button(typing.cast(typing.Any, None))
+                finally:
+                    camera.resume_event.set()
+                # the sequence would take four exposures of 10 s, so stopping even a frame late misses the limit.
+                self.assertTrue(run_periodic_until(document_controller, lambda: not acquisition_controller.is_acquiring_model.value, 5.0), "the sequence didn't stop when the button was pressed again")
+                self.assertFalse(camera._is_acquire_synchronized_running, "the camera is still acquiring after the sequence stopped")
+
+    def test_camera_sequence_of_one_row_frames(self) -> None:
+        # the camera delivers a frame of a one-row readout area as 1D data.
+        test_context, _ = self.__frame_index_test_context()
+        with test_context, backend_choice_feature_enabled():
+            document_controller = test_context.document_controller
+            camera_hardware_source = test_context.camera_hardware_source
+            camera_hardware_source.readout_area = (0, 0, 1, 11)
+            with contextlib.closing(make_camera_sequence_controller(document_controller, camera_hardware_source, "ronchigram", is_executor_backend=True)) as acquisition_controller:
+                acquire_task = document_controller.event_loop.create_task(acquisition_controller._acquire())
+                self.assertTrue(run_periodic_until(document_controller, acquire_task.done), "the acquisition didn't finish")
+                self.assertTrue(acquire_task.result().success)
+                xdata = acquire_task.result().data_item_map[Acquisition.Channel(camera_hardware_source.hardware_source_id)].xdata
+                assert xdata
+                self.assertEqual(DataAndMetadata.DataDescriptor(True, 0, 1), xdata.data_descriptor)
+                self.assertTrue(numpy.array_equal(numpy.broadcast_to(numpy.arange(4)[:, numpy.newaxis], (4, 11)), xdata._data_ex), "a frame of the sequence is wrong or missing")
+
+    def test_checking_the_box_while_acquiring_keeps_cancel_enabled(self) -> None:
+        # the executor backend doesn't run a series, which the data stream backend acquires here.
+        test_context, camera = self.__frame_index_test_context()
+        with test_context, backend_choice_feature_enabled():
+            document_controller = test_context.document_controller
+            simulator = camera.frame_index_simulator
+            simulator.pause_frame_index = 0
+            acquisition_controller = make_camera_sequence_controller(document_controller, test_context.camera_hardware_source, "ronchigram")
+            with contextlib.closing(acquisition_controller):
+                acquisition_controller._method_component_id = "series-acquire"
+                acquisition_controller.handle_button(typing.cast(typing.Any, None))
+                try:
+                    self.assertTrue(run_periodic_until(document_controller, simulator.paused_event.is_set, 10.0), "the camera didn't begin its first frame")
+                    acquisition_controller.use_executor_backend_model.value = True
+                    self.assertEqual("Cancel", acquisition_controller.button_text_model.value)
+                    self.assertTrue(acquisition_controller.button_enabled_model.value, "checking the box disabled Cancel")
+                finally:
+                    simulator.resume_event.set()
+                    run_periodic_until(document_controller, lambda: not acquisition_controller.is_acquiring_model.value)
+
+    def test_failing_error_handler_ends_the_acquisition(self) -> None:
+        # a script may start an acquisition with an error handler of its own.
+        test_context, _ = self.__frame_index_test_context(camera_class=FailingSequenceBeginFrameIndexCamera)
+        with test_context, backend_choice_feature_enabled():
+            document_controller = test_context.document_controller
+            with contextlib.closing(make_camera_sequence_controller(document_controller, test_context.camera_hardware_source, "ronchigram", is_executor_backend=True)) as acquisition_controller:
+                device_component = acquisition_controller._get_device_component_handler("camera")
+                method_component = acquisition_controller._get_method_component_handler("sequence-acquire")
+                assert device_component and method_component
+                is_finished = False
+
+                def handle_finished() -> None:
+                    nonlocal is_finished
+                    is_finished = True
+
+                def handle_error(exception: Exception) -> None:
+                    raise RuntimeError("The error handler failed.")
+
+                acquisition_controller.start_acquisition(device_component, method_component, handle_finished, handle_error)
+                self.assertTrue(run_periodic_until(document_controller, lambda: is_finished, 10.0), "the acquisition didn't finish")
+                self.assertFalse(acquisition_controller.is_acquiring_model.value)
+
+    def test_integer_camera_data_is_written_as_float32(self) -> None:
+        # the result of a camera sequence is float32 whatever the camera's data type.
+        with TestContext.create_memory_context() as test_context:
+            document_model = test_context.create_document_model()
+            data_item = DataItem.DataItem()
+            document_model.append_data_item(data_item)
+            data_item.reserve_data(data_shape=(4, 3), data_dtype=numpy.dtype(numpy.float32), data_descriptor=DataAndMetadata.DataDescriptor(True, 0, 1))
+            sink = ProcessingNetwork.DataItemAssembledDataSink(document_model)
+            transform_node = ProcessingNetwork.TransformNode(functools.partial(AcquisitionPanel._make_camera_sequence_update, False))
+            transform_node.connect(ProcessingNetwork.ExitNode(sink))
+            channel = AcquisitionExecutor.ExecutorChannel("camera")
+            data = numpy.arange(12, dtype=numpy.uint16).reshape(4, 3)
+            data_metadata = DataAndMetadata.DataMetadata(data_shape=data.shape, data_dtype=data.dtype)
+            sink.begin(data_item)
+            try:
+                transform_node.receive(channel, AcquisitionExecutor.ChannelUpdate(data, (slice(0, 4), slice(None)), None, data_metadata), True)
+                document_model.perform_data_item_updates()
+            finally:
+                sink.finish()
+            self.assertTrue(numpy.array_equal(data, data_item.data), "the result doesn't have the camera's data")
+
+    def test_camera_sequence_estimate_counts_frames(self) -> None:
+        # each frame is 3 x 11 float32 pixels, and each spectrum has the size of one row of its frame. the camera, its exposure
+        # and the count change after the panel selects the components, so the estimate has to follow each change.
+        for camera_channel_id, is_eels, expected_space in (("ronchigram", False, 528), ("eels_spectrum", True, 176)):
+            with self.subTest(camera_channel_id=camera_channel_id):
+                test_context, _ = self.__frame_index_test_context(is_eels=is_eels)
+                with test_context, backend_choice_feature_enabled():
+                    with acquisition_controller_in_widget(test_context.document_controller, "camera", "sequence-acquire") as (acquisition_controller, acquisition_configuration):
+                        acquisition_controller.use_executor_backend_model.value = True
+                        camera_component = typing.cast(AcquisitionPanel.CameraAcquisitionDeviceComponentHandler, acquisition_controller._get_device_component_handler("camera"))
+                        camera_component._set_camera_hardware_source(test_context.camera_hardware_source.hardware_source_id, camera_channel_id, 0.005)
+                        AcquisitionPanel.find_component(acquisition_configuration, "acquisition_method_components", "acquisition_method_component_sequence_acquire").count = 4
+                        self.assertAlmostEqual(0.02, acquisition_controller.time_usage_model.value, msg="the panel shows the wrong time for the sequence")
+                        self.assertEqual(expected_space, acquisition_controller.space_usage_model.value, "the panel shows the wrong size for the sequence")
+
+    def test_executor_backend_refuses_a_series(self) -> None:
+        test_context, _ = self.__frame_index_test_context()
+        with test_context, backend_choice_feature_enabled():
+            with acquisition_controller_in_widget(test_context.document_controller, "camera", "series-acquire") as (acquisition_controller, acquisition_configuration):
+                acquisition_controller.use_executor_backend_model.value = True
+                self.assertFalse(acquisition_controller.button_enabled_model.value, "the panel offers to acquire a series with the executor backend")
+                self.assertTrue(acquisition_controller.unsupported_reason_model.value, "the panel doesn't say why it can't acquire")
+                acquisition_controller.use_executor_backend_model.value = False
+                self.assertTrue(acquisition_controller.button_enabled_model.value, "the panel doesn't offer to acquire a series without the executor backend")
+                self.assertIsNone(acquisition_controller.unsupported_reason_model.value)
+
+    def test_executor_backend_refuses_edxs_spectra(self) -> None:
+        with AcquisitionTestContext.test_context(EDXSAcquisitionTestContextConfiguration(), is_eels=True) as test_context, backend_choice_feature_enabled():
+            with acquisition_controller_in_widget(test_context.document_controller, "camera", "sequence-acquire") as (acquisition_controller, acquisition_configuration):
+                camera_component = typing.cast(AcquisitionPanel.CameraAcquisitionDeviceComponentHandler, acquisition_controller._get_device_component_handler("camera"))
+                camera_component._set_camera_hardware_source(test_context.camera_hardware_source.hardware_source_id, "edxs_spectrum", 0.005)
+                self.assertTrue(acquisition_controller.button_enabled_model.value)
+                acquisition_controller.use_executor_backend_model.value = True
+                self.assertFalse(acquisition_controller.button_enabled_model.value, "the panel offers to acquire EDXS spectra with the executor backend")
+
+    def test_executor_backend_refuses_a_series_from_a_script(self) -> None:
+        # a script acquires through _acquire, which doesn't check whether Acquire is enabled.
+        test_context, _ = self.__frame_index_test_context()
+        with test_context, backend_choice_feature_enabled():
+            document_controller = test_context.document_controller
+            with acquisition_controller_in_widget(document_controller, "camera", "series-acquire") as (acquisition_controller, acquisition_configuration):
+                acquisition_controller.use_executor_backend_model.value = True
+                acquire_task = document_controller.event_loop.create_task(acquisition_controller._acquire())
+                self.assertTrue(run_periodic_until(document_controller, acquire_task.done), "the acquisition didn't finish")
+                with self.assertRaisesRegex(ValueError, "Not supported"):
+                    acquire_task.result()
+
+    def test_estimate_follows_the_chosen_backend(self) -> None:
+        test_context, _ = self.__frame_index_test_context()
+        with test_context, backend_choice_feature_enabled():
+            with acquisition_controller_in_widget(test_context.document_controller, "camera", "series-acquire") as (acquisition_controller, acquisition_configuration):
+                camera_component = typing.cast(AcquisitionPanel.CameraAcquisitionDeviceComponentHandler, acquisition_controller._get_device_component_handler("camera"))
+                camera_component._set_camera_hardware_source(test_context.camera_hardware_source.hardware_source_id, "ronchigram", 0.005)
+                series_component = typing.cast(AcquisitionPanel.SeriesAcquisitionMethodComponentHandler, acquisition_controller._get_method_component_handler("series-acquire"))
+                series_component._control_combo_box_handler._set_item_by_id("defocus")
+                find_control_values(acquisition_configuration, "acquisition_method_component_series_acquire", "control_values_list", "defocus").count = 3
+                # the data stream backend estimates three frames, each taking its exposure and 0.2 s to set the control, and
+                # the executor backend doesn't estimate a series.
+                self.assertAlmostEqual(0.615, acquisition_controller.time_usage_model.value)
+                acquisition_controller.use_executor_backend_model.value = True
+                self.assertIsNone(acquisition_controller.time_usage_model.value, "the panel shows the estimate of the data stream backend")
+                acquisition_controller.use_executor_backend_model.value = False
+                self.assertAlmostEqual(0.615, acquisition_controller.time_usage_model.value)
+
+    def test_hidden_checkbox_keeps_the_data_stream_backend(self) -> None:
+        test_context, _ = self.__frame_index_test_context()
+        with test_context:
+            document_controller = test_context.document_controller
+            with contextlib.closing(make_camera_sequence_controller(document_controller, test_context.camera_hardware_source, "ronchigram", is_executor_backend=True)) as acquisition_controller:
+                acquisition_controller.handle_button(typing.cast(typing.Any, None))
+                self.assertIsInstance(acquisition_controller._acquisition, AcquisitionPanel.DataStreamPanelAcquisition, "the hidden checkbox chose the executor backend")
+                self.assertTrue(run_periodic_until(document_controller, lambda: not acquisition_controller.is_acquiring_model.value), "the sequence didn't finish")
