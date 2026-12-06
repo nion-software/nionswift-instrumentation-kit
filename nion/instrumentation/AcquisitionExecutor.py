@@ -1,0 +1,219 @@
+"""Acquisition executors, each of which runs one part of an acquisition on its devices.
+
+An executor runs once: prepare, start, advance until it reports that it is finished, and then finish, or abort at any
+point after prepare. Running the same part again takes a new executor. Each advance sends at most one update, which
+holds the new data of every channel of the executor, since the channels of one executor arrive and finish together.
+
+An executor describes only the data which it acquires. Arranging executors into a larger acquisition, and processing
+and storing their data, belong to other modules.
+
+This module is experimental. Its interface may change from one release to the next.
+"""
+
+from __future__ import annotations
+
+import abc
+import dataclasses
+import typing
+
+import numpy.typing
+
+from nion.data import DataAndMetadata
+from nion.utils import Event
+
+# the data of an update is an array of any element type.
+_NDArray = numpy.typing.NDArray[typing.Any]
+SliceType = tuple[slice, ...]
+
+
+@dataclasses.dataclass(frozen=True)
+class ExecutorChannel:
+    """A channel of an executor's data.
+
+    hardware_source_id: the id of the hardware source which acquires the channel.
+    """
+
+    hardware_source_id: str
+
+
+@dataclasses.dataclass(frozen=True, eq=False, repr=False)
+class ChannelUpdate:
+    """The new data of one channel in an update.
+
+    data: the array of the channel's data, which the device may go on writing outside of the data slice.
+    data_slice: the part of the data which is new in this update.
+    dest_slice: the place of the new data in the channel's result, or None when it has the place of the data slice.
+    metadata: the shape, data type, calibrations, and metadata of the data.
+    """
+
+    data: _NDArray
+    data_slice: SliceType
+    dest_slice: SliceType | None
+    metadata: DataAndMetadata.DataMetadata
+
+    def __repr__(self) -> str:
+        return f"ChannelUpdate({self.data.shape}, {self.data_slice}, {self.dest_slice})"
+
+
+@dataclasses.dataclass(frozen=True, eq=False, repr=False)
+class AcquisitionUpdate:
+    """The data which one advance of an executor sends, for each of its channels which has new data.
+
+    channel_updates: the new data of each channel.
+    is_frame_complete: whether the update completes the current frame of every channel of the executor.
+    """
+
+    channel_updates: typing.Mapping[ExecutorChannel, ChannelUpdate]
+    is_frame_complete: bool
+
+    def __repr__(self) -> str:
+        return f"AcquisitionUpdate({self.channel_updates}, {self.is_frame_complete})"
+
+
+class AcquisitionError(Exception):
+    """An acquisition failure which the executors and the modules which run them raise themselves."""
+
+
+class AcquisitionTimeoutError(AcquisitionError):
+    """An executor made no progress within its timeout."""
+
+
+class AcquisitionIncompleteError(AcquisitionError):
+    """An executor finished with fewer units than it expected, as when a device misses a trigger."""
+
+
+class AcquisitionExecutorStateError(AcquisitionError, RuntimeError):
+    """An executor method was called out of order, such as advance before start."""
+
+
+class AcquisitionExecutor(abc.ABC):
+    """Runs one part of an acquisition and sends its data as updates.
+
+    Constructing an executor doesn't call its devices, so that an estimate can construct one to read its expected
+    duration and the size of its data.
+    """
+
+    def __init__(self) -> None:
+        # fires (AcquisitionUpdate) during advance.
+        self.update_ready_event = Event.Event()
+
+        self.__is_prepared = False
+        self.__is_started = False
+        self.__is_finished = False
+        self.__is_aborted = False
+
+    @property
+    def is_prepared(self) -> bool:
+        """Return whether prepare was called, whether or not it succeeded."""
+        return self.__is_prepared
+
+    @property
+    def is_aborted(self) -> bool:
+        """Return whether abort was called."""
+        return self.__is_aborted
+
+    @property
+    def timeout(self) -> float | None:
+        """Return the longest time in seconds which the started executor may go without an update, or None for no limit."""
+        return None
+
+    @property
+    def expected_count(self) -> int | None:
+        """Return the number of units, such as frames, which the executor expects to deliver, or None if it doesn't count them."""
+        return None
+
+    @property
+    def completed_count(self) -> int:
+        """Return the number of units which the executor has delivered so far."""
+        return 0
+
+    @property
+    def estimated_duration(self) -> float | None:
+        """Return the expected duration of the executor's acquisition in seconds, or None if the executor can't estimate it."""
+        return None
+
+    @property
+    def channel_footprints(self) -> typing.Mapping[ExecutorChannel, DataAndMetadata.DataMetadata]:
+        """Return the shape and data type of each channel's data over the executor's acquisition."""
+        return dict()
+
+    def prepare(self) -> None:
+        """Configure the devices without starting them. Call it once, before start.
+
+        Raises AcquisitionExecutorStateError if it was already called.
+        """
+        if self.__is_prepared:
+            raise AcquisitionExecutorStateError(f"{type(self).__name__} is already prepared.")
+        self.__is_prepared = True
+        self._prepare()
+
+    def start(self) -> None:
+        """Start the devices. Call it once, after prepare.
+
+        Raises AcquisitionExecutorStateError if prepare wasn't called or start was already called.
+        """
+        if not self.__is_prepared:
+            raise AcquisitionExecutorStateError(f"{type(self).__name__} is not prepared.")
+        if self.__is_started:
+            raise AcquisitionExecutorStateError(f"{type(self).__name__} is already started.")
+        self.__is_started = True
+        self._start()
+
+    def advance(self) -> bool:
+        """Send at most one update through update_ready_event, without waiting for the devices.
+
+        Returns whether the executor is finished. Call it after start, until it returns True.
+
+        Raises AcquisitionExecutorStateError if the executor isn't started, or is finished or aborted.
+        """
+        if not self.__is_started or self.__is_finished or self.__is_aborted:
+            raise AcquisitionExecutorStateError(f"{type(self).__name__} is not running.")
+        is_finished = self._advance()
+        if is_finished:
+            self.__is_finished = True
+        return is_finished
+
+    def finish(self) -> None:
+        """End the devices' acquisition after advance reports that the executor is finished.
+
+        Raises AcquisitionExecutorStateError if the executor isn't started, and AcquisitionIncompleteError if it
+        delivered fewer units than it expected.
+        """
+        if not self.__is_started:
+            raise AcquisitionExecutorStateError(f"{type(self).__name__} is not started.")
+        self._finish()
+        expected_count = self.expected_count
+        if expected_count is not None and self.completed_count < expected_count:
+            raise AcquisitionIncompleteError(f"{type(self).__name__} finished with {self.completed_count} of {expected_count} expected units.")
+
+    def abort(self) -> None:
+        """Stop the devices' acquisition. Call it at any point after prepare, including after a failure.
+
+        Call it on any thread, once no other method of the executor is running.
+
+        Raises AcquisitionExecutorStateError if prepare wasn't called.
+        """
+        if not self.__is_prepared:
+            raise AcquisitionExecutorStateError(f"{type(self).__name__} is not prepared.")
+        self.__is_aborted = True
+        self._abort()
+
+    def _send_update(self, update: AcquisitionUpdate) -> None:
+        self.update_ready_event.fire(update)
+
+    @abc.abstractmethod
+    def _prepare(self) -> None: ...
+
+    @abc.abstractmethod
+    def _start(self) -> None: ...
+
+    @abc.abstractmethod
+    def _advance(self) -> bool:
+        """Send at most one update with _send_update, and return whether the executor is finished."""
+        ...
+
+    @abc.abstractmethod
+    def _finish(self) -> None: ...
+
+    @abc.abstractmethod
+    def _abort(self) -> None: ...

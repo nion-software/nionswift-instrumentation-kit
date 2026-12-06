@@ -1,0 +1,230 @@
+import copy
+import threading
+import time
+import typing
+import unittest
+
+import numpy
+import numpy.typing
+
+from nion.data import DataAndMetadata
+from nion.device_kit import CameraDevice
+from nion.instrumentation import AcquisitionExecutor
+from nion.instrumentation import camera_base
+from nion.instrumentation import stem_controller
+from nion.instrumentation.test import AcquisitionTestContext
+from nion.instrumentation.test import AcquisitionTestContextConfiguration
+from nion.swift.test import TestContext
+from nion.utils import Geometry
+
+
+# run the executor to its end and return its updates. a sequence which doesn't finish within 10 s fails the test.
+def run_to_completion(executor: AcquisitionExecutor.AcquisitionExecutor) -> list[AcquisitionExecutor.AcquisitionUpdate]:
+    updates = list[AcquisitionExecutor.AcquisitionUpdate]()
+    # the listener delivers the updates until the function returns.
+    listener = executor.update_ready_event.listen(updates.append)
+    executor.prepare()
+    executor.start()
+    deadline = time.monotonic() + 10.0
+    while not executor.advance():
+        if time.monotonic() > deadline:
+            executor.abort()
+            raise AssertionError("the sequence didn't finish")
+    executor.finish()
+    return updates
+
+
+# return the data of the channel, assembled from the new data of each update, with zeros where no update wrote.
+def assemble_data(updates: typing.Sequence[AcquisitionExecutor.AcquisitionUpdate], channel: AcquisitionExecutor.ExecutorChannel) -> numpy.typing.NDArray[typing.Any]:
+    channel_updates = [update.channel_updates[channel] for update in updates if channel in update.channel_updates]
+    data = numpy.zeros_like(channel_updates[-1].data)
+    for channel_update in channel_updates:
+        data[channel_update.data_slice] = channel_update.data[channel_update.data_slice]
+    return data
+
+
+# a camera simulator whose detector fails to read out a frame.
+class ReadoutFailureCameraSimulator(AcquisitionTestContextConfiguration.CameraSimulator):
+
+    def get_frame_data(self, readout_area: Geometry.IntRect, binning_shape: Geometry.IntSize, exposure_s: float, scan_context: stem_controller.ScanContext, probe_position: Geometry.FloatPoint | None) -> DataAndMetadata.DataAndMetadata:
+        raise RuntimeError("Camera readout failed.")
+
+
+# the test configuration, with an EELS camera whose detector fails to read out a frame.
+class ReadoutFailureConfiguration(AcquisitionTestContextConfiguration.AcquisitionTestContextConfiguration):
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.eels_camera_device.close()
+        self.eels_camera_device = CameraDevice.Camera(self.eels_camera_device_id, "eels", "EELS", ReadoutFailureCameraSimulator(("", "eV")), self.instrument)
+
+
+class TestAcquisitionExecutorClass(unittest.TestCase):
+
+    def setUp(self) -> None:
+        AcquisitionTestContext.begin_leaks()
+        self._test_setup = TestContext.TestSetup()
+
+    def tearDown(self) -> None:
+        self._test_setup = typing.cast(typing.Any, None)
+        AcquisitionTestContext.end_leaks(self)
+
+    def test_camera_sequence_full_frame(self) -> None:
+        with AcquisitionTestContext.test_context() as test_context:
+            camera_hardware_source = test_context.camera_hardware_source
+            camera_frame_parameters = camera_hardware_source.get_current_frame_parameters()
+            height, width = camera_hardware_source.get_expected_dimensions(camera_frame_parameters)
+            executor = camera_base.make_camera_sequence_executor(camera_hardware_source, camera_frame_parameters, 4)
+            data = assemble_data(run_to_completion(executor), AcquisitionExecutor.ExecutorChannel(camera_hardware_source.hardware_source_id))
+            self.assertEqual((4, height, width), data.shape)
+            self.assertTrue(numpy.all(data != 0), "a frame of the sequence is missing")
+
+    def test_camera_sequence_sum_project(self) -> None:
+        with AcquisitionTestContext.test_context(is_eels=True) as test_context:
+            camera_hardware_source = test_context.camera_hardware_source
+            camera_frame_parameters = camera_hardware_source.get_current_frame_parameters()
+            height, width = camera_hardware_source.get_expected_dimensions(camera_frame_parameters)
+            executor = camera_base.make_camera_sequence_executor(camera_hardware_source, camera_frame_parameters, 4, processing="sum_project")
+            data = assemble_data(run_to_completion(executor), AcquisitionExecutor.ExecutorChannel(camera_hardware_source.hardware_source_id))
+            self.assertEqual((4, width), data.shape)
+            self.assertTrue(numpy.all(data != 0), "a spectrum of the sequence is missing")
+
+    def test_camera_sequence_advance_returns_without_waiting_for_exposure(self) -> None:
+        # the event loop calls advance, so a long exposure must not hold up the application.
+        with AcquisitionTestContext.test_context(is_eels=True) as test_context:
+            camera_hardware_source = test_context.camera_hardware_source
+            camera_frame_parameters = camera_hardware_source.get_current_frame_parameters()
+            camera_frame_parameters.exposure_ms = 1000
+            executor = camera_base.make_camera_sequence_executor(camera_hardware_source, camera_frame_parameters, 3)
+            executor.prepare()
+            executor.start()
+            try:
+                start_time = time.perf_counter()
+                executor.advance()
+                self.assertLess(time.perf_counter() - start_time, 0.2)
+            finally:
+                executor.abort()
+
+    def test_camera_sequence_advance_raises_camera_readout_error(self) -> None:
+        # a readout error must end the acquisition, so that it doesn't wait for data.
+        with AcquisitionTestContext.test_context(ReadoutFailureConfiguration(), is_eels=True) as test_context:
+            camera_hardware_source = test_context.camera_hardware_source
+            camera_frame_parameters = camera_hardware_source.get_current_frame_parameters()
+            executor = camera_base.make_camera_sequence_executor(camera_hardware_source, camera_frame_parameters, 3)
+            executor.prepare()
+            executor.start()
+            try:
+                with self.assertRaisesRegex(RuntimeError, "Camera readout failed."):
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline:
+                        executor.advance()
+            finally:
+                executor.abort()
+
+    def test_camera_sequence_abort_frees_the_camera(self) -> None:
+        # an abort must stop the camera before it returns, so that the next acquisition has the camera to itself.
+        with AcquisitionTestContext.test_context(is_eels=True) as test_context:
+            camera_hardware_source = test_context.camera_hardware_source
+            camera_frame_parameters = camera_hardware_source.get_current_frame_parameters()
+            threads_before_acquisition = set(threading.enumerate())
+            aborted_frame_parameters = copy.deepcopy(camera_frame_parameters)
+            aborted_frame_parameters.exposure_ms = 1000
+            executor = camera_base.make_camera_sequence_executor(camera_hardware_source, aborted_frame_parameters, 3)
+            executor.prepare()
+            executor.start()
+            executor.advance()
+            executor.abort()
+            self.assertEqual(set(), set(threading.enumerate()) - threads_before_acquisition)
+            # five frames of 250 ms arrive in two deliveries, since the camera delivers about a second of frames at a time.
+            camera_frame_parameters.exposure_ms = 250
+            executor = camera_base.make_camera_sequence_executor(camera_hardware_source, camera_frame_parameters, 5)
+            data = assemble_data(run_to_completion(executor), AcquisitionExecutor.ExecutorChannel(camera_hardware_source.hardware_source_id))
+            self.assertEqual(5, data.shape[0])
+            self.assertTrue(numpy.all(data != 0), "a frame of the sequence is missing")
+
+    def test_camera_sequence_restores_the_current_frame_parameters(self) -> None:
+        for is_aborted in (False, True):
+            with self.subTest(is_aborted=is_aborted):
+                with AcquisitionTestContext.test_context(is_eels=True) as test_context:
+                    camera_hardware_source = test_context.camera_hardware_source
+                    current_frame_parameters = camera_hardware_source.get_current_frame_parameters()
+                    sequence_frame_parameters = copy.deepcopy(current_frame_parameters)
+                    sequence_frame_parameters.exposure_ms = current_frame_parameters.exposure_ms * 2
+                    executor = camera_base.make_camera_sequence_executor(camera_hardware_source, sequence_frame_parameters, 2, processing="sum_project")
+                    if is_aborted:
+                        executor.prepare()
+                        executor.start()
+                        executor.abort()
+                    else:
+                        run_to_completion(executor)
+                    self.assertEqual(current_frame_parameters.as_dict(), camera_hardware_source.get_current_frame_parameters().as_dict())
+
+    def test_camera_sequence_has_the_camera_and_instrument_metadata(self) -> None:
+        with AcquisitionTestContext.test_context(is_eels=True) as test_context:
+            camera_hardware_source = test_context.camera_hardware_source
+            camera_frame_parameters = camera_hardware_source.get_current_frame_parameters()
+            camera_frame_parameters.exposure_ms = 5
+            executor = camera_base.make_camera_sequence_executor(camera_hardware_source, camera_frame_parameters, 2)
+            updates = run_to_completion(executor)
+            metadata = updates[-1].channel_updates[AcquisitionExecutor.ExecutorChannel(camera_hardware_source.hardware_source_id)].metadata.metadata
+            self.assertEqual(0.005, metadata["hardware_source"]["exposure"])
+            self.assertEqual(test_context.instrument.counts_per_electron, metadata["hardware_source"]["counts_per_electron"])
+            self.assertEqual(test_context.instrument.GetVal("EHT"), metadata["instrument"]["high_tension"])
+
+    def test_camera_sequence_keeps_the_instrument_as_prepared(self) -> None:
+        with AcquisitionTestContext.test_context(is_eels=True) as test_context:
+            camera_hardware_source = test_context.camera_hardware_source
+            camera_frame_parameters = camera_hardware_source.get_current_frame_parameters()
+            camera_frame_parameters.exposure_ms = 5
+            defocus_m = test_context.instrument.defocus_m
+            executor = camera_base.make_camera_sequence_executor(camera_hardware_source, camera_frame_parameters, 2)
+            updates = list[AcquisitionExecutor.AcquisitionUpdate]()
+            # the listener delivers the updates until the test ends.
+            listener = executor.update_ready_event.listen(updates.append)
+            executor.prepare()
+            # the instrument changes after the sequence prepares.
+            test_context.instrument.defocus_m = defocus_m + 100e-9
+            executor.start()
+            try:
+                deadline = time.monotonic() + 10.0
+                while not updates and time.monotonic() < deadline:
+                    executor.advance()
+                self.assertTrue(updates, "the sequence sent no update")
+            finally:
+                executor.abort()
+            metadata = updates[0].channel_updates[AcquisitionExecutor.ExecutorChannel(camera_hardware_source.hardware_source_id)].metadata.metadata
+            self.assertAlmostEqual(defocus_m, metadata["instrument"]["defocus"], msg="the sequence records a change of the instrument made after it prepared")
+
+    def test_camera_sequence_estimated_duration_and_footprint(self) -> None:
+        with AcquisitionTestContext.test_context() as test_context:
+            camera_hardware_source = test_context.camera_hardware_source
+            camera_frame_parameters = camera_hardware_source.get_current_frame_parameters()
+            camera_frame_parameters.exposure_ms = 5
+            executor = camera_base.make_camera_sequence_executor(camera_hardware_source, camera_frame_parameters, 4)
+            self.assertAlmostEqual(0.02, executor.estimated_duration)
+            channel = AcquisitionExecutor.ExecutorChannel(camera_hardware_source.hardware_source_id)
+            footprint = executor.channel_footprints[channel]
+            # the footprint has the shape of the data which the executor delivers.
+            data = assemble_data(run_to_completion(executor), channel)
+            self.assertEqual(data.shape, footprint.data_shape)
+            self.assertEqual(numpy.float32, footprint.data_dtype)
+
+    def test_camera_sequence_footprint_of_one_row_frames(self) -> None:
+        # the camera delivers a frame of a one-row readout area as 1D data, so the sequence is one of 1D frames, as
+        # through a data stream.
+        with AcquisitionTestContext.test_context(is_eels=True) as test_context:
+            camera_hardware_source = test_context.camera_hardware_source
+            camera_hardware_source.readout_area = (0, 0, 1, 1024)
+            camera_frame_parameters = camera_hardware_source.get_current_frame_parameters()
+            camera_frame_parameters.binning = 1
+            camera_frame_parameters.exposure_ms = 5
+            executor = camera_base.make_camera_sequence_executor(camera_hardware_source, camera_frame_parameters, 4)
+            channel = AcquisitionExecutor.ExecutorChannel(camera_hardware_source.hardware_source_id)
+            footprint = executor.channel_footprints[channel]
+            data = assemble_data(run_to_completion(executor), channel)
+            self.assertEqual((4, 1024), data.shape)
+            self.assertEqual(data.shape, footprint.data_shape, "the footprint doesn't have the shape of the data")
+
+
+if __name__ == "__main__":
+    unittest.main()
