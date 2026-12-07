@@ -31,16 +31,6 @@ from nion.utils import Registry
 from nionswift_plugin.nion_instrumentation_ui import AcquisitionPanel
 
 
-# a test configuration whose spectrometer is an EDXS detector.
-class EDXSAcquisitionTestContextConfiguration(AcquisitionTestContextConfiguration.AcquisitionTestContextConfiguration):
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.eels_camera_device.close()
-        simulator = AcquisitionTestContextConfiguration.CameraSimulator(("", "eV"))
-        self.eels_camera_device = CameraDevice.Camera(self.eels_camera_device_id, "edxs", "EDXS", simulator, self.instrument)
-
-
 # a test configuration whose cameras are offline at launch. a test brings them online with register_cameras.
 class NoCameraAcquisitionTestContextConfiguration(AcquisitionTestContextConfiguration.AcquisitionTestContextConfiguration):
 
@@ -139,13 +129,20 @@ class PixelIndexCameraSimulator(AcquisitionTestContextConfiguration.CameraSimula
 # a test configuration whose camera of the given type reads its sensor through a pixel index simulator. a ronchigram or
 # EELS camera reads 3 x 11 pixels, with the calibration units of the configuration's camera of the same type and the
 # instrument's counts per electron.
+# an EDXS detector takes the place of the EELS camera and reads 1 x 11 pixels in eV, with no counts per electron, as the
+# detector of AcquisitionPanel_test's EDXSAcquisitionTestContextConfiguration has.
 class PixelIndexAcquisitionTestContextConfiguration(AcquisitionTestContextConfiguration.AcquisitionTestContextConfiguration):
 
     def __init__(self, *, camera_type: str, counts_frames: bool) -> None:
         super().__init__()
         dimensional_units = ("rad", "rad") if camera_type == "ronchigram" else ("", "eV")
-        simulator = PixelIndexCameraSimulator(dimensional_units, counts_per_electron=self.instrument.counts_per_electron, counts_frames=counts_frames)
-        if camera_type == "eels":
+        counts_per_electron = None if camera_type == "edxs" else self.instrument.counts_per_electron
+        simulator = PixelIndexCameraSimulator(dimensional_units, counts_per_electron=counts_per_electron, counts_frames=counts_frames)
+        if camera_type == "edxs":
+            self.eels_camera_device.close()
+            self.eels_camera_device = CameraDevice.Camera(self.eels_camera_device_id, "edxs", "Pixel Index Camera", simulator, self.instrument)
+            self.eels_camera_device.readout_area = (0, 0, 1, 11)
+        elif camera_type == "eels":
             self.eels_camera_device.close()
             self.eels_camera_device = CameraDevice.Camera(self.eels_camera_device_id, "eels", "Pixel Index Camera", simulator, self.instrument)
             self.eels_camera_device.readout_area = (0, 0, 3, 11)
@@ -162,7 +159,8 @@ class CameraSequenceScenario:
     camera_channel_id: str
     # the panel's method component, sequence-acquire or basic-acquire.
     method_component_id: str = "sequence-acquire"
-    # the type of the camera: ronchigram; or eels, with the camera channels eels_spectrum and eels_image.
+    # the type of the camera: ronchigram; eels, with the camera channels eels_spectrum and eels_image; or edxs, an EDXS
+    # detector in place of the EELS camera, with the camera channel edxs_spectrum.
     camera_type: str = "ronchigram"
     # the number of frames of a sequence, which Basic doesn't use.
     count: int = 4
@@ -709,15 +707,6 @@ class TestAcquisitionPanelExecutorClass(unittest.TestCase):
                 self.assertTrue(acquisition_controller.button_enabled_model.value, "the panel doesn't offer to acquire a series without the executor backend")
                 self.assertIsNone(acquisition_controller.unsupported_reason_model.value)
 
-    def test_executor_backend_refuses_edxs_spectra(self) -> None:
-        with AcquisitionTestContext.test_context(EDXSAcquisitionTestContextConfiguration(), is_eels=True) as test_context, backend_choice_feature_enabled():
-            with acquisition_controller_in_widget(test_context.document_controller, "camera", "sequence-acquire") as (acquisition_controller, acquisition_configuration):
-                camera_component = typing.cast(AcquisitionPanel.CameraAcquisitionDeviceComponentHandler, acquisition_controller._get_device_component_handler("camera"))
-                camera_component._set_camera_hardware_source(test_context.camera_hardware_source.hardware_source_id, "edxs_spectrum", 0.005)
-                self.assertTrue(acquisition_controller.button_enabled_model.value)
-                acquisition_controller.use_executor_backend_model.value = True
-                self.assertFalse(acquisition_controller.button_enabled_model.value, "the panel offers to acquire EDXS spectra with the executor backend")
-
     def test_executor_backend_refuses_a_series_from_a_script(self) -> None:
         # a script acquires through _acquire, which doesn't check whether Acquire is enabled.
         test_context, _ = self.__frame_index_test_context()
@@ -791,6 +780,12 @@ class TestAcquisitionPanelExecutorClass(unittest.TestCase):
     def test_backends_agree_on_a_single_frame(self) -> None:
         for camera_channel_id, camera_type in (("ronchigram", "ronchigram"), ("eels_spectrum", "eels"), ("eels_image", "eels")):
             scenario = CameraSequenceScenario(camera_channel_id, method_component_id="basic-acquire", camera_type=camera_type)
+            with self.subTest(scenario=scenario):
+                self.__assert_backends_agree(scenario)
+
+    def test_backends_agree_on_edxs_spectra(self) -> None:
+        for method_component_id in ("sequence-acquire", "basic-acquire"):
+            scenario = CameraSequenceScenario("edxs_spectrum", method_component_id=method_component_id, camera_type="edxs", readout_area=(0, 0, 1, 11))
             with self.subTest(scenario=scenario):
                 self.__assert_backends_agree(scenario)
 

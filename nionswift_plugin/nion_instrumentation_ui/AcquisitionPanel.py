@@ -1832,10 +1832,7 @@ class CameraAcquisitionDeviceComponentHandler(AcquisitionDeviceComponentHandler)
         channel_description = Acquisition.hardware_source_channel_descriptions.get(self._camera_settings_model.camera_channel or str())
         if not camera_hardware_source or not camera_frame_parameters or not channel_description:
             return None
-        # the executors acquire frames of two dimensions, whole or summed into spectra by the camera.
         processing = channel_description.processing_id
-        if processing != "sum_project" and channel_description.data_descriptor.datum_dimension_count != 2:
-            return None
         camera_frame_parameters.processing = processing
         hardware_source_id = camera_hardware_source.hardware_source_id
         camera_spec = AcquisitionDescription.CameraSpec(hardware_source_id, camera_frame_parameters.as_dict(), (AcquisitionDescription.ChannelSpec(processing),))
