@@ -27,6 +27,7 @@ from nion.swift.model import Schema
 from nion.swift.test import TestContext
 from nion.ui import Declarative
 from nion.utils import Geometry
+from nion.utils import Registry
 from nionswift_plugin.nion_instrumentation_ui import AcquisitionPanel
 
 
@@ -38,6 +39,30 @@ class EDXSAcquisitionTestContextConfiguration(AcquisitionTestContextConfiguratio
         self.eels_camera_device.close()
         simulator = AcquisitionTestContextConfiguration.CameraSimulator(("", "eV"))
         self.eels_camera_device = CameraDevice.Camera(self.eels_camera_device_id, "edxs", "EDXS", simulator, self.instrument)
+
+
+# a test configuration whose cameras are offline at launch. a test brings them online with register_cameras.
+class NoCameraAcquisitionTestContextConfiguration(AcquisitionTestContextConfiguration.AcquisitionTestContextConfiguration):
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.__are_cameras_registered = False
+
+    def run(self) -> None:
+        Registry.register_component(self.instrument, {"instrument_controller", "stem_controller"})
+        Registry.register_component(self.scan_module, {"scan_module"})
+
+    def register_cameras(self) -> None:
+        Registry.register_component(CameraDevice.CameraModule(self.instrument_id, self.ronchigram_camera_device, self.ronchigram_camera_settings), {"camera_module"})
+        Registry.register_component(CameraDevice.CameraModule(self.instrument_id, self.eels_camera_device, self.eels_camera_settings), {"camera_module"})
+        self.__are_cameras_registered = True
+
+    def stop(self) -> None:
+        super().stop()
+        # unregistering a camera module closes its device, so only devices which were never registered need closing.
+        if not self.__are_cameras_registered:
+            self.ronchigram_camera_device.close()
+            self.eels_camera_device.close()
 
 
 # a test configuration whose ronchigram or EELS camera is a frame index camera of the given class.
@@ -78,6 +103,19 @@ class SlowPrepareFrameIndexCamera(AcquisitionTestContextConfiguration.FrameIndex
         super().acquire_sequence_prepare(camera_frame_parameters, count, **kwargs)
 
 
+# a frame index camera which records the processing of the frame parameters of each sequence which it begins.
+class ProcessingRecordingFrameIndexCamera(AcquisitionTestContextConfiguration.FrameIndexCamera):
+
+    def __init__(self, camera_id: str, instrument: InstrumentDevice.Instrument, *, camera_type: str = "ronchigram") -> None:
+        super().__init__(camera_id, instrument, camera_type=camera_type)
+        self.processings: list[str | None] = list()
+
+    # runs on the thread of the acquisition. a test reads the processings once the acquisition ends.
+    def acquire_sequence_begin(self, camera_frame_parameters: camera_base.CameraFrameParameters, count: int, **kwargs: typing.Any) -> camera_base.PartialData:
+        self.processings.append(camera_frame_parameters.processing)
+        return super().acquire_sequence_begin(camera_frame_parameters, count, **kwargs)
+
+
 # a camera simulator whose frame holds the index of each pixel of its binned readout area, plus 1000 times the index of
 # the frame, counting from 0, if it counts its frames. a camera whose view plays before a sequence doesn't count them, so
 # that its sequence doesn't depend on how many frames the view showed.
@@ -98,16 +136,16 @@ class PixelIndexCameraSimulator(AcquisitionTestContextConfiguration.CameraSimula
         return DataAndMetadata.new_data_and_metadata(data)
 
 
-# a test configuration whose ronchigram or EELS camera reads 3 x 11 pixels of its sensor through a pixel index simulator.
-# its calibration units are those of the configuration's camera of the same type, and its counts per electron are the
-# instrument's.
+# a test configuration whose camera of the given type reads its sensor through a pixel index simulator. a ronchigram or
+# EELS camera reads 3 x 11 pixels, with the calibration units of the configuration's camera of the same type and the
+# instrument's counts per electron.
 class PixelIndexAcquisitionTestContextConfiguration(AcquisitionTestContextConfiguration.AcquisitionTestContextConfiguration):
 
-    def __init__(self, *, is_eels: bool, counts_frames: bool) -> None:
+    def __init__(self, *, camera_type: str, counts_frames: bool) -> None:
         super().__init__()
-        dimensional_units = ("", "eV") if is_eels else ("rad", "rad")
+        dimensional_units = ("rad", "rad") if camera_type == "ronchigram" else ("", "eV")
         simulator = PixelIndexCameraSimulator(dimensional_units, counts_per_electron=self.instrument.counts_per_electron, counts_frames=counts_frames)
-        if is_eels:
+        if camera_type == "eels":
             self.eels_camera_device.close()
             self.eels_camera_device = CameraDevice.Camera(self.eels_camera_device_id, "eels", "Pixel Index Camera", simulator, self.instrument)
             self.eels_camera_device.readout_area = (0, 0, 3, 11)
@@ -117,14 +155,16 @@ class PixelIndexAcquisitionTestContextConfiguration(AcquisitionTestContextConfig
             self.ronchigram_camera_device.readout_area = (0, 0, 3, 11)
 
 
-# a camera sequence which a comparison runs on each backend.
+# a camera sequence, or a single frame of the Basic method, which a comparison runs on each backend.
 @dataclasses.dataclass(frozen=True)
 class CameraSequenceScenario:
     # the camera channel of the panel, such as ronchigram or eels_spectrum.
     camera_channel_id: str
-    # whether the camera is the EELS camera, which has the camera channels eels_spectrum and eels_image.
-    is_eels: bool = False
-    # the number of frames of the sequence.
+    # the panel's method component, sequence-acquire or basic-acquire.
+    method_component_id: str = "sequence-acquire"
+    # the type of the camera: ronchigram; or eels, with the camera channels eels_spectrum and eels_image.
+    camera_type: str = "ronchigram"
+    # the number of frames of a sequence, which Basic doesn't use.
     count: int = 4
     # the binning of the camera's current frame parameters, which the panel takes.
     binning: int = 1
@@ -132,8 +172,13 @@ class CameraSequenceScenario:
     readout_area: tuple[int, int, int, int] = (0, 0, 3, 11)
     # the panel's exposure in seconds. the camera's current exposure is 0.02 s.
     exposure: float = 0.02
-    # whether the camera's view plays when the sequence starts.
+    # whether the camera's view plays when the acquisition starts.
     is_view_playing: bool = False
+
+    # whether the scenario acquires a single frame, with Basic or as a sequence of one frame.
+    @property
+    def is_single_frame(self) -> bool:
+        return self.method_component_id == "basic-acquire" or self.count == 1
 
 
 # the keys of the hardware source metadata which describe a frame of the camera's view.
@@ -192,18 +237,18 @@ def flatten_fields(prefix: str, mapping: typing.Mapping[str, object]) -> dict[st
 
 
 def camera_sequence_snapshot(scenario: CameraSequenceScenario, *, is_executor_backend: bool) -> dict[str, object]:
-    """Run the camera sequence of the scenario on a backend, as a user does, and return what a user or a script sees afterwards.
+    """Run the scenario's acquisition on a backend, as a user does, and return what a user or a script sees afterwards.
 
-    The sequence runs in a fresh test context with a pixel index camera, whose readout area and binning are the scenario's,
-    and whose current frame parameters have an exposure of 20 ms.
+    The acquisition runs in a fresh test context with a pixel index camera, whose readout area and binning are the
+    scenario's, and whose current frame parameters have an exposure of 20 ms.
 
     Returns a dict from the name of each field to its value: the time and size which the panel estimates before the
-    sequence; the number of data items, and for each data item its title, whether it is live, its data as nested lists, its
+    acquisition; the number of data items, and for each data item its title, whether it is live, its data as nested lists, its
     data type, descriptor and calibrations, and each key of its metadata and session metadata; each key of the camera's
     current frame parameters; and whether the camera's view is playing.
     """
-    configuration = PixelIndexAcquisitionTestContextConfiguration(is_eels=scenario.is_eels, counts_frames=not scenario.is_view_playing)
-    with AcquisitionTestContext.test_context(configuration, is_eels=scenario.is_eels) as test_context, backend_choice_feature_enabled():
+    configuration = PixelIndexAcquisitionTestContextConfiguration(camera_type=scenario.camera_type, counts_frames=not scenario.is_view_playing)
+    with AcquisitionTestContext.test_context(configuration, is_eels=scenario.camera_type != "ronchigram") as test_context, backend_choice_feature_enabled():
         document_controller = test_context.document_controller
         document_model = test_context.document_model
         camera_hardware_source = test_context.camera_hardware_source
@@ -217,10 +262,11 @@ def camera_sequence_snapshot(scenario: CameraSequenceScenario, *, is_executor_ba
         try:
             with contextlib.closing(make_camera_sequence_controller(document_controller, camera_hardware_source, scenario.camera_channel_id, exposure=scenario.exposure,
                                                                     count=scenario.count, is_executor_backend=is_executor_backend)) as acquisition_controller:
+                acquisition_controller._method_component_id = scenario.method_component_id
                 snapshot: dict[str, object] = {"estimated time": acquisition_controller.time_usage_model.value, "estimated size": acquisition_controller.space_usage_model.value}
                 acquisition_controller.handle_button(typing.cast(typing.Any, None))
                 if not run_periodic_until(document_controller, lambda: not acquisition_controller.is_acquiring_model.value):
-                    raise TimeoutError("The sequence didn't finish.")
+                    raise TimeoutError("The acquisition didn't finish.")
                 # the acquisition's tasks end during the next periodic.
                 document_controller.periodic()
                 snapshot["data item count"] = len(document_model.data_items)
@@ -489,6 +535,17 @@ class TestAcquisitionPanelExecutorClass(unittest.TestCase):
                 self.assertEqual((3, 11), xdata.data_shape, "the result of one frame isn't a single frame")
                 self.assertEqual(DataAndMetadata.DataDescriptor(False, 0, 2), xdata.data_descriptor, "the result of one frame isn't a single frame")
 
+    def test_camera_sums_a_basic_spectrum(self) -> None:
+        test_context, frame_index_camera = self.__frame_index_test_context(is_eels=True, camera_class=ProcessingRecordingFrameIndexCamera)
+        camera = typing.cast(ProcessingRecordingFrameIndexCamera, frame_index_camera)
+        with test_context, backend_choice_feature_enabled():
+            document_controller = test_context.document_controller
+            with contextlib.closing(make_camera_sequence_controller(document_controller, test_context.camera_hardware_source, "eels_spectrum", is_executor_backend=True)) as acquisition_controller:
+                acquisition_controller._method_component_id = "basic-acquire"
+                acquire_task = document_controller.event_loop.create_task(acquisition_controller._acquire())
+                self.assertTrue(run_periodic_until(document_controller, acquire_task.done), "the acquisition didn't finish")
+                self.assertEqual(["sum_project"], camera.processings, "the spectrum isn't the camera's sum")
+
     def test_cancelled_camera_sequence_leaves_frame_parameters(self) -> None:
         test_context, camera = self.__frame_index_test_context(is_eels=True)
         with test_context, backend_choice_feature_enabled():
@@ -618,6 +675,29 @@ class TestAcquisitionPanelExecutorClass(unittest.TestCase):
                         self.assertAlmostEqual(0.02, acquisition_controller.time_usage_model.value, msg="the panel shows the wrong time for the sequence")
                         self.assertEqual(expected_space, acquisition_controller.space_usage_model.value, "the panel shows the wrong size for the sequence")
 
+    def test_camera_basic_estimate_is_one_frame(self) -> None:
+        test_context, _ = self.__frame_index_test_context()
+        with test_context, backend_choice_feature_enabled():
+            with acquisition_controller_in_widget(test_context.document_controller, "camera", "basic-acquire") as (acquisition_controller, acquisition_configuration):
+                acquisition_controller.use_executor_backend_model.value = True
+                camera_component = typing.cast(AcquisitionPanel.CameraAcquisitionDeviceComponentHandler, acquisition_controller._get_device_component_handler("camera"))
+                camera_component._set_camera_hardware_source(test_context.camera_hardware_source.hardware_source_id, "ronchigram", 0.005)
+                # one frame of 3 x 11 float32 pixels.
+                self.assertAlmostEqual(0.005, acquisition_controller.time_usage_model.value, msg="the panel shows the wrong time for the frame")
+                self.assertEqual(132, acquisition_controller.space_usage_model.value, "the panel shows the wrong size for the frame")
+
+    def test_acquisition_panel_estimates_time_once_a_camera_comes_online(self) -> None:
+        configuration = NoCameraAcquisitionTestContextConfiguration()
+        with AcquisitionTestContext.test_context(configuration) as test_context, backend_choice_feature_enabled():
+            acquisition_configuration = AcquisitionPanel.AcquisitionConfiguration(ApplicationData.ApplicationData())
+            acquisition_configuration.acquisition_device_component_id = "camera"
+            acquisition_preferences = AcquisitionPreferences.AcquisitionPreferences(ApplicationData.ApplicationData())
+            acquisition_controller = AcquisitionPanel.AcquisitionController(test_context.document_controller, acquisition_configuration, acquisition_preferences)
+            acquisition_controller.use_executor_backend_model.value = True
+            with contextlib.closing(acquisition_controller):
+                configuration.register_cameras()
+                self.assertIsNotNone(acquisition_controller.time_usage_model.value)
+
     def test_executor_backend_refuses_a_series(self) -> None:
         test_context, _ = self.__frame_index_test_context()
         with test_context, backend_choice_feature_enabled():
@@ -681,9 +761,9 @@ class TestAcquisitionPanelExecutorClass(unittest.TestCase):
     def __assert_backends_agree(self, scenario: CameraSequenceScenario) -> None:
         expected_snapshot = camera_sequence_snapshot(scenario, is_executor_backend=False)
         snapshot = camera_sequence_snapshot(scenario, is_executor_backend=True)
-        if scenario.count == 1:
-            # the data stream backend acquires a sequence of one frame through the camera's view, which the executor backend
-            # doesn't run. the view leaves its own data items after the result, and gives the result the metadata of a frame
+        if scenario.is_single_frame:
+            # the data stream backend acquires a single frame through the camera's view, which the executor backend doesn't
+            # run. the view leaves its own data items after the result, and gives the result the metadata of a frame
             # of the view.
             data_item_count = expected_snapshot["data item count"]
             assert isinstance(data_item_count, int)
@@ -702,11 +782,17 @@ class TestAcquisitionPanelExecutorClass(unittest.TestCase):
                 self.assertEqual(expected_snapshot.get(field, "(missing)"), snapshot.get(field, "(missing)"), f"the executor backend's {field} differs from the data stream backend's")
 
     def test_backends_agree_on_each_camera_channel_and_count(self) -> None:
-        for camera_channel_id, is_eels in (("ronchigram", False), ("eels_spectrum", True), ("eels_image", True)):
+        for camera_channel_id, camera_type in (("ronchigram", "ronchigram"), ("eels_spectrum", "eels"), ("eels_image", "eels")):
             for count in (1, 4):
-                scenario = CameraSequenceScenario(camera_channel_id, is_eels=is_eels, count=count)
+                scenario = CameraSequenceScenario(camera_channel_id, camera_type=camera_type, count=count)
                 with self.subTest(scenario=scenario):
                     self.__assert_backends_agree(scenario)
+
+    def test_backends_agree_on_a_single_frame(self) -> None:
+        for camera_channel_id, camera_type in (("ronchigram", "ronchigram"), ("eels_spectrum", "eels"), ("eels_image", "eels")):
+            scenario = CameraSequenceScenario(camera_channel_id, method_component_id="basic-acquire", camera_type=camera_type)
+            with self.subTest(scenario=scenario):
+                self.__assert_backends_agree(scenario)
 
     def test_backends_agree_on_binned_and_one_row_frames(self) -> None:
         for scenario in (CameraSequenceScenario("ronchigram", binning=2), CameraSequenceScenario("ronchigram", readout_area=(0, 0, 1, 11))):
