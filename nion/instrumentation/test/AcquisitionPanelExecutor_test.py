@@ -197,9 +197,10 @@ def camera_sequence_snapshot(scenario: CameraSequenceScenario, *, is_executor_ba
     The sequence runs in a fresh test context with a pixel index camera, whose readout area and binning are the scenario's,
     and whose current frame parameters have an exposure of 20 ms.
 
-    Returns a dict from the name of each field to its value: the number of data items, and for each data item its title,
-    whether it is live, its data as nested lists, its data type, descriptor and calibrations, and each key of its metadata
-    and session metadata; each key of the camera's current frame parameters; and whether the camera's view is playing.
+    Returns a dict from the name of each field to its value: the time and size which the panel estimates before the
+    sequence; the number of data items, and for each data item its title, whether it is live, its data as nested lists, its
+    data type, descriptor and calibrations, and each key of its metadata and session metadata; each key of the camera's
+    current frame parameters; and whether the camera's view is playing.
     """
     configuration = PixelIndexAcquisitionTestContextConfiguration(is_eels=scenario.is_eels, counts_frames=not scenario.is_view_playing)
     with AcquisitionTestContext.test_context(configuration, is_eels=scenario.is_eels) as test_context, backend_choice_feature_enabled():
@@ -216,12 +217,13 @@ def camera_sequence_snapshot(scenario: CameraSequenceScenario, *, is_executor_ba
         try:
             with contextlib.closing(make_camera_sequence_controller(document_controller, camera_hardware_source, scenario.camera_channel_id, exposure=scenario.exposure,
                                                                     count=scenario.count, is_executor_backend=is_executor_backend)) as acquisition_controller:
+                snapshot: dict[str, object] = {"estimated time": acquisition_controller.time_usage_model.value, "estimated size": acquisition_controller.space_usage_model.value}
                 acquisition_controller.handle_button(typing.cast(typing.Any, None))
                 if not run_periodic_until(document_controller, lambda: not acquisition_controller.is_acquiring_model.value):
                     raise TimeoutError("The sequence didn't finish.")
                 # the acquisition's tasks end during the next periodic.
                 document_controller.periodic()
-                snapshot: dict[str, object] = {"data item count": len(document_model.data_items)}
+                snapshot["data item count"] = len(document_model.data_items)
                 for index, data_item in enumerate(document_model.data_items):
                     xdata = data_item.xdata
                     assert xdata
