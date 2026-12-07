@@ -371,7 +371,8 @@ class AcquisitionMethodComponentHandler(ComponentHandler):
     def get_executor_description(self, device_description: ExecutorAcquisitionDescription) -> ExecutorAcquisitionDescription | None:
         """Return the device description, made into the method's acquisition of that device.
 
-        Returns None if the executor backend doesn't run the method.
+        The returned description gives the title base of the results, such as "Acquire" or "Sequence". Returns None if the
+        executor backend doesn't run the method.
         """
         return None
 
@@ -393,6 +394,9 @@ class BasicAcquisitionMethodComponentHandler(AcquisitionMethodComponentHandler):
 
     def build_acquisition_method(self) -> Acquisition.AcquisitionMethodLike:
         return Acquisition.BasicAcquisitionMethod()
+
+    def get_executor_description(self, device_description: ExecutorAcquisitionDescription) -> ExecutorAcquisitionDescription | None:
+        return dataclasses.replace(device_description, title_base=_("Acquire"))
 
 
 class SequenceAcquisitionMethodComponentHandler(AcquisitionMethodComponentHandler):
@@ -2450,7 +2454,7 @@ class DataStreamAcquisitionBackend(AcquisitionBackend):
 
 
 # return the metadata of the result of a camera sequence from that of the executor's frames, which have a leading frame
-# axis. the result makes that axis a sequence axis with an empty calibration, or drops it for a sequence of one frame,
+# axis. the result makes that axis a sequence axis with an empty calibration, or drops it for a single frame,
 # and is float32, as the result of a camera sequence through a data stream is.
 def _make_camera_sequence_data_metadata(is_single_frame: bool, data_metadata: DataAndMetadata.DataMetadata) -> DataAndMetadata.DataMetadata:
     dimensional_calibrations = list(data_metadata.dimensional_calibrations)
@@ -2556,7 +2560,7 @@ class ExecutorAcquisitionBackend(AcquisitionBackend):
         # backend builds it here once, so that a failure to build raises from start_acquisition before the run starts.
         channel_footprints = AcquisitionDescriptionBuilder.build_track_entries(step)[0].build().channel_footprints
 
-        # the network routes the updates of each channel through the conversion to the result of a camera sequence and
+        # the network routes the updates of each channel through the conversion to the result of a camera acquisition and
         # into the sink of its data item.
         network = ProcessingNetwork.ProcessingNetwork()
         sinks = dict[AcquisitionExecutor.ExecutorChannel, ProcessingNetwork.DataItemAssembledDataSink]()
@@ -2590,7 +2594,7 @@ class ExecutorAcquisitionBackend(AcquisitionBackend):
                 data_metadata = _make_camera_sequence_data_metadata(is_single_frame, channel_footprints[channel])
                 large_format = bool(numpy.prod(data_metadata.data_shape, dtype=numpy.int64) > 2048 ** 2 * 10)
                 data_item = DataItem.DataItem(large_format=large_format)
-                data_item.title = f"{description.title_base} {channel_name} {acquisition_index}" if description.title_base else f"{channel_name} {acquisition_index}"
+                data_item.title = f"{description.title_base} {channel_name} {acquisition_index}"
                 document_model.append_data_item(data_item)
                 data_item.reserve_data(data_shape=data_metadata.data_shape, data_dtype=numpy.dtype(numpy.float32), data_descriptor=data_metadata.data_descriptor)
                 session_metadata_dict = ApplicationData.get_session_metadata_dict()
