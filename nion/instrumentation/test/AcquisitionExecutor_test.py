@@ -9,8 +9,12 @@ import numpy.typing
 
 from nion.data import DataAndMetadata
 from nion.device_kit import CameraDevice
+from nion.device_kit import InstrumentDevice
+from nion.device_kit import ScanDevice
 from nion.instrumentation import AcquisitionExecutor
+from nion.instrumentation import HardwareSource
 from nion.instrumentation import camera_base
+from nion.instrumentation import scan_base
 from nion.instrumentation import stem_controller
 from nion.instrumentation.test import AcquisitionTestContext
 from nion.instrumentation.test import AcquisitionTestContextConfiguration
@@ -57,6 +61,61 @@ class ReadoutFailureConfiguration(AcquisitionTestContextConfiguration.Acquisitio
         super().__init__()
         self.eels_camera_device.close()
         self.eels_camera_device = CameraDevice.Camera(self.eels_camera_device_id, "eels", "EELS", ReadoutFailureCameraSimulator(("", "eV")), self.instrument)
+
+
+# return the result of the channel, of the data shape, assembled from the new data of each update at its destination,
+# with zeros where no update wrote.
+def assemble_result(updates: typing.Sequence[AcquisitionExecutor.AcquisitionUpdate], channel: AcquisitionExecutor.ExecutorChannel,
+                    data_shape: tuple[int, ...]) -> numpy.typing.NDArray[typing.Any]:
+    data = numpy.zeros(data_shape, numpy.float32)
+    for update in updates:
+        if channel_update := update.channel_updates.get(channel):
+            dest_slice = channel_update.dest_slice if channel_update.dest_slice is not None else channel_update.data_slice
+            data[dest_slice] = channel_update.data[channel_update.data_slice]
+    return data
+
+
+# a scan data generator whose images hold the index of each pixel plus 1000 times the index of the image, counting from 0,
+# so that a test can tell where each image arrived. the scan generates an image for each enabled channel of each frame, in
+# the order of the channels.
+class PixelIndexScanDataGenerator(ScanDevice.ScanDataGeneratorLike):
+
+    def __init__(self) -> None:
+        self.__image_index = 0
+
+    # runs on the thread of the scan's acquisition.
+    def generate_scan_data(self, instrument: InstrumentDevice.Instrument, scan_frame_parameters: ScanDevice.ScanFrameParameters) -> numpy.typing.NDArray[numpy.float32]:
+        size = scan_frame_parameters.size
+        data = numpy.arange(size.height * size.width, dtype=numpy.float32).reshape((size.height, size.width)) + 1000 * self.__image_index
+        self.__image_index += 1
+        return data
+
+
+# a scan data generator whose detector fails to read out a frame.
+class ReadoutFailureScanDataGenerator(ScanDevice.ScanDataGeneratorLike):
+
+    # runs on the thread of the scan's acquisition.
+    def generate_scan_data(self, instrument: InstrumentDevice.Instrument, scan_frame_parameters: ScanDevice.ScanFrameParameters) -> numpy.typing.NDArray[numpy.float32]:
+        raise RuntimeError("Scan readout failed.")
+
+
+# a test configuration whose scan takes its images from the scan data generator.
+class ScanDataGeneratorConfiguration(AcquisitionTestContextConfiguration.AcquisitionTestContextConfiguration):
+
+    def __init__(self, scan_data_generator: ScanDevice.ScanDataGeneratorLike) -> None:
+        super().__init__()
+        self.scan_module.device.close()
+        self.scan_module = AcquisitionTestContextConfiguration.ScanModule(self.instrument, "test_scan_device", scan_data_generator)
+
+
+# return the scan's frame parameters with a frame of the size and pixel time, which become its current frame parameters,
+# so that its scan context follows them.
+def make_scan_frame_parameters(scan_hardware_source: scan_base.ScanHardwareSource, size: Geometry.IntSize, pixel_time_us: float) -> scan_base.ScanFrameParameters:
+    scan_frame_parameters = scan_hardware_source.get_current_frame_parameters()
+    scan_frame_parameters.size = size
+    scan_frame_parameters.pixel_time_us = pixel_time_us
+    scan_hardware_source.set_current_frame_parameters(scan_frame_parameters)
+    return scan_hardware_source.get_current_frame_parameters()
 
 
 class TestAcquisitionExecutorClass(unittest.TestCase):
@@ -224,6 +283,129 @@ class TestAcquisitionExecutorClass(unittest.TestCase):
             data = assemble_data(run_to_completion(executor), channel)
             self.assertEqual((4, 1024), data.shape)
             self.assertEqual(data.shape, footprint.data_shape, "the footprint doesn't have the shape of the data")
+
+    def test_scan_sequence_puts_each_frame_at_its_index(self) -> None:
+        with AcquisitionTestContext.test_context(ScanDataGeneratorConfiguration(PixelIndexScanDataGenerator())) as test_context:
+            scan_hardware_source = test_context.scan_hardware_source
+            scan_hardware_source.set_channel_enabled(1, True)
+            # a slow pixel time makes the view report rows of a frame before the sequence buffer has it.
+            scan_frame_parameters = make_scan_frame_parameters(scan_hardware_source, Geometry.IntSize(4, 6), 2000.0)
+            executor = scan_base.make_scan_executor(scan_hardware_source, scan_frame_parameters, 3, (0, 1))
+            updates = run_to_completion(executor)
+            for channel_index in (0, 1):
+                data = assemble_result(updates, AcquisitionExecutor.ExecutorChannel(scan_hardware_source.hardware_source_id, channel_index), (3, 4, 6))
+                # the scan generates the image of the first channel of each frame before the second's, so frame k of
+                # channel c is image 2k + c.
+                image_indexes = 2 * numpy.arange(3, dtype=numpy.float32) + channel_index
+                expected_data = numpy.arange(24, dtype=numpy.float32).reshape((1, 4, 6)) + 1000 * image_indexes.reshape((3, 1, 1))
+                self.assertTrue(numpy.array_equal(expected_data, data), "a frame of the sequence is wrong or missing")
+
+    def test_scan_sequence_sends_its_rows_as_they_arrive(self) -> None:
+        # the progress and the data of a slow frame show before the frame ends, at the frame's index in the sequence.
+        with AcquisitionTestContext.test_context(ScanDataGeneratorConfiguration(PixelIndexScanDataGenerator())) as test_context:
+            scan_hardware_source = test_context.scan_hardware_source
+            # each row of two pixels takes 0.5 s.
+            scan_frame_parameters = make_scan_frame_parameters(scan_hardware_source, Geometry.IntSize(4, 2), 250000.0)
+            executor = scan_base.make_scan_executor(scan_hardware_source, scan_frame_parameters, 2, (0,))
+            updates = list[AcquisitionExecutor.AcquisitionUpdate]()
+            # the listener delivers the updates until the test ends.
+            listener = executor.update_ready_event.listen(updates.append)
+            executor.prepare()
+            executor.start()
+            try:
+                # the test waits for the first frame and two rows of the second, which arrive in updates of their own.
+                deadline = time.monotonic() + 10.0
+                while executor.completed_count < 12 and time.monotonic() < deadline:
+                    executor.advance()
+                    time.sleep(0.01)
+                self.assertGreaterEqual(executor.completed_count, 12, "the second frame shows no progress before it ends")
+                self.assertLess(executor.completed_count, executor.expected_count)
+                row_count = executor.completed_count // 2 - 4
+                data = assemble_result(updates, AcquisitionExecutor.ExecutorChannel(scan_hardware_source.hardware_source_id), (2, 4, 2))
+                self.assertTrue(numpy.array_equal(numpy.arange(8, dtype=numpy.float32).reshape((4, 2)), data[0]), "the first frame is wrong")
+                expected_rows = numpy.arange(row_count * 2, dtype=numpy.float32).reshape((row_count, 2)) + 1000
+                self.assertTrue(numpy.array_equal(expected_rows, data[1, :row_count]), "the rows of the second frame are wrong or missing")
+            finally:
+                executor.abort()
+
+    def test_scan_sequence_sends_arrived_frames_together(self) -> None:
+        # a sequence whose frames arrive faster than the executor advances, as on the event loop, sends them together,
+        # since the scan scans on until the sequence ends.
+        with AcquisitionTestContext.test_context(ScanDataGeneratorConfiguration(PixelIndexScanDataGenerator())) as test_context:
+            scan_hardware_source = test_context.scan_hardware_source
+            scan_frame_parameters = make_scan_frame_parameters(scan_hardware_source, Geometry.IntSize(4, 6), 10.0)
+            executor = scan_base.make_scan_executor(scan_hardware_source, scan_frame_parameters, 5, (0,))
+            updates = list[AcquisitionExecutor.AcquisitionUpdate]()
+            # the listener delivers the updates until the test ends.
+            listener = executor.update_ready_event.listen(updates.append)
+            # the view reports each frame after the scan has put it in the sequence buffer, and the executor takes a frame
+            # from the buffer within a few milliseconds, well before the view's next frame. so the executor has all five
+            # frames once the view has completed a sixth. the frame indexes are confined to the scan's acquisition thread,
+            # and the event tells the test.
+            view_frame_indexes = set[int]()
+            view_frames_event = threading.Event()
+
+            def handle_data_channel_updated(data_channel_event_args: HardwareSource.DataChannelEventArgs, xdata: DataAndMetadata.DataAndMetadata) -> None:
+                hardware_source_metadata = xdata.metadata.get("hardware_source", dict())
+                if hardware_source_metadata.get("valid_rows") == 4:
+                    view_frame_indexes.add(hardware_source_metadata.get("frame_index"))
+                    if len(view_frame_indexes) >= 6:
+                        view_frames_event.set()
+
+            # the listener delivers the view's frames until the test ends.
+            data_channel_listener = scan_hardware_source.data_channel_updated_event.listen(handle_data_channel_updated)
+            executor.prepare()
+            executor.start()
+            try:
+                self.assertTrue(view_frames_event.wait(10.0), "the scan didn't scan past the frames of the sequence")
+                is_finished = executor.advance() or executor.advance()
+            finally:
+                executor.abort()
+            self.assertTrue(is_finished, "the sequence sends the frames which have arrived one at a time")
+            data = assemble_result(updates, AcquisitionExecutor.ExecutorChannel(scan_hardware_source.hardware_source_id), (5, 4, 6))
+            expected_data = numpy.arange(24, dtype=numpy.float32).reshape((1, 4, 6)) + 1000 * numpy.arange(5, dtype=numpy.float32).reshape((5, 1, 1))
+            self.assertTrue(numpy.array_equal(expected_data, data), "a frame which arrived with others is wrong or misplaced")
+
+    def test_scan_sequence_abort_leaves_the_scan_stopped(self) -> None:
+        with AcquisitionTestContext.test_context(ScanDataGeneratorConfiguration(PixelIndexScanDataGenerator())) as test_context:
+            scan_hardware_source = test_context.scan_hardware_source
+            # each frame takes 12 s, so the abort comes during the first.
+            scan_frame_parameters = make_scan_frame_parameters(scan_hardware_source, Geometry.IntSize(4, 6), 500000.0)
+            executor = scan_base.make_scan_executor(scan_hardware_source, scan_frame_parameters, 3, (0,))
+            executor.prepare()
+            executor.start()
+            executor.advance()
+            executor.abort()
+            self.assertFalse(scan_hardware_source.is_in_sequence_mode, "the aborted sequence left the scan in sequence mode")
+            self.assertFalse(scan_hardware_source.is_playing, "the aborted sequence left the scan scanning")
+
+    def test_scan_sequence_reports_a_scan_which_stops(self) -> None:
+        # a readout failure stops the scan's view, and the sequence has to end rather than wait for its frames.
+        with AcquisitionTestContext.test_context(ScanDataGeneratorConfiguration(ReadoutFailureScanDataGenerator())) as test_context:
+            scan_hardware_source = test_context.scan_hardware_source
+            scan_frame_parameters = make_scan_frame_parameters(scan_hardware_source, Geometry.IntSize(4, 6), 10.0)
+            executor = scan_base.make_scan_executor(scan_hardware_source, scan_frame_parameters, 3, (0,))
+            executor.prepare()
+            executor.start()
+            try:
+                with self.assertRaisesRegex(AcquisitionExecutor.AcquisitionError, "test_scan_device: the scan stopped after 0 of 3 frames."):
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline:
+                        executor.advance()
+                        time.sleep(0.01)
+            finally:
+                executor.abort()
+
+    def test_scan_needs_the_enabled_channels(self) -> None:
+        # a script may change the scan's channels after it builds an executor.
+        with AcquisitionTestContext.test_context() as test_context:
+            scan_hardware_source = test_context.scan_hardware_source
+            scan_frame_parameters = make_scan_frame_parameters(scan_hardware_source, Geometry.IntSize(4, 6), 10.0)
+            executor = scan_base.make_scan_executor(scan_hardware_source, scan_frame_parameters, 3, (0,))
+            scan_hardware_source.set_channel_enabled(1, True)
+            with self.assertRaisesRegex(ValueError, "the channels \\[0, 1\\] enabled"):
+                executor.prepare()
+            executor.abort()
 
 
 if __name__ == "__main__":

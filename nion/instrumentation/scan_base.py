@@ -27,6 +27,7 @@ import weakref
 from nion.data import Calibration
 from nion.data import DataAndMetadata
 from nion.instrumentation import Acquisition
+from nion.instrumentation import AcquisitionExecutor
 from nion.instrumentation import AcquisitionPreferences
 from nion.instrumentation import camera_base
 from nion.instrumentation import DriftTracker
@@ -2064,7 +2065,8 @@ class ConcreteScanHardwareSource(HardwareSource.ConcreteHardwareSource, ScanHard
         self.set_sequence_buffer_size(count)
 
     # the sequence mode methods are called on the thread running the sequence: the acquisition's thread for a sequence
-    # data stream, and the main thread or the Acquisition Recorder's grab thread for the Acquisition Recorder.
+    # data stream, the main thread or the Acquisition Recorder's grab thread for the Acquisition Recorder, and the worker
+    # threads of an acquisition track, one call at a time, for the executor of a scan sequence.
 
     def start_sequence_mode(self, scan_frame_parameters: ScanFrameParameters, count: int) -> None:
         # calculate the sequence's subscan as a recording does.
@@ -2532,6 +2534,332 @@ def _acquire_synchronized_stream(scan_hardware_source_id: str, camera_hardware_s
         camera_results = [framed_data_handler.get_data(c) for c in synchronized_scan_data_stream.channels if c.segments[0] == camera_hardware_source_id]
         results = _AcquireSynchronizedResult(scan_results, camera_results)
     return results
+
+
+# the period of the AC mains, taken as 50 Hz.
+AC_LINE_PERIOD = 1 / 50
+
+
+@dataclasses.dataclass(frozen=True, eq=False)
+class _ScanFrameRows:
+    """Rows of a frame of a scan sequence, which the sequence executor sends in an update.
+
+    frame_index: the index of the frame in the sequence.
+    row_start: the index of the first row in the frame.
+    data: the rows, with a leading frame axis of length 1.
+    data_metadata: the metadata of the whole sequence.
+    is_frame_complete: whether the rows are the whole frame, from the sequence buffer.
+    """
+
+    frame_index: int
+    row_start: int
+    data: _NDArray
+    data_metadata: DataAndMetadata.DataMetadata
+    is_frame_complete: bool
+
+
+# return the metadata of a scan sequence of count frames, with a leading frame axis, from the data and metadata of one of
+# its frames.
+def _make_scan_sequence_data_metadata(count: int, frame_xdata: DataAndMetadata.DataAndMetadata) -> DataAndMetadata.DataMetadata:
+    frame_data_dtype = frame_xdata.data_dtype
+    assert frame_data_dtype is not None
+    frame_shape = tuple(frame_xdata.data_shape)
+    return DataAndMetadata.DataMetadata(data_shape=(count,) + frame_shape, data_dtype=frame_data_dtype,
+                                        intensity_calibration=frame_xdata.intensity_calibration,
+                                        dimensional_calibrations=[Calibration.Calibration()] + list(frame_xdata.dimensional_calibrations),
+                                        metadata=copy.deepcopy(dict(frame_xdata.metadata)), timestamp=frame_xdata.timestamp,
+                                        data_descriptor=DataAndMetadata.DataDescriptor(True, 0, len(frame_shape)),
+                                        timezone=frame_xdata.timezone, timezone_offset=frame_xdata.timezone_offset)
+
+
+class _ScanAcquisitionExecutor(AcquisitionExecutor.AcquisitionExecutor):
+    """Acquires frames of a scan, as the base of each scan executor.
+
+    The executor limits the size of the scan, and estimates its duration, as a scan through a data stream does. The data
+    of an update has a leading frame axis, and the executor counts its units in pixels of one channel. With no channel,
+    the executor acquires nothing, as a scan through a data stream does.
+    """
+
+    def __init__(self, scan_hardware_source: ScanHardwareSource, scan_frame_parameters: ScanFrameParameters, count: int, channel_indexes: typing.Sequence[int]) -> None:
+        super().__init__()
+        self._scan_hardware_source = scan_hardware_source
+        self._scan_frame_parameters = copy.deepcopy(scan_frame_parameters)
+        self._count = count
+        self._scan_id = uuid.uuid4()
+        self.__channel_indexes = tuple(channel_indexes)
+        self._channels = {Acquisition.Channel(scan_hardware_source.hardware_source_id, str(channel_index)): AcquisitionExecutor.ExecutorChannel(scan_hardware_source.hardware_source_id, channel_index)
+                          for channel_index in self.__channel_indexes}
+
+        # limit the size of the scan, as a scan through a data stream does.
+        subscan_pixel_size = self._scan_frame_parameters.subscan_pixel_size
+        if subscan_pixel_size:
+            self._scan_frame_parameters.subscan_pixel_size = get_limited_scan_shape(subscan_pixel_size)
+        else:
+            self._scan_frame_parameters.pixel_size = get_limited_scan_shape(self._scan_frame_parameters.pixel_size)
+        self._scan_size = self._scan_frame_parameters.scan_size
+
+        # the frame time is that of the estimate of a scan through a data stream, calculated in the same order.
+        pixel_time_us = self._scan_frame_parameters.pixel_time_us
+        flyback_pixels = scan_hardware_source.calculate_flyback_pixels(self._scan_frame_parameters)
+        line_time = (self._scan_size.width + flyback_pixels) * pixel_time_us / 1E6
+        self.__frame_time = self._scan_size.height * (self._scan_size.width + flyback_pixels) * pixel_time_us / 1E6
+
+        # the time which the watchdog allows between updates.
+        self.__timeout = max(60.0, 3.0 * (self.__frame_time + self._scan_size.height * AC_LINE_PERIOD))
+
+        # the time which an abort waits for the scan to stop.
+        self._abort_wait = max(10.0, 6.0 * (line_time + AC_LINE_PERIOD))
+
+    @property
+    def timeout(self) -> float | None:
+        return self.__timeout
+
+    @property
+    def expected_count(self) -> int | None:
+        return self._count * self._scan_size.height * self._scan_size.width if self._channels else 0
+
+    @property
+    def estimated_duration(self) -> float | None:
+        # a line which is synchronized with the AC mains waits half a period on average.
+        ac_line_wait = self._scan_size.height * AC_LINE_PERIOD / 2 if self._scan_frame_parameters.ac_line_sync else 0.0
+        return (self.__frame_time + ac_line_wait) * self._count
+
+    @property
+    def channel_footprints(self) -> typing.Mapping[AcquisitionExecutor.ExecutorChannel, DataAndMetadata.DataMetadata]:
+        # the scan's data type is known only once it acquires, so the footprint takes float32, the data type of the result
+        # of a scan through a data stream.
+        data_metadata = DataAndMetadata.DataMetadata(data_shape=(self._count, self._scan_size.height, self._scan_size.width), data_dtype=numpy.float32)
+        return {channel: data_metadata for channel in self._channels.values()}
+
+    # raise an error if the scan's enabled channels differ from the executor's, since the scan acquires its enabled
+    # channels. runs on a worker thread.
+    def _check_enabled_channels(self) -> None:
+        enabled_channel_indexes = self._scan_hardware_source.get_enabled_channel_indexes()
+        if set(enabled_channel_indexes) != set(self.__channel_indexes):
+            raise ValueError(f"{self._scan_hardware_source.hardware_source_id}: the scan has the channels {list(enabled_channel_indexes)} enabled, "
+                             f"and the executor acquires the channels {list(self.__channel_indexes)}.")
+
+
+class ScanSequenceAcquisitionExecutor(_ScanAcquisitionExecutor):
+    """Acquires a sequence of scan frames in the scan's sequence mode.
+
+    In sequence mode, the scan's view scans the frames one after another with the executor's frame parameters, and the
+    scan keeps each complete frame in its sequence buffer. The executor sends the rows of each frame as the view reports
+    them, and then the frame from the sequence buffer, which completes it. An update sends every frame which the sequence
+    buffer has given since the last update, so that a fast sequence ends as soon as its frames are in. The destination
+    of an update is the indexes of its frames in the sequence and their rows.
+
+    A thread of its own takes the frames from the sequence buffer, so that advance, which runs on the event loop, doesn't
+    wait for the scan. The next advance raises an exception which a scan call raised on that thread, and reports a view
+    which stops before the last frame.
+    """
+
+    def __init__(self, scan_hardware_source: ScanHardwareSource, scan_frame_parameters: ScanFrameParameters, count: int, channel_indexes: typing.Sequence[int]) -> None:
+        super().__init__(scan_hardware_source, scan_frame_parameters, count, channel_indexes)
+
+        # whether prepare entered the sequence mode, which finish or abort leave.
+        self.__is_in_sequence_mode = False
+
+        # the listener to the rows which the view reports.
+        self.__data_channel_listener: Event.EventListener | None = None
+
+        # the rows which the executor has sent of each frame of each channel, the pixels which they cover, and the frames
+        # which it has completed. they are confined to the event loop thread, which sends the updates and reads the
+        # completed count.
+        self.__sent_rows = {channel: dict[int, int]() for channel in self._channels.values()}
+        self.__completed_pixels = {channel: 0 for channel in self._channels.values()}
+        self.__completed_frame_counts = {channel: 0 for channel in self._channels.values()}
+
+        # the polling thread and the state which it and the scan's acquisition thread share with the event loop thread. the
+        # lock protects the rows waiting to be sent, the number of frames taken from the sequence buffer, the latest rows
+        # of each channel from the view, the frame index of the view's first frame, the metadata of each channel's first
+        # frame from the sequence buffer, and an exception raised by a scan call.
+        self.__polling_thread: threading.Thread | None = None
+        self.__polling_stop_event = threading.Event()
+        self.__polling_lock = threading.Lock()
+        self.__pending_rows = {channel: collections.deque[_ScanFrameRows]() for channel in self._channels.values()}
+        self.__buffer_frame_count = 0
+        self.__view_rows = dict[AcquisitionExecutor.ExecutorChannel, tuple[int, int]]()
+        self.__first_view_frame_index: int | None = None
+        self.__frame_data_metadata = dict[AcquisitionExecutor.ExecutorChannel, DataAndMetadata.DataMetadata]()
+        self.__polling_error: Exception | None = None
+
+    @property
+    def completed_count(self) -> int:
+        return min(self.__completed_pixels.values(), default=0)
+
+    # runs on a worker thread.
+    def _prepare(self) -> None:
+        if not self._channels:
+            return
+        self._check_enabled_channels()
+        self.__is_in_sequence_mode = True
+        self._scan_hardware_source.prepare_sequence_mode(self._scan_frame_parameters, self._count)
+
+    # runs on a worker thread.
+    def _start(self) -> None:
+        if not self._channels:
+            return
+        self.__data_channel_listener = self._scan_hardware_source.data_channel_updated_event.listen(self.__handle_data_channel_updated)
+        self._scan_hardware_source.start_sequence_mode(self._scan_frame_parameters, self._count)
+        # a daemon thread, so that a scan which never returns from a call doesn't keep the application from exiting.
+        self.__polling_thread = threading.Thread(target=self.__poll_sequence_buffer, name="scan acquisition polling", daemon=True)
+        self.__polling_thread.start()
+
+    # runs on the scan's acquisition thread. the view's data channel goes on writing into its data, so the new rows are
+    # copied here. the view counts its frames from the first frame of the sequence, and rows of a frame which the sequence
+    # buffer has already given are left out.
+    def __handle_data_channel_updated(self, data_channel_event_args: HardwareSource.DataChannelEventArgs, xdata: DataAndMetadata.DataAndMetadata) -> None:
+        channel_index = self._scan_hardware_source.get_channel_index(data_channel_event_args.channel_id)
+        channel = AcquisitionExecutor.ExecutorChannel(self._scan_hardware_source.hardware_source_id, channel_index) if channel_index is not None else None
+        hardware_source_metadata = xdata.metadata.get("hardware_source", dict())
+        view_frame_index = hardware_source_metadata.get("frame_index")
+        valid_rows = hardware_source_metadata.get("valid_rows", 0)
+        data = xdata.data
+        if channel not in self.__pending_rows or view_frame_index is None or data is None:
+            return
+        with self.__polling_lock:
+            if self.__first_view_frame_index is None:
+                self.__first_view_frame_index = view_frame_index
+            frame_index = view_frame_index - self.__first_view_frame_index
+            if self.__buffer_frame_count <= frame_index < self._count:
+                view_frame_index_of_rows, row_start = self.__view_rows.get(channel, (frame_index, 0))
+                row_start = row_start if view_frame_index_of_rows == frame_index else 0
+                if valid_rows > row_start:
+                    rows_data = numpy.copy(data[row_start:valid_rows]).reshape((1, valid_rows - row_start) + tuple(data.shape[1:]))
+                    data_metadata = _make_scan_sequence_data_metadata(self._count, xdata)
+                    self.__pending_rows[channel].append(_ScanFrameRows(frame_index, row_start, rows_data, data_metadata, False))
+                    self.__view_rows[channel] = (frame_index, valid_rows)
+
+    # runs on the polling thread. it ends after the last frame, after an exception, or when the executor stops. finish and
+    # abort leave the sequence mode.
+    def __poll_sequence_buffer(self) -> None:
+        scan_hardware_source = self._scan_hardware_source
+        frame_index = 0
+        try:
+            while frame_index < self._count and not self.__polling_stop_event.is_set():
+                if scan_hardware_source.get_sequence_buffer_count() > 0:
+                    self.__store_frame(frame_index, scan_hardware_source.pop_sequence_buffer_data(self._scan_id))
+                    frame_index += 1
+                elif not scan_hardware_source.is_playing and scan_hardware_source.get_sequence_buffer_count() == 0:
+                    # the view which scans the sequence has stopped, as after a failure of the scan, so no other frame
+                    # arrives. the buffer is checked again after the view, since the view may have stopped after it.
+                    raise AcquisitionExecutor.AcquisitionError(f"{scan_hardware_source.hardware_source_id}: the scan stopped after {frame_index} of {self._count} frames.")
+                else:
+                    self.__polling_stop_event.wait(0.005)
+        except Exception as exception:
+            with self.__polling_lock:
+                self.__polling_error = exception
+
+    # runs on the polling thread. each channel's result takes the metadata of the channel's own first frame.
+    def __store_frame(self, frame_index: int, buffer_data: typing.Mapping[Acquisition.Channel, DataAndMetadata.DataAndMetadata]) -> None:
+        with self.__polling_lock:
+            self.__buffer_frame_count = frame_index + 1
+            for buffer_channel, xdata in buffer_data.items():
+                channel = self._channels.get(buffer_channel)
+                data = xdata.data
+                if channel is not None and data is not None:
+                    data_metadata = self.__frame_data_metadata.setdefault(channel, _make_scan_sequence_data_metadata(self._count, xdata))
+                    frame_data = data.reshape((1,) + tuple(data.shape))
+                    self.__pending_rows[channel].append(_ScanFrameRows(frame_index, 0, frame_data, data_metadata, True))
+
+    # runs on the event loop thread, under the polling lock. return the next rows of a channel to send, and remove them
+    # from its pending rows: the frames which the sequence buffer has given, in order, or else the oldest rows from the
+    # view. rows from the view of a frame which the sequence buffer has given are dropped.
+    def __pop_next_frame_rows(self, pending_rows: collections.deque[_ScanFrameRows]) -> typing.Sequence[_ScanFrameRows]:
+        given_frames = [frame_rows for frame_rows in pending_rows if frame_rows.is_frame_complete]
+        view_rows = [frame_rows for frame_rows in pending_rows if not frame_rows.is_frame_complete and frame_rows.frame_index >= self.__buffer_frame_count]
+        pending_rows.clear()
+        if given_frames:
+            # the buffer gives its frames in order, so they are consecutive unless a frame lacks the channel's data. a run
+            # stops at such a gap, so that no frame lands at the index of another.
+            run_length = 1
+            while run_length < len(given_frames) and given_frames[run_length].frame_index == given_frames[run_length - 1].frame_index + 1:
+                run_length += 1
+            pending_rows.extend(given_frames[run_length:] + view_rows)
+            return given_frames[:run_length]
+        pending_rows.extend(view_rows[1:])
+        return view_rows[:1]
+
+    # runs on the event loop thread, and calls no scan method. each update sends the next rows of each channel.
+    def _advance(self) -> bool:
+        with self.__polling_lock:
+            channel_frame_rows = {channel: next_frame_rows for channel, pending_rows in self.__pending_rows.items() if (next_frame_rows := self.__pop_next_frame_rows(pending_rows))}
+            polling_error = self.__polling_error
+        if channel_frame_rows:
+            channel_updates = dict[AcquisitionExecutor.ExecutorChannel, AcquisitionExecutor.ChannelUpdate]()
+            for channel, next_frame_rows in channel_frame_rows.items():
+                first_frame_rows = next_frame_rows[0]
+                data = numpy.concatenate([frame_rows.data for frame_rows in next_frame_rows]) if len(next_frame_rows) > 1 else first_frame_rows.data
+                frame_count, row_count = data.shape[0], data.shape[1]
+                frame_slice = slice(first_frame_rows.frame_index, first_frame_rows.frame_index + frame_count)
+                data_slice = (slice(0, frame_count), slice(0, row_count)) + (slice(None),) * (data.ndim - 2)
+                dest_slice = (frame_slice, slice(first_frame_rows.row_start, first_frame_rows.row_start + row_count)) + (slice(None),) * (data.ndim - 2)
+                channel_updates[channel] = AcquisitionExecutor.ChannelUpdate(data, data_slice, dest_slice, first_frame_rows.data_metadata)
+                sent_rows = self.__sent_rows[channel]
+                for frame_rows in next_frame_rows:
+                    row_stop = frame_rows.row_start + row_count
+                    new_row_count = max(0, row_stop - sent_rows.get(frame_rows.frame_index, 0))
+                    sent_rows[frame_rows.frame_index] = max(row_stop, sent_rows.get(frame_rows.frame_index, 0))
+                    self.__completed_pixels[channel] += new_row_count * self._scan_size.width
+                    if frame_rows.is_frame_complete:
+                        self.__completed_frame_counts[channel] += 1
+            is_frame_complete = all(next_frame_rows[-1].is_frame_complete for next_frame_rows in channel_frame_rows.values())
+            self._send_update(AcquisitionExecutor.AcquisitionUpdate(channel_updates, is_frame_complete))
+        if polling_error is not None:
+            raise polling_error
+        return all(completed_frame_count == self._count for completed_frame_count in self.__completed_frame_counts.values())
+
+    # runs on a worker thread.
+    def _finish(self) -> None:
+        # the polling thread ends by itself after the last frame. the stop event ends it after its current call otherwise.
+        self.__polling_stop_event.set()
+        if self.__polling_thread is not None:
+            self.__polling_thread.join()
+        self.__data_channel_listener = None
+        if self.__is_in_sequence_mode:
+            self.__is_in_sequence_mode = False
+            try:
+                self._scan_hardware_source.finish_sequence_mode()
+            finally:
+                # the view which the sequence mode started scans on with the current frame parameters. it stops at the
+                # end of its frame, as after a scan sequence through a data stream.
+                self._scan_hardware_source.stop_playing()
+
+    # runs on a worker thread.
+    def _abort(self) -> None:
+        self.__polling_stop_event.set()
+        self.__data_channel_listener = None
+        is_in_sequence_mode = self.__is_in_sequence_mode
+        self.__is_in_sequence_mode = False
+        try:
+            # the view is aborted before the join, so that the scan stops at once even if a call on the polling thread
+            # hangs.
+            if is_in_sequence_mode:
+                self._scan_hardware_source.abort_playing(sync_timeout=self._abort_wait)
+        finally:
+            # the sequence mode ends after the join, since ending it resizes the sequence buffer which the polling thread
+            # pops.
+            if self.__polling_thread is not None:
+                self.__polling_thread.join(self._abort_wait)
+                if self.__polling_thread.is_alive():
+                    logging.debug(f"{self._scan_hardware_source.hardware_source_id}: the scan didn't return from a call within {self._abort_wait:.1f} s of the abort.")
+            if is_in_sequence_mode:
+                try:
+                    self._scan_hardware_source.abort_sequence_mode()
+                finally:
+                    # an aborted sequence is also finished, as through a data stream.
+                    self._scan_hardware_source.finish_sequence_mode()
+
+
+def make_scan_executor(scan_hardware_source: ScanHardwareSource, scan_frame_parameters: ScanFrameParameters, count: int,
+                       channel_indexes: typing.Sequence[int]) -> AcquisitionExecutor.AcquisitionExecutor:
+    """Return an executor which acquires a sequence of count frames of the channels with the frame parameters.
+
+    The channels are the indexes of the scan's channels, which have to be those which the scan has enabled when the
+    executor prepares.
+    """
+    return ScanSequenceAcquisitionExecutor(scan_hardware_source, scan_frame_parameters, count, channel_indexes)
 
 
 class ScanFrameSequenceDataStream(Acquisition.DataStream):
