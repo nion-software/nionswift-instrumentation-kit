@@ -11,6 +11,10 @@ class TestAcquisitionDescriptionClass(unittest.TestCase):
         frame_parameters["exposure_ms"] = 10.0
         self.assertEqual(5.0, camera_spec.frame_parameters["exposure_ms"])
 
+    def test_unit_step_needs_a_camera_or_a_scan(self) -> None:
+        with self.assertRaisesRegex(ValueError, "needs a camera or a scan"):
+            AcquisitionDescription.UnitStep()
+
 
 if __name__ == "__main__":
     unittest.main()
