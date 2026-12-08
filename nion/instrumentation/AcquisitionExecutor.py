@@ -31,9 +31,11 @@ class ExecutorChannel:
     """A channel of an executor's data.
 
     hardware_source_id: the id of the hardware source which acquires the channel.
+    channel_index: the index of the channel among those of the hardware source, such as the detector of a scan.
     """
 
     hardware_source_id: str
+    channel_index: int = 0
 
 
 @dataclasses.dataclass(frozen=True, eq=False, repr=False)
