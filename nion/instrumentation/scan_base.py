@@ -2852,13 +2852,183 @@ class ScanSequenceAcquisitionExecutor(_ScanAcquisitionExecutor):
                     self._scan_hardware_source.finish_sequence_mode()
 
 
+# return a copy of the metadata which records the valid rows in the hardware source and scan metadata, as the scan does.
+def _replace_scan_valid_rows(data_metadata: DataAndMetadata.DataMetadata, valid_rows: int) -> DataAndMetadata.DataMetadata:
+    metadata = copy.deepcopy(dict(data_metadata.metadata))
+    metadata.setdefault("hardware_source", dict())["valid_rows"] = valid_rows
+    metadata.setdefault("scan", dict())["valid_rows"] = valid_rows
+    return DataAndMetadata.DataMetadata(data_shape_and_dtype=data_metadata.data_shape_and_dtype, intensity_calibration=data_metadata.intensity_calibration,
+                                        dimensional_calibrations=data_metadata.dimensional_calibrations, metadata=metadata, timestamp=data_metadata.timestamp,
+                                        data_descriptor=data_metadata.data_descriptor, timezone=data_metadata.timezone, timezone_offset=data_metadata.timezone_offset)
+
+
+# wait until the record's thread has ended. the thread which runs this holds the last reference to the record, so the
+# record is released on that thread, without a join. runs on a thread of its own.
+def _release_record_when_finished(record_task: HardwareSource.RecordTask) -> None:
+    while not record_task.is_finished:
+        time.sleep(0.05)
+
+
+class ScanFrameAcquisitionExecutor(_ScanAcquisitionExecutor):
+    """Acquires a single scan frame with a record, as a single frame through a data stream does.
+
+    The record scans the frame once and stops. The record's frame parameters describe the whole frame as one section, and
+    the frame moves its center by the drift which the scan's drift tracker predicts, as for a single frame through a data
+    stream. The executor sends the rows of the frame as the scan reports them, and the result of each channel takes the
+    metadata of the channel's first rows, with the rows which have arrived as its valid rows.
+
+    The record runs on a thread of its own, and start returns once the record has started. The next advance after the
+    record has finished raises the record's failure, or an error if a channel has fewer rows than the frame.
+
+    The abort wait, if given, replaces the time which the executor waits for the scan to stop.
+    """
+
+    def __init__(self, scan_hardware_source: ScanHardwareSource, scan_frame_parameters: ScanFrameParameters, channel_indexes: typing.Sequence[int], *, abort_wait: float | None = None) -> None:
+        super().__init__(scan_hardware_source, scan_frame_parameters, 1, channel_indexes)
+        if abort_wait is not None:
+            self._abort_wait = abort_wait
+
+        # the area of the frame within the scan's context, which the record's section covers.
+        subscan_fractional_center = self._scan_frame_parameters.subscan_fractional_center
+        subscan_fractional_size = self._scan_frame_parameters.subscan_fractional_size
+        if self._scan_frame_parameters.subscan_pixel_size:
+            assert subscan_fractional_center and subscan_fractional_size
+            self.__fractional_area = Geometry.FloatRect.from_center_and_size(subscan_fractional_center, subscan_fractional_size)
+        else:
+            self.__fractional_area = Geometry.FloatRect.from_center_and_size(Geometry.FloatPoint(y=0.5, x=0.5), Geometry.FloatSize(h=1.0, w=1.0))
+
+        # the listener to the rows which the scan reports, and the record, which start makes.
+        self.__data_channel_listener: Event.EventListener | None = None
+        self.__record_task: HardwareSource.RecordTask | None = None
+
+        # the rows which the executor has sent of each channel. they are confined to the event loop thread, which sends the
+        # updates and reads the completed count.
+        self.__sent_rows = {channel: 0 for channel in self._channels.values()}
+
+        # the lock protects the state which the scan's acquisition thread shares with the event loop thread: the frame of
+        # each channel, the rows of it which have arrived, and its metadata.
+        self.__lock = threading.Lock()
+        self.__frames = dict[AcquisitionExecutor.ExecutorChannel, _NDArray]()
+        self.__received_rows = {channel: 0 for channel in self._channels.values()}
+        self.__frame_data_metadata = dict[AcquisitionExecutor.ExecutorChannel, DataAndMetadata.DataMetadata]()
+
+    @property
+    def completed_count(self) -> int:
+        return min(self.__sent_rows.values(), default=0) * self._scan_size.width
+
+    # runs on a worker thread.
+    def _prepare(self) -> None:
+        if not self._channels:
+            return
+        self._check_enabled_channels()
+        # a record suspends a playing view and resumes it afterwards, and a single frame through a data stream stops the
+        # view instead.
+        self._scan_hardware_source.abort_playing(sync_timeout=self._abort_wait)
+        # move the center by the predicted drift.
+        drift_tracker = self._scan_hardware_source.drift_tracker
+        if drift_tracker:
+            delta_nm = drift_tracker.predict_drift(DateTime.utcnow())
+            self._scan_frame_parameters.center_nm = Geometry.FloatPoint.make(self._scan_frame_parameters.center_nm) - delta_nm
+
+    # runs on a worker thread. the record waits until it starts, or until it fails to start within its timeout, which is
+    # that of a single frame through a data stream.
+    def _start(self) -> None:
+        if not self._channels:
+            return
+        self.__data_channel_listener = self._scan_hardware_source.data_channel_updated_event.listen(self.__handle_data_channel_updated)
+        acquisition_task_parameters = ScanAcquisitionTaskParameters(scan_id=self._scan_id)
+        section_rect = Geometry.IntRect.from_tlhw(0, 0, self._scan_size.height, self._scan_size.width)
+        section_frame_parameters = apply_section_rect(self._scan_frame_parameters, acquisition_task_parameters, section_rect, self._scan_size, self.__fractional_area)
+        record_timeout = max(5.0, self._scan_hardware_source.calculate_frame_time(section_frame_parameters))
+        acquisition_parameters = HardwareSource.AcquisitionParameters(section_frame_parameters, acquisition_task_parameters, record_timeout)
+        self.__record_task = HardwareSource.RecordTask(self._scan_hardware_source, acquisition_parameters)
+
+    # runs on the scan's acquisition thread. the scan goes on writing into the data of the update, so the new rows are
+    # copied here.
+    def __handle_data_channel_updated(self, data_channel_event_args: HardwareSource.DataChannelEventArgs, xdata: DataAndMetadata.DataAndMetadata) -> None:
+        channel_index = self._scan_hardware_source.get_channel_index(data_channel_event_args.channel_id)
+        channel = AcquisitionExecutor.ExecutorChannel(self._scan_hardware_source.hardware_source_id, channel_index) if channel_index is not None else None
+        valid_rows = xdata.metadata.get("hardware_source", dict()).get("valid_rows", 0)
+        data = xdata.data
+        if channel not in self.__received_rows or data is None:
+            return
+        with self.__lock:
+            received_rows = self.__received_rows[channel]
+            if valid_rows > received_rows:
+                frame = self.__frames.get(channel)
+                if frame is None:
+                    frame = numpy.empty((1,) + tuple(data.shape), data.dtype)
+                    self.__frames[channel] = frame
+                    self.__frame_data_metadata[channel] = _make_scan_sequence_data_metadata(1, xdata)
+                frame[0, received_rows:valid_rows] = data[received_rows:valid_rows]
+                self.__received_rows[channel] = valid_rows
+                # the frame keeps the metadata of its first rows, as a single frame through a data stream does, and records
+                # the rows which have arrived, so that a complete frame records all of them.
+                self.__frame_data_metadata[channel] = _replace_scan_valid_rows(self.__frame_data_metadata[channel], valid_rows)
+
+    # runs on the event loop thread, and doesn't wait for the scan. each update sends the new rows of each channel.
+    def _advance(self) -> bool:
+        record_task = self.__record_task
+        # with no channel, the executor makes no record and has nothing to acquire.
+        if record_task is None:
+            return True
+        # the scan reports the last rows before the record finishes, so whether it has finished is read before the rows.
+        is_record_finished = record_task.is_finished
+        with self.__lock:
+            received_rows = dict(self.__received_rows)
+            frames = dict(self.__frames)
+            frame_data_metadata = dict(self.__frame_data_metadata)
+        channel_updates = dict[AcquisitionExecutor.ExecutorChannel, AcquisitionExecutor.ChannelUpdate]()
+        for channel, sent_rows in self.__sent_rows.items():
+            if received_rows[channel] > sent_rows:
+                data_slice = (slice(0, 1), slice(sent_rows, received_rows[channel]), slice(None))
+                channel_updates[channel] = AcquisitionExecutor.ChannelUpdate(frames[channel], data_slice, None, frame_data_metadata[channel])
+                self.__sent_rows[channel] = received_rows[channel]
+        if channel_updates:
+            is_frame_complete = all(sent_rows == self._scan_size.height for sent_rows in self.__sent_rows.values())
+            self._send_update(AcquisitionExecutor.AcquisitionUpdate(channel_updates, is_frame_complete))
+        if is_record_finished:
+            # grab returns at once, since the record has finished, and raises the failure of a record which didn't start.
+            record_task.grab()
+            sent_row_count = min(self.__sent_rows.values())
+            if sent_row_count < self._scan_size.height:
+                raise AcquisitionExecutor.AcquisitionIncompleteError(f"{self._scan_hardware_source.hardware_source_id}: the scan ended after {sent_row_count} of {self._scan_size.height} rows.")
+            return True
+        return False
+
+    # runs on a worker thread. the record has finished, and the scan has stopped after the frame.
+    def _finish(self) -> None:
+        self.__data_channel_listener = None
+        self.__record_task = None
+
+    # runs on a worker thread.
+    def _abort(self) -> None:
+        self.__data_channel_listener = None
+        record_task = self.__record_task
+        self.__record_task = None
+        if record_task is not None:
+            self._scan_hardware_source.abort_recording()
+            # the record's thread ends once the scan stops. a released record joins its thread without a bound, and the
+            # executor may be released on the event loop thread, so a record whose thread outlives the wait goes to a
+            # daemon thread, which releases it once its thread has ended.
+            deadline = time.monotonic() + self._abort_wait
+            while not record_task.is_finished and time.monotonic() < deadline:
+                time.sleep(0.01)
+            if not record_task.is_finished:
+                logging.debug(f"{self._scan_hardware_source.hardware_source_id}: the scan's record didn't end within {self._abort_wait:.1f} s of the abort.")
+                threading.Thread(target=_release_record_when_finished, args=(record_task,), name="scan record release", daemon=True).start()
+
+
 def make_scan_executor(scan_hardware_source: ScanHardwareSource, scan_frame_parameters: ScanFrameParameters, count: int,
                        channel_indexes: typing.Sequence[int]) -> AcquisitionExecutor.AcquisitionExecutor:
-    """Return an executor which acquires a sequence of count frames of the channels with the frame parameters.
+    """Return an executor which acquires count frames of the channels with the frame parameters.
 
-    The channels are the indexes of the scan's channels, which have to be those which the scan has enabled when the
-    executor prepares.
+    The executor records a single frame, and acquires several in the scan's sequence mode, as a scan through a data
+    stream does. The channels are the indexes of the scan's channels, which have to be those which the scan has enabled
+    when the executor prepares.
     """
+    if count == 1:
+        return ScanFrameAcquisitionExecutor(scan_hardware_source, scan_frame_parameters, channel_indexes)
     return ScanSequenceAcquisitionExecutor(scan_hardware_source, scan_frame_parameters, count, channel_indexes)
 
 
