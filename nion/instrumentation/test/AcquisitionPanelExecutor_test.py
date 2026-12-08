@@ -159,26 +159,30 @@ class PixelIndexAcquisitionTestContextConfiguration(AcquisitionTestContextConfig
 # a scan data generator whose images hold the index of each pixel plus 1000 times the index of the image, counting from 0,
 # so that a test can tell where each image arrived. the scan generates an image for each enabled channel of each frame, in
 # the order of the channels.
+# a generator which doesn't count its images gives each image the index 0, so that an acquisition with a playing view
+# doesn't depend on how many frames the view showed before it.
 class PixelIndexScanDataGenerator(ScanDevice.ScanDataGeneratorLike):
 
-    def __init__(self) -> None:
+    def __init__(self, *, counts_images: bool = True) -> None:
+        self.__counts_images = counts_images
         self.__image_index = 0
 
     # runs on the thread of the scan's acquisition.
     def generate_scan_data(self, instrument: InstrumentDevice.Instrument, scan_frame_parameters: ScanDevice.ScanFrameParameters) -> numpy.typing.NDArray[numpy.float32]:
         size = scan_frame_parameters.size
         data = numpy.arange(size.height * size.width, dtype=numpy.float32).reshape((size.height, size.width)) + 1000 * self.__image_index
-        self.__image_index += 1
+        if self.__counts_images:
+            self.__image_index += 1
         return data
 
 
-# a test configuration whose scan takes its images from a pixel index scan data generator.
+# a test configuration whose scan takes its images from a pixel index scan data generator, which counts its images or not.
 class PixelIndexScanAcquisitionTestContextConfiguration(AcquisitionTestContextConfiguration.AcquisitionTestContextConfiguration):
 
-    def __init__(self) -> None:
+    def __init__(self, *, counts_images: bool = True) -> None:
         super().__init__()
         self.scan_module.device.close()
-        self.scan_module = AcquisitionTestContextConfiguration.ScanModule(self.instrument, "test_scan_device", PixelIndexScanDataGenerator())
+        self.scan_module = AcquisitionTestContextConfiguration.ScanModule(self.instrument, "test_scan_device", PixelIndexScanDataGenerator(counts_images=counts_images))
 
 
 # a scan data generator whose images hold zeros, and which counts them. the scan generates an image for each enabled
@@ -355,6 +359,90 @@ def camera_sequence_snapshot(scenario: CameraSequenceScenario, *, is_executor_ba
                 return snapshot
         finally:
             camera_hardware_source.stop_playing(sync_timeout=3.0)
+
+
+# a scan of the Basic or Sequence method, which a comparison runs on each backend.
+@dataclasses.dataclass(frozen=True)
+class ScanScenario:
+    # the panel's method component, basic-acquire or sequence-acquire.
+    method_component_id: str = "sequence-acquire"
+    # the number of frames of a sequence, which Basic doesn't use.
+    count: int = 3
+    # the indexes of the scan's enabled channels, of which 0 is HAADF and 1 is MAADF.
+    channel_indexes: tuple[int, ...] = (0,)
+    # the area of the scan: frame, subscan for the middle quarter of the frame, or line scan for a diagonal line.
+    scan_area: str = "frame"
+    # whether the scan's view plays when the acquisition starts.
+    is_view_playing: bool = False
+
+    # whether the scenario acquires a single frame, with Basic.
+    @property
+    def is_single_frame(self) -> bool:
+        return self.method_component_id == "basic-acquire"
+
+
+def scan_snapshot(scenario: ScanScenario, *, is_executor_backend: bool) -> dict[str, object]:
+    """Run the scenario's scan on a backend, as a user does, and return what a user or a script sees afterwards.
+
+    The scan runs in a fresh test context with a pixel index scan of a frame of 4 x 6 pixels at 10 us, with the scenario's
+    channels and area.
+
+    Returns a dict from the name of each field to its value: the time and size which the panel estimates before the
+    acquisition; the number of data items, and for each data item, named by its title, whether it is live, its data as
+    nested lists, its data type, descriptor and calibrations, and each key of its metadata and session metadata; each key
+    of the scan's current frame parameters; whether the scan is in sequence mode; and whether the scan's view is playing,
+    once it has stopped if it didn't play before the acquisition.
+    """
+    configuration = PixelIndexScanAcquisitionTestContextConfiguration(counts_images=not scenario.is_view_playing)
+    with AcquisitionTestContext.test_context(configuration) as test_context, backend_choice_feature_enabled():
+        document_controller = test_context.document_controller
+        document_model = test_context.document_model
+        scan_hardware_source = test_context.scan_hardware_source
+        scan_frame_parameters = scan_hardware_source.get_current_frame_parameters()
+        scan_frame_parameters.size = Geometry.IntSize(4, 6)
+        scan_frame_parameters.pixel_time_us = 10.0
+        scan_hardware_source.set_current_frame_parameters(scan_frame_parameters)
+        for channel_index in range(scan_hardware_source.channel_count):
+            scan_hardware_source.set_channel_enabled(channel_index, channel_index in scenario.channel_indexes)
+        if scenario.scan_area == "subscan":
+            scan_hardware_source.subscan_region = Geometry.FloatRect.from_tlhw(0.25, 0.25, 0.5, 0.5)
+            scan_hardware_source.subscan_enabled = True
+        elif scenario.scan_area == "line scan":
+            scan_hardware_source.line_scan_vector = ((0.25, 0.25), (0.75, 0.75))
+            scan_hardware_source.line_scan_enabled = True
+        if scenario.is_view_playing:
+            scan_hardware_source.start_playing(sync_timeout=3.0)
+        try:
+            with contextlib.closing(make_scan_controller(document_controller, scan_hardware_source, scenario.method_component_id, count=scenario.count,
+                                                         is_executor_backend=is_executor_backend)) as acquisition_controller:
+                snapshot: dict[str, object] = {"estimated time": acquisition_controller.time_usage_model.value, "estimated size": acquisition_controller.space_usage_model.value}
+                acquisition_controller.handle_button(typing.cast(typing.Any, None))
+                if not run_periodic_until(document_controller, lambda: not acquisition_controller.is_acquiring_model.value):
+                    raise TimeoutError("The acquisition didn't finish.")
+                # the scan view which the acquisition left scanning finishes its frame before it stops.
+                if not scenario.is_view_playing and not run_periodic_until(document_controller, lambda: not scan_hardware_source.is_playing, 5.0):
+                    raise TimeoutError("The scan view didn't stop.")
+                # the acquisition's tasks and the scan view's data items end during the next periodic.
+                document_controller.periodic()
+                snapshot["data item count"] = len(document_model.data_items)
+                for data_item in document_model.data_items:
+                    xdata = data_item.xdata
+                    assert xdata
+                    prefix = f"data item {data_item.title} "
+                    snapshot[prefix + "is live"] = data_item.is_live
+                    snapshot[prefix + "data"] = xdata.data.tolist()
+                    snapshot[prefix + "data type"] = str(xdata.data_dtype)
+                    snapshot[prefix + "data descriptor"] = xdata.data_descriptor
+                    snapshot[prefix + "intensity calibration"] = xdata.intensity_calibration
+                    snapshot[prefix + "dimensional calibrations"] = list(xdata.dimensional_calibrations)
+                    snapshot.update(flatten_fields(prefix + "metadata ", data_item.metadata))
+                    snapshot.update(flatten_fields(prefix + "session metadata ", data_item.session_metadata))
+                snapshot.update(flatten_fields("scan frame parameters ", scan_hardware_source.get_current_frame_parameters().as_dict()))
+                snapshot["scan is in sequence mode"] = scan_hardware_source.is_in_sequence_mode
+                snapshot["scan view is playing"] = scan_hardware_source.is_playing
+                return snapshot
+        finally:
+            scan_hardware_source.stop_playing(sync_timeout=3.0)
 
 
 # an acquisition controller in a widget, as the panel makes it, with the given device and method components selected the
@@ -1129,3 +1217,73 @@ class TestAcquisitionPanelExecutorClass(unittest.TestCase):
 
     def test_backends_agree_when_the_panel_exposure_differs(self) -> None:
         self.__assert_backends_agree(CameraSequenceScenario("ronchigram", exposure=0.005))
+
+    # run the scan scenario on each backend, and check each field of the executor backend's snapshot against the data
+    # stream backend's, in a subtest which names the field.
+    def __assert_scan_backends_agree(self, scenario: ScanScenario) -> None:
+        expected_snapshot = scan_snapshot(scenario, is_executor_backend=False)
+        snapshot = scan_snapshot(scenario, is_executor_backend=True)
+        if scenario.is_single_frame:
+            result_prefixes = {field.removesuffix("is live") for field in expected_snapshot if field.endswith(" is live") and not field.startswith("data item Scan (")}
+            for result_prefix in result_prefixes:
+                # the data stream backend records the valid rows of the frame's first update, which are fewer than the frame's
+                # rows when the frame arrives in several updates.
+                for valid_rows_key in ("hardware_source.valid_rows", "scan.valid_rows"):
+                    expected_snapshot[result_prefix + "metadata " + valid_rows_key] = len(typing.cast(list[object], expected_snapshot[result_prefix + "data"]))
+                # the data stream backend gives a single frame of a subscan or a line scan the calibrations of a frame, which
+                # differ from those of a sequence.
+                if scenario.scan_area != "frame":
+                    del expected_snapshot[result_prefix + "dimensional calibrations"]
+                    del snapshot[result_prefix + "dimensional calibrations"]
+        elif len(scenario.channel_indexes) > 1:
+            # the data stream backend gives the result of each channel of a sequence the hardware source channel of the
+            # first channel. the scan's own data item of each channel has the channel's own.
+            for field in list(expected_snapshot.keys()):
+                if field.startswith("data item Sequence ") and field.endswith((" metadata hardware_source.channel_id", " metadata hardware_source.channel_name")):
+                    channel_name = field.removeprefix("data item Sequence ").split(" 1 metadata ")[0]
+                    expected_snapshot[field] = expected_snapshot[field.replace(f"data item Sequence {channel_name} 1 ", f"data item Scan ({channel_name}) ")]
+        for field in list(expected_snapshot.keys() | snapshot.keys()):
+            # the scan's id and the id of the view or the record which scans a frame are new for each acquisition.
+            if field.endswith((" metadata scan.scan_id", " metadata hardware_source.view_id")):
+                for compared_snapshot in (expected_snapshot, snapshot):
+                    if field in compared_snapshot:
+                        compared_snapshot[field] = "(an id)"
+            # the scan's view goes on scanning after a sequence until it stops, and a view which played before the
+            # acquisition plays again after it, so the frames which the scan's own data items show depend on timing, and so
+            # do their data and frame metadata.
+            is_own_frame_field = field.startswith("data item Scan (") and (field.endswith(" data") or (" metadata " in field and " session metadata " not in field))
+            if is_own_frame_field and (not scenario.is_single_frame or scenario.is_view_playing):
+                expected_snapshot.pop(field, None)
+                snapshot.pop(field, None)
+        for field in sorted(expected_snapshot.keys() | snapshot.keys()):
+            with self.subTest(field=field):
+                self.assertEqual(expected_snapshot.get(field, "(missing)"), snapshot.get(field, "(missing)"), f"the executor backend's {field} differs from the data stream backend's")
+
+    def test_backends_agree_on_scan_channels_and_counts(self) -> None:
+        for method_component_id in ("basic-acquire", "sequence-acquire"):
+            for channel_indexes in ((0,), (0, 1), (1,)):
+                scenario = ScanScenario(method_component_id, channel_indexes=channel_indexes)
+                with self.subTest(scenario=scenario):
+                    self.__assert_scan_backends_agree(scenario)
+
+    def test_backends_agree_on_a_scan_subscan_and_line_scan(self) -> None:
+        for scan_area in ("subscan", "line scan"):
+            for method_component_id in ("basic-acquire", "sequence-acquire"):
+                scenario = ScanScenario(method_component_id, scan_area=scan_area)
+                with self.subTest(scenario=scenario):
+                    self.__assert_scan_backends_agree(scenario)
+
+    def test_backends_agree_with_a_playing_scan_view(self) -> None:
+        for method_component_id in ("basic-acquire", "sequence-acquire"):
+            scenario = ScanScenario(method_component_id, is_view_playing=True)
+            with self.subTest(scenario=scenario):
+                self.__assert_scan_backends_agree(scenario)
+
+    def test_scan_frame_has_the_calibrations_of_a_sequence(self) -> None:
+        # the data stream backend calibrates a single frame of a subscan or a line scan differently from a sequence.
+        for scan_area in ("subscan", "line scan"):
+            with self.subTest(scan_area=scan_area):
+                snapshot = scan_snapshot(ScanScenario("basic-acquire", scan_area=scan_area), is_executor_backend=True)
+                sequence_snapshot = scan_snapshot(ScanScenario("sequence-acquire", scan_area=scan_area), is_executor_backend=True)
+                sequence_calibrations = typing.cast(list[Calibration.Calibration], sequence_snapshot["data item Sequence HAADF 1 dimensional calibrations"])
+                self.assertEqual(sequence_calibrations[1:], snapshot["data item Acquire HAADF 1 dimensional calibrations"])
