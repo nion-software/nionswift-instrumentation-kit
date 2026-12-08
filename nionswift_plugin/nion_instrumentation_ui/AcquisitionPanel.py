@@ -1020,18 +1020,32 @@ class TimeSpaceUsage:
 
 
 @dataclasses.dataclass(frozen=True)
+class ExecutorResultDescription:
+    """A result of an acquisition which the executor backend runs.
+
+    channel: the channel of the executors whose data the result holds.
+    name: the name of the channel, which follows the title base in the title of the result.
+    key: the key of the result in the data item map of the acquisition.
+    """
+
+    channel: AcquisitionExecutor.ExecutorChannel
+    name: str
+    key: Acquisition.Channel
+
+
+@dataclasses.dataclass(frozen=True)
 class ExecutorAcquisitionDescription:
     """An acquisition which the executor backend runs, as the panel's device and method components describe it.
 
     step: the unit step of the acquisition.
     title_base: the start of the title of each result, such as "Sequence".
-    channel_names: the name of each channel of the executors, which follows the title base in the title of its result.
+    results: the result of each channel of the executors.
     """
 
     step: AcquisitionDescription.UnitStep
     title_base: str
-    # a tuple of pairs, so that the description is immutable.
-    channel_names: tuple[tuple[AcquisitionExecutor.ExecutorChannel, str], ...]
+    # a tuple, so that the description is immutable.
+    results: tuple[ExecutorResultDescription, ...]
 
 
 class AcquisitionDeviceComponentHandler(ComponentHandler):
@@ -1837,7 +1851,8 @@ class CameraAcquisitionDeviceComponentHandler(AcquisitionDeviceComponentHandler)
         hardware_source_id = camera_hardware_source.hardware_source_id
         camera_spec = AcquisitionDescription.CameraSpec(hardware_source_id, camera_frame_parameters.as_dict(), (AcquisitionDescription.ChannelSpec(processing),))
         channel_name = camera_hardware_source.get_signal_name(camera_frame_parameters)
-        return ExecutorAcquisitionDescription(AcquisitionDescription.UnitStep((camera_spec,)), str(), ((AcquisitionExecutor.ExecutorChannel(hardware_source_id), channel_name),))
+        result = ExecutorResultDescription(AcquisitionExecutor.ExecutorChannel(hardware_source_id), channel_name, Acquisition.Channel(hardware_source_id))
+        return ExecutorAcquisitionDescription(AcquisitionDescription.UnitStep((camera_spec,)), str(), (result,))
 
     def _set_camera_hardware_source(self, hardware_source_id: str, channel_id: str, exposure: float) -> None:
         hardware_sources = typing.cast(typing.Sequence[HardwareSource.HardwareSource], self._camera_settings_model.hardware_source_choice_model.hardware_source_choice.hardware_sources_model.value)
@@ -1975,6 +1990,20 @@ class ScanAcquisitionDeviceComponentHandler(AcquisitionDeviceComponentHandler):
         scan_frame_parameters = scan_hardware_source.apply_scan_context_subscan(scan_hardware_source.get_current_frame_parameters())
 
         return scan_base.ScanAcquisitionDevice(scan_hardware_source, scan_frame_parameters)
+
+    def get_executor_description(self) -> ExecutorAcquisitionDescription | None:
+        scan_hardware_source = self.__scan_hardware_source_choice_model.hardware_source
+        if not isinstance(scan_hardware_source, scan_base.ScanHardwareSource):
+            return None
+        scan_frame_parameters = scan_hardware_source.apply_scan_context_subscan(scan_hardware_source.get_current_frame_parameters())
+        hardware_source_id = scan_hardware_source.hardware_source_id
+        channel_indexes = tuple(scan_hardware_source.get_enabled_channel_indexes())
+        scan_spec = AcquisitionDescription.ScanSpec(hardware_source_id, scan_frame_parameters.as_dict(), channel_indexes)
+        # each result takes the name of its channel and the channel's index as its key, as through a data stream.
+        results = tuple(ExecutorResultDescription(AcquisitionExecutor.ExecutorChannel(hardware_source_id, channel_index), scan_hardware_source.get_channel_state(channel_index).name,
+                                                  Acquisition.Channel(hardware_source_id, str(channel_index)))
+                        for channel_index in channel_indexes)
+        return ExecutorAcquisitionDescription(AcquisitionDescription.UnitStep(scan=scan_spec), str(), results)
 
     def _set_scan_hardware_source(self, hardware_source_id: str) -> None:
         hardware_sources = typing.cast(typing.Sequence[HardwareSource.HardwareSource], self.__scan_hardware_source_choice_model.hardware_source_choice.hardware_sources_model.value)
@@ -2450,10 +2479,10 @@ class DataStreamAcquisitionBackend(AcquisitionBackend):
         return DataStreamPanelAcquisition(acquisition, data_channel_provider)
 
 
-# return the metadata of the result of a camera sequence from that of the executor's frames, which have a leading frame
-# axis. the result makes that axis a sequence axis with an empty calibration, or drops it for a single frame,
-# and is float32, as the result of a camera sequence through a data stream is.
-def _make_camera_sequence_data_metadata(is_single_frame: bool, data_metadata: DataAndMetadata.DataMetadata) -> DataAndMetadata.DataMetadata:
+# return the metadata of the result of an acquisition from that of the executor's frames, which have a leading frame axis.
+# the result makes that axis a sequence axis with an empty calibration, or drops it for a single frame, and is float32,
+# as the result of a camera or a scan through a data stream is.
+def _make_result_data_metadata(is_single_frame: bool, data_metadata: DataAndMetadata.DataMetadata) -> DataAndMetadata.DataMetadata:
     dimensional_calibrations = list(data_metadata.dimensional_calibrations)
     if is_single_frame:
         data_shape = tuple(data_metadata.data_shape[1:])
@@ -2470,10 +2499,10 @@ def _make_camera_sequence_data_metadata(is_single_frame: bool, data_metadata: Da
                                         timezone=data_metadata.timezone, timezone_offset=data_metadata.timezone_offset)
 
 
-# return the update of the result of a camera sequence from an update of the sequence's frames. see
-# _make_camera_sequence_data_metadata.
-def _make_camera_sequence_update(is_single_frame: bool, channel_update: AcquisitionExecutor.ChannelUpdate) -> AcquisitionExecutor.ChannelUpdate:
-    data_metadata = _make_camera_sequence_data_metadata(is_single_frame, channel_update.metadata)
+# return the update of the result of an acquisition from an update of the executor's frames. see
+# _make_result_data_metadata.
+def _make_result_update(is_single_frame: bool, channel_update: AcquisitionExecutor.ChannelUpdate) -> AcquisitionExecutor.ChannelUpdate:
+    data_metadata = _make_result_data_metadata(is_single_frame, channel_update.metadata)
     data = channel_update.data
     data_slice = channel_update.data_slice
     dest_slice = channel_update.dest_slice
@@ -2481,8 +2510,8 @@ def _make_camera_sequence_update(is_single_frame: bool, channel_update: Acquisit
         data = data[0]
         data_slice = data_slice[1:]
         dest_slice = dest_slice[1:] if dest_slice is not None else None
-    # the result is float32, so the new data of a camera of another data type is converted. the rest of the data isn't,
-    # since the camera goes on writing it.
+    # the result is float32, so the new data of a device of another data type is converted. the rest of the data isn't,
+    # since the device may go on writing it.
     if data.dtype != numpy.float32:
         dest_slice = dest_slice if dest_slice is not None else data_slice
         data = data[data_slice].astype(numpy.float32)
@@ -2557,16 +2586,16 @@ class ExecutorAcquisitionBackend(AcquisitionBackend):
         # backend builds it here once, so that a failure to build raises from start_acquisition before the run starts.
         channel_footprints = AcquisitionDescriptionBuilder.build_track_entries(step)[0].build().channel_footprints
 
-        # the network routes the updates of each channel through the conversion to the result of a camera acquisition and
-        # into the sink of its data item.
+        # the network routes the updates of each channel through the conversion to the result of an acquisition and into
+        # the sink of its data item.
         network = ProcessingNetwork.ProcessingNetwork()
         sinks = dict[AcquisitionExecutor.ExecutorChannel, ProcessingNetwork.DataItemAssembledDataSink]()
-        for channel, channel_name in description.channel_names:
+        for result in description.results:
             sink = ProcessingNetwork.DataItemAssembledDataSink(document_model)
-            transform_node = ProcessingNetwork.TransformNode(functools.partial(_make_camera_sequence_update, is_single_frame))
+            transform_node = ProcessingNetwork.TransformNode(functools.partial(_make_result_update, is_single_frame))
             transform_node.connect(ProcessingNetwork.ExitNode(sink))
-            network.add_route(transform_node, channel)
-            sinks[channel] = sink
+            network.add_route(transform_node, result.channel)
+            sinks[result.channel] = sink
 
         run = AcquisitionPlan.AcquisitionRun(step, network)
         acquisition = ExecutorPanelAcquisition(run)
@@ -2583,23 +2612,36 @@ class ExecutorAcquisitionBackend(AcquisitionBackend):
                 restart_view_fns.append(functools.partial(restart_view, camera_hardware_source, camera_hardware_source.get_current_frame_parameters()))
                 camera_hardware_source.abort_playing(sync_timeout=60.0)
 
+        # stop a playing view of the scan, and restart it once the acquisition ends. the executor of a sequence lets the view
+        # which the scan's sequence mode starts finish its frame and stop, and start_playing does nothing while that view
+        # still scans, so the restart aborts it first.
+        if step.scan is not None:
+            scan_hardware_source = typing.cast(scan_base.ScanHardwareSource, HardwareSource.HardwareSourceManager().get_hardware_source_for_hardware_source_id(step.scan.hardware_source_id))
+            if scan_hardware_source.is_playing:
+                def restart_scan_view(scan_hardware_source: scan_base.ScanHardwareSource) -> None:
+                    scan_hardware_source.abort_playing(sync_timeout=60.0)
+                    scan_hardware_source.start_playing()
+
+                restart_view_fns.append(functools.partial(restart_scan_view, scan_hardware_source))
+                scan_hardware_source.abort_playing(sync_timeout=60.0)
+
         # create the data items in a callback on the event loop, which runs after the caller has begun the acquisition,
         # so that they take its acquisition index, and before the run's task, so that they exist before its first update.
         def create_data_items() -> None:
             acquisition_index = Acquisition.session_manager.get_project_acquisition_index(document_model)
-            for channel, channel_name in description.channel_names:
-                data_metadata = _make_camera_sequence_data_metadata(is_single_frame, channel_footprints[channel])
+            for result in description.results:
+                data_metadata = _make_result_data_metadata(is_single_frame, channel_footprints[result.channel])
                 large_format = bool(numpy.prod(data_metadata.data_shape, dtype=numpy.int64) > 2048 ** 2 * 10)
                 data_item = DataItem.DataItem(large_format=large_format)
-                data_item.title = f"{description.title_base} {channel_name} {acquisition_index}"
+                data_item.title = f"{description.title_base} {result.name} {acquisition_index}"
                 document_model.append_data_item(data_item)
                 data_item.reserve_data(data_shape=data_metadata.data_shape, data_dtype=numpy.dtype(numpy.float32), data_descriptor=data_metadata.data_descriptor)
                 session_metadata_dict = ApplicationData.get_session_metadata_dict()
                 Acquisition.session_manager.update_session_metadata_dict(document_model, session_metadata_dict)
                 data_item.session_metadata = session_metadata_dict
-                sinks[channel].begin(data_item)
+                sinks[result.channel].begin(data_item)
                 Facade.DocumentWindow(document_controller).display_data_item(Facade.DataItem(data_item))
-                acquisition._data_item_map[Acquisition.Channel(channel.hardware_source_id)] = data_item
+                acquisition._data_item_map[result.key] = data_item
 
         create_data_items_handle = event_loop.call_soon(create_data_items)
         try:
