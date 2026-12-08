@@ -2878,7 +2878,7 @@ class AcquisitionController(Declarative.Handler):
             u.create_row(u.create_label(text="@binding(time_usage_model.value, converter=time_converter)"), u.create_label(text="@binding(space_usage_model.value, converter=bytes_converter)"), u.create_stretch(), spacing=8),
             # the checkbox sets the height of the row, so that the panel keeps its size as the reason appears and goes.
             u.create_row(
-                u.create_check_box(text=_("Acquire with executors"), checked="@binding(use_executor_backend_model.value)"),
+                u.create_check_box(text=_("Use new acquisition"), checked="@binding(use_executor_backend_model.value)"),
                 u.create_stretch(),
                 u.create_label(text="@binding(unsupported_reason_model.value)"),
                 spacing=8,
