@@ -1,15 +1,18 @@
 import contextlib
+import math
 import threading
 import time
 import typing
 import unittest
 
 import numpy
+import numpy.typing
 
 from nion.data import Calibration
 from nion.data import DataAndMetadata
 from nion.device_kit import CameraDevice
 from nion.device_kit import InstrumentDevice
+from nion.device_kit import ScanDevice
 from nion.instrumentation import Acquisition
 from nion.instrumentation import AcquisitionPreferences
 from nion.instrumentation import camera_base
@@ -104,6 +107,31 @@ class SlowPrepareFrameIndexCamera(AcquisitionTestContextConfiguration.FrameIndex
         super().acquire_sequence_prepare(camera_frame_parameters, count, **kwargs)
 
 
+# a scan data generator whose images hold the index of each pixel plus 1000 times the index of the image, counting from 0,
+# so that a test can tell where each image arrived. the scan generates an image for each enabled channel of each frame, in
+# the order of the channels.
+class PixelIndexScanDataGenerator(ScanDevice.ScanDataGeneratorLike):
+
+    def __init__(self) -> None:
+        self.__image_index = 0
+
+    # runs on the thread of the scan's acquisition.
+    def generate_scan_data(self, instrument: InstrumentDevice.Instrument, scan_frame_parameters: ScanDevice.ScanFrameParameters) -> numpy.typing.NDArray[numpy.float32]:
+        size = scan_frame_parameters.size
+        data = numpy.arange(size.height * size.width, dtype=numpy.float32).reshape((size.height, size.width)) + 1000 * self.__image_index
+        self.__image_index += 1
+        return data
+
+
+# a test configuration whose scan takes its images from a pixel index scan data generator.
+class PixelIndexScanAcquisitionTestContextConfiguration(AcquisitionTestContextConfiguration.AcquisitionTestContextConfiguration):
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.scan_module.device.close()
+        self.scan_module = AcquisitionTestContextConfiguration.ScanModule(self.instrument, "test_scan_device", PixelIndexScanDataGenerator())
+
+
 # return an acquisition controller with a camera sequence of count frames of the camera channel and exposure, selected the
 # way the test dialog selects it. a test presses the Acquire button by calling handle_button, which doesn't use its widget.
 def make_camera_sequence_controller(document_controller: DocumentController.DocumentController, camera_hardware_source: camera_base.CameraHardwareSource,
@@ -115,6 +143,21 @@ def make_camera_sequence_controller(document_controller: DocumentController.Docu
     acquisition_controller._method_component_id = "sequence-acquire"
     camera_component = typing.cast(AcquisitionPanel.CameraAcquisitionDeviceComponentHandler, acquisition_controller._get_device_component_handler("camera"))
     camera_component._set_camera_hardware_source(camera_hardware_source.hardware_source_id, camera_channel_id, exposure)
+    AcquisitionPanel.find_component(acquisition_configuration, "acquisition_method_components", "acquisition_method_component_sequence_acquire").count = count
+    return acquisition_controller
+
+
+# return an acquisition controller with the scan and the method selected the way the test dialog selects them, and with
+# the Sequence method's count set to count.
+def make_scan_controller(document_controller: DocumentController.DocumentController, scan_hardware_source: HardwareSource.HardwareSource,
+                         method_component_id: str, *, count: int = 3) -> AcquisitionPanel.AcquisitionController:
+    acquisition_configuration = AcquisitionPanel.AcquisitionConfiguration(ApplicationData.ApplicationData())
+    acquisition_preferences = AcquisitionPreferences.AcquisitionPreferences(ApplicationData.ApplicationData())
+    acquisition_controller = AcquisitionPanel.AcquisitionController(document_controller, acquisition_configuration, acquisition_preferences)
+    acquisition_controller._device_component_id = "scan"
+    acquisition_controller._method_component_id = method_component_id
+    scan_component = typing.cast(AcquisitionPanel.ScanAcquisitionDeviceComponentHandler, acquisition_controller._get_device_component_handler("scan"))
+    scan_component._set_scan_hardware_source(scan_hardware_source.hardware_source_id)
     AcquisitionPanel.find_component(acquisition_configuration, "acquisition_method_components", "acquisition_method_component_sequence_acquire").count = count
     return acquisition_controller
 
@@ -687,6 +730,24 @@ class TestCameraControlClass(unittest.TestCase):
                 self.assertAlmostEqual(0.00112, acquisition_controller.time_usage_model.value, msg="the panel shows the wrong time for the scan")
                 self.assertEqual(768, acquisition_controller.space_usage_model.value, "the panel shows the wrong size for the scan")
 
+    def test_scan_sequence_estimate_counts_frames(self) -> None:
+        with self.__test_context() as test_context:
+            scan_hardware_source = test_context.scan_hardware_source
+            scan_frame_parameters = scan_hardware_source.get_current_frame_parameters()
+            scan_frame_parameters.size = Geometry.IntSize(8, 12)
+            scan_frame_parameters.pixel_time_us = 10.0
+            scan_hardware_source.set_current_frame_parameters(scan_frame_parameters)
+            scan_hardware_source.set_channel_enabled(0, True)
+            scan_hardware_source.set_channel_enabled(1, True)
+            with acquisition_controller_in_widget(test_context.document_controller, "scan", "sequence-acquire") as (acquisition_controller, acquisition_configuration):
+                scan_component = typing.cast(AcquisitionPanel.ScanAcquisitionDeviceComponentHandler, acquisition_controller._get_device_component_handler("scan"))
+                scan_component._set_scan_hardware_source(scan_hardware_source.hardware_source_id)
+                AcquisitionPanel.find_component(acquisition_configuration, "acquisition_method_components", "acquisition_method_component_sequence_acquire").count = 3
+                # three frames of 8 lines of 12 pixels and 2 flyback pixels at 10 us each, and two channels of three
+                # 8 x 12 float32 frames.
+                self.assertAlmostEqual(0.00336, acquisition_controller.time_usage_model.value, msg="the panel shows the wrong time for the scan sequence")
+                self.assertEqual(2304, acquisition_controller.space_usage_model.value, "the panel shows the wrong size for the scan sequence")
+
     def test_synchronized_scan_estimate_takes_frame_per_pixel(self) -> None:
         test_context, _ = self.__frame_index_test_context()
         with test_context:
@@ -703,3 +764,181 @@ class TestCameraControlClass(unittest.TestCase):
                 # camera's exposure. each pixel has a frame of 3 x 11 float32 pixels and a float32 value of the enabled channel.
                 self.assertAlmostEqual(0.12, acquisition_controller.time_usage_model.value, msg="the panel shows the wrong time for the synchronized scan")
                 self.assertEqual(2448, acquisition_controller.space_usage_model.value, "the panel shows the wrong size for the synchronized scan")
+
+    # return a test context of the pixel index scan configuration, with a frame of 4 x 6 pixels at the given pixel time. the
+    # scan keeps its default field of view of 100 nm and its default channels, of which only HAADF is enabled.
+    def __pixel_index_scan_test_context(self, *, pixel_time_us: float = 10.0) -> AcquisitionTestContext.AcquisitionTestContext:
+        test_context = AcquisitionTestContext.test_context(PixelIndexScanAcquisitionTestContextConfiguration())
+        scan_frame_parameters = test_context.scan_hardware_source.get_current_frame_parameters()
+        scan_frame_parameters.size = Geometry.IntSize(4, 6)
+        scan_frame_parameters.pixel_time_us = pixel_time_us
+        test_context.scan_hardware_source.set_current_frame_parameters(scan_frame_parameters)
+        return test_context
+
+    def test_scan_basic_acquires_each_enabled_channel(self) -> None:
+        # a slow pixel time makes the frame arrive in several updates of its rows.
+        test_context = self.__pixel_index_scan_test_context(pixel_time_us=2000.0)
+        with test_context:
+            document_controller = test_context.document_controller
+            scan_hardware_source = test_context.scan_hardware_source
+            scan_hardware_source.set_channel_enabled(1, True)
+            with contextlib.closing(make_scan_controller(document_controller, scan_hardware_source, "basic-acquire")) as acquisition_controller:
+                acquire_task = document_controller.event_loop.create_task(acquisition_controller._acquire())
+                self.assertTrue(run_periodic_until(document_controller, acquire_task.done), "the acquisition didn't finish")
+                data_item_map = acquire_task.result().data_item_map
+                haadf_channel = Acquisition.Channel(scan_hardware_source.hardware_source_id, "0")
+                maadf_channel = Acquisition.Channel(scan_hardware_source.hardware_source_id, "1")
+                self.assertEqual({haadf_channel, maadf_channel}, set(data_item_map))
+                pixel_indexes = numpy.arange(24, dtype=numpy.float32).reshape((4, 6))
+                for channel, expected_title, expected_data in ((haadf_channel, "Acquire HAADF 1", pixel_indexes), (maadf_channel, "Acquire MAADF 1", pixel_indexes + 1000)):
+                    data_item = data_item_map[channel]
+                    self.assertEqual(expected_title, data_item.title)
+                    self.assertTrue(numpy.array_equal(expected_data, data_item.data), f"the result of {expected_title} has the wrong data")
+                    self.assertFalse(data_item.is_live, f"the result of {expected_title} is still live after the acquisition")
+
+    def test_scan_result_key_is_the_channel_index(self) -> None:
+        test_context = self.__pixel_index_scan_test_context()
+        with test_context:
+            document_controller = test_context.document_controller
+            scan_hardware_source = test_context.scan_hardware_source
+            # the second channel's index, 1, differs from its position, 0, among the enabled channels when it is the only one enabled.
+            scan_hardware_source.set_channel_enabled(1, True)
+            scan_hardware_source.set_channel_enabled(0, False)
+            with contextlib.closing(make_scan_controller(document_controller, scan_hardware_source, "basic-acquire")) as acquisition_controller:
+                acquire_task = document_controller.event_loop.create_task(acquisition_controller._acquire())
+                self.assertTrue(run_periodic_until(document_controller, acquire_task.done), "the acquisition didn't finish")
+                data_item_map = acquire_task.result().data_item_map
+                self.assertEqual([Acquisition.Channel(scan_hardware_source.hardware_source_id, "1")], list(data_item_map))
+                data_item = list(data_item_map.values())[0]
+                self.assertEqual("Acquire MAADF 1", data_item.title)
+                self.assertTrue(numpy.array_equal(numpy.arange(24, dtype=numpy.float32).reshape((4, 6)), data_item.data), "the result of Acquire MAADF 1 has the wrong data")
+
+    def test_scan_sequence_puts_each_frame_at_its_index(self) -> None:
+        # a slow pixel time makes each frame arrive in several updates of its rows.
+        test_context = self.__pixel_index_scan_test_context(pixel_time_us=2000.0)
+        with test_context:
+            document_controller = test_context.document_controller
+            scan_hardware_source = test_context.scan_hardware_source
+            scan_hardware_source.set_channel_enabled(1, True)
+            with contextlib.closing(make_scan_controller(document_controller, scan_hardware_source, "sequence-acquire")) as acquisition_controller:
+                acquire_task = document_controller.event_loop.create_task(acquisition_controller._acquire())
+                self.assertTrue(run_periodic_until(document_controller, acquire_task.done), "the acquisition didn't finish")
+                for channel_index in (0, 1):
+                    # the scan also writes its frames into a data item of its own, so the result comes from the map.
+                    xdata = acquire_task.result().data_item_map[Acquisition.Channel(scan_hardware_source.hardware_source_id, str(channel_index))].xdata
+                    assert xdata
+                    self.assertEqual(DataAndMetadata.DataDescriptor(True, 0, 2), xdata.data_descriptor)
+                    self.assertEqual(Calibration.Calibration(), xdata.dimensional_calibrations[0])
+                    # the scan generates HAADF's image of each frame before MAADF's, so frame k of channel c is image 2k + c.
+                    image_indexes = 2 * numpy.arange(3, dtype=numpy.float32) + channel_index
+                    expected_data = numpy.arange(24, dtype=numpy.float32).reshape((1, 4, 6)) + 1000 * image_indexes.reshape((3, 1, 1))
+                    self.assertTrue(numpy.array_equal(expected_data, xdata.data), "a frame of the sequence is wrong or missing")
+
+    def test_scan_sequence_of_one_frame_is_a_single_frame(self) -> None:
+        test_context = self.__pixel_index_scan_test_context()
+        with test_context:
+            document_controller = test_context.document_controller
+            scan_hardware_source = test_context.scan_hardware_source
+            with contextlib.closing(make_scan_controller(document_controller, scan_hardware_source, "sequence-acquire", count=1)) as acquisition_controller:
+                acquire_task = document_controller.event_loop.create_task(acquisition_controller._acquire())
+                self.assertTrue(run_periodic_until(document_controller, acquire_task.done), "the acquisition didn't finish")
+                data_item = acquire_task.result().data_item_map[Acquisition.Channel(scan_hardware_source.hardware_source_id, "0")]
+                self.assertEqual("Sequence HAADF 1", data_item.title)
+                xdata = data_item.xdata
+                assert xdata
+                self.assertEqual(DataAndMetadata.DataDescriptor(False, 0, 2), xdata.data_descriptor, "the result of one frame isn't a single frame")
+                # the frame's 4 x 6 pixels are 100 / 6 nm wide, and it is centered on 0 nm.
+                self.assertEqual([Calibration.Calibration(-100 / 3, 100 / 6, "nm"), Calibration.Calibration(-50.0, 100 / 6, "nm")], list(xdata.dimensional_calibrations))
+                self.assertTrue(numpy.array_equal(numpy.arange(24, dtype=numpy.float32).reshape((4, 6)), xdata.data), "the result of one frame has the wrong data")
+
+    def test_scan_acquires_the_subscan(self) -> None:
+        for method_component_id, expected_data_shape in (("basic-acquire", (2, 3)), ("sequence-acquire", (3, 2, 3))):
+            with self.subTest(method_component_id=method_component_id):
+                test_context = self.__pixel_index_scan_test_context()
+                with test_context:
+                    document_controller = test_context.document_controller
+                    scan_hardware_source = test_context.scan_hardware_source
+                    scan_hardware_source.subscan_region = Geometry.FloatRect.from_tlhw(0.25, 0.25, 0.5, 0.5)
+                    scan_hardware_source.subscan_enabled = True
+                    with contextlib.closing(make_scan_controller(document_controller, scan_hardware_source, method_component_id)) as acquisition_controller:
+                        acquire_task = document_controller.event_loop.create_task(acquisition_controller._acquire())
+                        self.assertTrue(run_periodic_until(document_controller, acquire_task.done), "the acquisition didn't finish")
+                        xdata = acquire_task.result().data_item_map[Acquisition.Channel(scan_hardware_source.hardware_source_id, "0")].xdata
+                        assert xdata
+                        self.assertEqual(expected_data_shape, xdata.data_shape)
+                        # the subscan is the middle 2 x 3 of the frame's 4 x 6 pixels, which are 100 / 6 nm wide, and
+                        # it is centered on 0 nm.
+                        y_calibration, x_calibration = xdata.dimensional_calibrations[-2:]
+                        for calibration, expected_offset in ((y_calibration, -100 / 6), (x_calibration, -150 / 6)):
+                            self.assertAlmostEqual(100 / 6, calibration.scale)
+                            self.assertAlmostEqual(expected_offset, calibration.offset)
+                            self.assertEqual("nm", calibration.units)
+
+    def test_scan_acquires_the_line_scan(self) -> None:
+        for method_component_id, expected_data_shape in (("basic-acquire", (1, 4)), ("sequence-acquire", (3, 1, 4))):
+            with self.subTest(method_component_id=method_component_id):
+                test_context = self.__pixel_index_scan_test_context()
+                with test_context:
+                    document_controller = test_context.document_controller
+                    scan_hardware_source = test_context.scan_hardware_source
+                    scan_hardware_source.line_scan_vector = ((0.25, 0.25), (0.75, 0.75))
+                    scan_hardware_source.line_scan_enabled = True
+                    with contextlib.closing(make_scan_controller(document_controller, scan_hardware_source, method_component_id)) as acquisition_controller:
+                        acquire_task = document_controller.event_loop.create_task(acquisition_controller._acquire())
+                        self.assertTrue(run_periodic_until(document_controller, acquire_task.done), "the acquisition didn't finish")
+                        xdata = acquire_task.result().data_item_map[Acquisition.Channel(scan_hardware_source.hardware_source_id, "0")].xdata
+                        assert xdata
+                        self.assertEqual(expected_data_shape, xdata.data_shape)
+                        # the line is 100 * sqrt(0.5) nm long, in 4 pixels, and centered on 0 nm. the test checks only
+                        # the calibration along the line, since a single frame and a sequence calibrate the other axis
+                        # differently.
+                        line_length_nm = 100 * math.sqrt(0.5)
+                        line_calibration = xdata.dimensional_calibrations[-1]
+                        self.assertAlmostEqual(line_length_nm / 4, line_calibration.scale)
+                        self.assertAlmostEqual(-line_length_nm / 2, line_calibration.offset)
+                        self.assertEqual("nm", line_calibration.units)
+
+    def test_scan_restarts_a_playing_scan_view(self) -> None:
+        for method_component_id in ("basic-acquire", "sequence-acquire"):
+            with self.subTest(method_component_id=method_component_id):
+                test_context = self.__pixel_index_scan_test_context()
+                with test_context:
+                    document_controller = test_context.document_controller
+                    scan_hardware_source = test_context.scan_hardware_source
+                    scan_hardware_source.start_playing(sync_timeout=3.0)
+                    try:
+                        with contextlib.closing(make_scan_controller(document_controller, scan_hardware_source, method_component_id)) as acquisition_controller:
+                            acquisition_controller.handle_button(typing.cast(typing.Any, None))
+                            self.assertFalse(scan_hardware_source.is_playing, "the scan view kept playing during the acquisition")
+                            self.assertTrue(run_periodic_until(document_controller, lambda: not acquisition_controller.is_acquiring_model.value), "the acquisition didn't finish")
+                        self.assertTrue(scan_hardware_source.is_playing, "the scan view didn't restart after the acquisition")
+                        # the scan view has to go on playing beyond the frame which it was scanning when the acquisition ended.
+                        self.assertTrue(scan_hardware_source.get_next_xdatas_to_start(5.0), "the scan view stopped after the acquisition")
+                    finally:
+                        scan_hardware_source.stop_playing(sync_timeout=3.0)
+
+    def test_scan_sequence_leaves_the_scan_stopped(self) -> None:
+        test_context = self.__pixel_index_scan_test_context()
+        with test_context:
+            document_controller = test_context.document_controller
+            scan_hardware_source = test_context.scan_hardware_source
+            with contextlib.closing(make_scan_controller(document_controller, scan_hardware_source, "sequence-acquire")) as acquisition_controller:
+                acquisition_controller.handle_button(typing.cast(typing.Any, None))
+                self.assertTrue(run_periodic_until(document_controller, lambda: not acquisition_controller.is_acquiring_model.value), "the sequence didn't finish")
+            self.assertFalse(scan_hardware_source.is_in_sequence_mode, "the sequence left the scan in sequence mode")
+            # the scan view finishes its frame before it stops.
+            self.assertTrue(run_periodic_until(document_controller, lambda: not scan_hardware_source.is_playing, 5.0), "the scan view kept playing after the sequence")
+
+    def test_cancelled_scan_sequence_leaves_the_scan_stopped(self) -> None:
+        test_context = self.__pixel_index_scan_test_context(pixel_time_us=500000.0)
+        with test_context:
+            document_controller = test_context.document_controller
+            scan_hardware_source = test_context.scan_hardware_source
+            with contextlib.closing(make_scan_controller(document_controller, scan_hardware_source, "sequence-acquire")) as acquisition_controller:
+                acquisition_controller.handle_button(typing.cast(typing.Any, None))
+                self.assertTrue(run_periodic_until(document_controller, lambda: scan_hardware_source.is_in_sequence_mode and scan_hardware_source.is_playing, 10.0), "the sequence didn't start")
+                acquisition_controller.handle_button(typing.cast(typing.Any, None))
+                # the sequence would take three frames of 24 pixels at 0.5 s each, so stopping even a frame late misses the limit.
+                self.assertTrue(run_periodic_until(document_controller, lambda: not acquisition_controller.is_acquiring_model.value, 5.0), "the sequence didn't stop when the button was pressed again")
+            self.assertFalse(scan_hardware_source.is_in_sequence_mode, "the cancelled sequence left the scan in sequence mode")
+            self.assertFalse(scan_hardware_source.is_playing, "the scan view kept playing after the cancelled sequence")
