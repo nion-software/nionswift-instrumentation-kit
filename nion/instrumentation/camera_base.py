@@ -2499,8 +2499,12 @@ class CameraAcquisitionExecutor(AcquisitionExecutor.AcquisitionExecutor):
 
         # a working camera may deliver its frames in batches, or its first frame some time after it begins, so the
         # timeout allows 60 s between updates, as a camera sequence through a data stream does, or three exposures if
-        # that is longer.
-        self.__timeout = max(60.0, camera_frame_parameters.exposure_ms / 1000.0 * 3.0)
+        # that is longer. a camera which reports only whole rows of a scan delivers nothing within a row, so with a scan
+        # layout the timeout also allows two rows.
+        exposure_s = camera_frame_parameters.exposure_ms / 1000.0
+        self.__timeout = max(60.0, exposure_s * 3.0)
+        if isinstance(collection, ScanLayout):
+            self.__timeout = max(self.__timeout, exposure_s * (collection.shape.width + collection.flyback_pixels) * 2.0)
 
         # a continue call in progress when the cancel arrives returns within a few exposures, so an abort waits that long
         # for the polling thread, or 10 s if that is longer.
