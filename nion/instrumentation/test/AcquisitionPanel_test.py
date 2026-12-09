@@ -91,6 +91,13 @@ class FailingSequenceBeginFrameIndexCamera(AcquisitionTestContextConfiguration.F
         raise RuntimeError("The camera failed to begin.")
 
 
+# a frame index camera whose synchronized begin fails, as a camera which fails to arm for a scan does.
+class FailingSynchronizedBeginFrameIndexCamera(AcquisitionTestContextConfiguration.FrameIndexCamera):
+
+    def acquire_synchronized_begin(self, camera_frame_parameters: camera_base.CameraFrameParameters, collection_shape: DataAndMetadata.ShapeType, **kwargs: typing.Any) -> camera_base.PartialData:
+        raise RuntimeError("The camera failed to begin.")
+
+
 # a frame index camera which sets preparing_event in its sequence prepare and waits there for resume_event, as a camera
 # which takes a while to arm does.
 class SlowPrepareFrameIndexCamera(AcquisitionTestContextConfiguration.FrameIndexCamera):
@@ -132,6 +139,16 @@ class PixelIndexScanAcquisitionTestContextConfiguration(AcquisitionTestContextCo
         self.scan_module = AcquisitionTestContextConfiguration.ScanModule(self.instrument, "test_scan_device", PixelIndexScanDataGenerator())
 
 
+# a test configuration whose ronchigram or EELS camera is a frame index camera of the given class, and whose scan takes
+# its images from a pixel index scan data generator.
+class FrameIndexPixelIndexScanAcquisitionTestContextConfiguration(FrameIndexAcquisitionTestContextConfiguration):
+
+    def __init__(self, *, is_eels: bool, camera_class: type[AcquisitionTestContextConfiguration.FrameIndexCamera]) -> None:
+        super().__init__(is_eels=is_eels, camera_class=camera_class)
+        self.scan_module.device.close()
+        self.scan_module = AcquisitionTestContextConfiguration.ScanModule(self.instrument, "test_scan_device", PixelIndexScanDataGenerator())
+
+
 # return an acquisition controller with a camera sequence of count frames of the camera channel and exposure, selected the
 # way the test dialog selects it. a test presses the Acquire button by calling handle_button, which doesn't use its widget.
 def make_camera_sequence_controller(document_controller: DocumentController.DocumentController, camera_hardware_source: camera_base.CameraHardwareSource,
@@ -159,6 +176,21 @@ def make_scan_controller(document_controller: DocumentController.DocumentControl
     scan_component = typing.cast(AcquisitionPanel.ScanAcquisitionDeviceComponentHandler, acquisition_controller._get_device_component_handler("scan"))
     scan_component._set_scan_hardware_source(scan_hardware_source.hardware_source_id)
     AcquisitionPanel.find_component(acquisition_configuration, "acquisition_method_components", "acquisition_method_component_sequence_acquire").count = count
+    return acquisition_controller
+
+
+# return an acquisition controller with a synchronized Basic of the camera channel and exposure, over a scan 6 pixels wide,
+# selected the way the test dialog selects it.
+def make_synchronized_scan_controller(document_controller: DocumentController.DocumentController, scan_hardware_source: HardwareSource.HardwareSource,
+                                      camera_hardware_source: camera_base.CameraHardwareSource, camera_channel_id: str, *, exposure: float = 0.005) -> AcquisitionPanel.AcquisitionController:
+    acquisition_configuration = AcquisitionPanel.AcquisitionConfiguration(ApplicationData.ApplicationData())
+    acquisition_preferences = AcquisitionPreferences.AcquisitionPreferences(ApplicationData.ApplicationData())
+    acquisition_controller = AcquisitionPanel.AcquisitionController(document_controller, acquisition_configuration, acquisition_preferences)
+    acquisition_controller._device_component_id = "synchronized-scan"
+    acquisition_controller._method_component_id = "basic-acquire"
+    synchronized_scan_component = typing.cast(AcquisitionPanel.SynchronizedScanAcquisitionDeviceComponentHandler, acquisition_controller._get_device_component_handler("synchronized-scan"))
+    synchronized_scan_component._set_scan_hardware_source(scan_hardware_source.hardware_source_id, 6)
+    synchronized_scan_component._set_camera_hardware_source(camera_hardware_source.hardware_source_id, camera_channel_id, exposure)
     return acquisition_controller
 
 
@@ -765,6 +797,19 @@ class TestCameraControlClass(unittest.TestCase):
                 self.assertAlmostEqual(0.12, acquisition_controller.time_usage_model.value, msg="the panel shows the wrong time for the synchronized scan")
                 self.assertEqual(2448, acquisition_controller.space_usage_model.value, "the panel shows the wrong size for the synchronized scan")
 
+    def test_synchronized_scan_estimate_counts_spectra_and_channels(self) -> None:
+        test_context, _ = self.__synchronized_test_context(is_eels=True)
+        with test_context:
+            scan_hardware_source = test_context.scan_hardware_source
+            scan_hardware_source.set_channel_enabled(1, True)
+            with acquisition_controller_in_widget(test_context.document_controller, "synchronized-scan", "basic-acquire") as (acquisition_controller, acquisition_configuration):
+                synchronized_scan_component = typing.cast(AcquisitionPanel.SynchronizedScanAcquisitionDeviceComponentHandler, acquisition_controller._get_device_component_handler("synchronized-scan"))
+                synchronized_scan_component._set_scan_hardware_source(scan_hardware_source.hardware_source_id, 6)
+                synchronized_scan_component._set_camera_hardware_source(test_context.camera_hardware_source.hardware_source_id, "eels_spectrum", 0.005)
+                # each of the 3 x 6 pixels has a spectrum of 11 float32 values, the size of one row of its frame, and a float32
+                # value of each of the two channels.
+                self.assertEqual(936, acquisition_controller.space_usage_model.value, "the panel shows the wrong size for the synchronized scan")
+
     # return a test context of the pixel index scan configuration, with a frame of 4 x 6 pixels at the given pixel time. the
     # scan keeps its default field of view of 100 nm and its default channels, of which only HAADF is enabled.
     def __pixel_index_scan_test_context(self, *, pixel_time_us: float = 10.0) -> AcquisitionTestContext.AcquisitionTestContext:
@@ -942,3 +987,295 @@ class TestCameraControlClass(unittest.TestCase):
                 self.assertTrue(run_periodic_until(document_controller, lambda: not acquisition_controller.is_acquiring_model.value, 5.0), "the sequence didn't stop when the button was pressed again")
             self.assertFalse(scan_hardware_source.is_in_sequence_mode, "the cancelled sequence left the scan in sequence mode")
             self.assertFalse(scan_hardware_source.is_playing, "the scan view kept playing after the cancelled sequence")
+
+    # return a test context of the frame index pixel index scan configuration, and its frame index camera. the camera bins
+    # by 1 and has a current exposure of 20 ms, as in __frame_index_test_context, and it delivers 5 frames of the panel's
+    # 5 ms exposure in each update, so that updates end within lines of the scan and cross them. a synchronized scan 6
+    # pixels wide in the scan context of 50 x 100 pixels and 100 nm has 3 lines of pixels 100 / 6 nm wide, centered on
+    # 0 nm. each line of a synchronized scan 6 pixels wide takes 8 camera frames, of which the first 2 are flyback.
+    def __synchronized_test_context(self, *,
+                                    is_eels: bool = False,
+                                    camera_class: type[AcquisitionTestContextConfiguration.FrameIndexCamera] = AcquisitionTestContextConfiguration.FrameIndexCamera
+                                    ) -> tuple[AcquisitionTestContext.AcquisitionTestContext, AcquisitionTestContextConfiguration.FrameIndexCamera]:
+        configuration = FrameIndexPixelIndexScanAcquisitionTestContextConfiguration(is_eels=is_eels, camera_class=camera_class)
+        test_context = AcquisitionTestContext.test_context(configuration, is_eels=is_eels)
+        camera_hardware_source = test_context.camera_hardware_source
+        camera_frame_parameters = camera_hardware_source.get_current_frame_parameters()
+        camera_frame_parameters.binning = 1
+        camera_frame_parameters.exposure_ms = 20
+        camera_hardware_source.set_current_frame_parameters(camera_frame_parameters)
+        camera_hardware_source._update_period_for_testing = 0.0275
+        scan_context = test_context.scan_hardware_source.scan_context
+        scan_context.fov_nm = 100.0
+        scan_context.size = Geometry.IntSize(50, 100)
+        scan_context.rotation_rad = 0.0
+        scan_context.center_nm = Geometry.FloatPoint(0, 0)
+        return test_context, configuration.frame_index_camera
+
+    def test_synchronized_scan_puts_each_frame_at_its_pixel(self) -> None:
+        # the frame at pixel (y, x) is frame 8 y + 2 + x.
+        frame_indexes = 8 * numpy.arange(3)[:, numpy.newaxis] + 2 + numpy.arange(6)
+        cases = (
+            ("ronchigram", False, "Acquire Synchronized Ronchigram 1", numpy.broadcast_to(frame_indexes[..., numpy.newaxis, numpy.newaxis], (3, 6, 3, 11)),
+             DataAndMetadata.DataDescriptor(False, 2, 2), [Calibration.Calibration(scale=1.0, units="rad"), Calibration.Calibration(scale=1.0, units="rad")]),
+            # each spectrum is the sum of the three rows of its frame.
+            ("eels_spectrum", True, "Acquire Synchronized EELS 1", numpy.broadcast_to(3 * frame_indexes[..., numpy.newaxis], (3, 6, 11)),
+             DataAndMetadata.DataDescriptor(False, 2, 1), [Calibration.Calibration(scale=1.0, units="eV")]),
+            ("eels_image", True, "Acquire Synchronized EELS Image 1", numpy.broadcast_to(frame_indexes[..., numpy.newaxis, numpy.newaxis], (3, 6, 3, 11)),
+             DataAndMetadata.DataDescriptor(False, 2, 2), [Calibration.Calibration(), Calibration.Calibration(scale=1.0, units="eV")]),
+        )
+        for camera_channel_id, is_eels, expected_title, expected_data, expected_data_descriptor, expected_datum_calibrations in cases:
+            with self.subTest(camera_channel_id=camera_channel_id):
+                test_context, _ = self.__synchronized_test_context(is_eels=is_eels)
+                with test_context:
+                    document_controller = test_context.document_controller
+                    scan_hardware_source = test_context.scan_hardware_source
+                    camera_hardware_source = test_context.camera_hardware_source
+                    with contextlib.closing(make_synchronized_scan_controller(document_controller, scan_hardware_source, camera_hardware_source, camera_channel_id)) as acquisition_controller:
+                        acquire_task = document_controller.event_loop.create_task(acquisition_controller._acquire())
+                        self.assertTrue(run_periodic_until(document_controller, acquire_task.done), "the acquisition didn't finish")
+                        # the scan also writes its images into data items of its own, so the result comes from the map.
+                        data_item = acquire_task.result().data_item_map[Acquisition.Channel(camera_hardware_source.hardware_source_id)]
+                        self.assertEqual(expected_title, data_item.title)
+                        xdata = data_item.xdata
+                        assert xdata
+                        self.assertEqual(expected_data_descriptor, xdata.data_descriptor)
+                        self.assertEqual(numpy.float32, xdata.data_dtype)
+                        self.assertTrue(numpy.array_equal(expected_data, xdata._data_ex), "a camera frame is missing or at the wrong scan pixel")
+                        self.assertEqual(Calibration.Calibration(units="counts"), xdata.intensity_calibration)
+                        self.assertEqual(expected_datum_calibrations, list(xdata.dimensional_calibrations[2:]))
+                        for calibration, expected_offset in zip(xdata.dimensional_calibrations[:2], (-25.0, -50.0)):
+                            self.assertAlmostEqual(100 / 6, calibration.scale)
+                            self.assertAlmostEqual(expected_offset, calibration.offset)
+                            self.assertEqual("nm", calibration.units)
+                        self.assertFalse(data_item.is_live, "the camera result is still live after the acquisition")
+
+    def test_synchronized_scan_acquires_each_enabled_scan_channel(self) -> None:
+        test_context, _ = self.__synchronized_test_context(is_eels=True)
+        with test_context:
+            document_controller = test_context.document_controller
+            scan_hardware_source = test_context.scan_hardware_source
+            camera_hardware_source = test_context.camera_hardware_source
+            scan_hardware_source.set_channel_enabled(1, True)
+            with contextlib.closing(make_synchronized_scan_controller(document_controller, scan_hardware_source, camera_hardware_source, "eels_spectrum")) as acquisition_controller:
+                acquire_task = document_controller.event_loop.create_task(acquisition_controller._acquire())
+                self.assertTrue(run_periodic_until(document_controller, acquire_task.done), "the acquisition didn't finish")
+                data_item_map = acquire_task.result().data_item_map
+                haadf_channel = Acquisition.Channel(scan_hardware_source.hardware_source_id, "0")
+                maadf_channel = Acquisition.Channel(scan_hardware_source.hardware_source_id, "1")
+                self.assertEqual({haadf_channel, maadf_channel, Acquisition.Channel(camera_hardware_source.hardware_source_id)}, set(data_item_map))
+                pixel_indexes = numpy.arange(18, dtype=numpy.float32).reshape((3, 6))
+                for channel, expected_title, expected_data in ((haadf_channel, "Acquire Synchronized HAADF 1", pixel_indexes), (maadf_channel, "Acquire Synchronized MAADF 1", pixel_indexes + 1000)):
+                    data_item = data_item_map[channel]
+                    self.assertEqual(expected_title, data_item.title)
+                    self.assertTrue(numpy.array_equal(expected_data, data_item.data), f"the result of {expected_title} has the wrong data")
+                    self.assertEqual(DataAndMetadata.DataDescriptor(False, 0, 2), data_item.data_descriptor, f"the result of {expected_title} isn't an image")
+                    for calibration, expected_offset in zip(data_item.dimensional_calibrations, (-25.0, -50.0)):
+                        self.assertAlmostEqual(100 / 6, calibration.scale)
+                        self.assertAlmostEqual(expected_offset, calibration.offset)
+                        self.assertEqual("nm", calibration.units)
+                    self.assertFalse(data_item.is_live, f"the result of {expected_title} is still live after the acquisition")
+
+    def test_synchronized_scan_result_key_is_the_channel_index(self) -> None:
+        test_context, _ = self.__synchronized_test_context(is_eels=True)
+        with test_context:
+            document_controller = test_context.document_controller
+            scan_hardware_source = test_context.scan_hardware_source
+            camera_hardware_source = test_context.camera_hardware_source
+            # the second channel's index, 1, differs from its position, 0, among the enabled channels when it is the only one enabled.
+            scan_hardware_source.set_channel_enabled(1, True)
+            scan_hardware_source.set_channel_enabled(0, False)
+            with contextlib.closing(make_synchronized_scan_controller(document_controller, scan_hardware_source, camera_hardware_source, "eels_spectrum")) as acquisition_controller:
+                acquire_task = document_controller.event_loop.create_task(acquisition_controller._acquire())
+                self.assertTrue(run_periodic_until(document_controller, acquire_task.done), "the acquisition didn't finish")
+                data_item_map = acquire_task.result().data_item_map
+                maadf_channel = Acquisition.Channel(scan_hardware_source.hardware_source_id, "1")
+                self.assertEqual({maadf_channel, Acquisition.Channel(camera_hardware_source.hardware_source_id)}, set(data_item_map))
+                maadf_data_item = data_item_map[maadf_channel]
+                self.assertEqual("Acquire Synchronized MAADF 1", maadf_data_item.title)
+                self.assertTrue(numpy.array_equal(numpy.arange(18, dtype=numpy.float32).reshape((3, 6)), maadf_data_item.data), "the result of Acquire Synchronized MAADF 1 has the wrong data")
+
+    def test_synchronized_scan_writes_the_scan_data_items(self) -> None:
+        test_context, _ = self.__synchronized_test_context()
+        with test_context:
+            document_controller = test_context.document_controller
+            scan_hardware_source = test_context.scan_hardware_source
+            scan_hardware_source.set_channel_enabled(1, True)
+            with contextlib.closing(make_synchronized_scan_controller(document_controller, scan_hardware_source, test_context.camera_hardware_source, "ronchigram")) as acquisition_controller:
+                acquisition_controller.handle_button(typing.cast(typing.Any, None))
+                self.assertTrue(run_periodic_until(document_controller, lambda: not acquisition_controller.is_acquiring_model.value), "the acquisition didn't finish")
+            data_items_by_title = {data_item.title: data_item for data_item in test_context.document_model.data_items}
+            pixel_indexes = numpy.arange(18, dtype=numpy.float32).reshape((3, 6))
+            for title, expected_data in (("Scan (HAADF)", pixel_indexes), ("Scan (MAADF)", pixel_indexes + 1000)):
+                self.assertIn(title, data_items_by_title, f"the scan didn't write {title}")
+                self.assertTrue(numpy.array_equal(expected_data, data_items_by_title[title].data), f"{title} has the wrong data")
+
+    def test_synchronized_scan_acquires_the_subscan(self) -> None:
+        test_context, _ = self.__synchronized_test_context(is_eels=True)
+        with test_context:
+            document_controller = test_context.document_controller
+            scan_hardware_source = test_context.scan_hardware_source
+            camera_hardware_source = test_context.camera_hardware_source
+            scan_hardware_source.subscan_region = Geometry.FloatRect.from_tlhw(0.25, 0.25, 0.5, 0.5)
+            scan_hardware_source.subscan_enabled = True
+            # each camera update holds 20 frames and a row takes 8, so that some updates hold complete rows.
+            camera_hardware_source._update_period_for_testing = 0.1025
+            with contextlib.closing(make_synchronized_scan_controller(document_controller, scan_hardware_source, camera_hardware_source, "eels_spectrum")) as acquisition_controller:
+                acquire_task = document_controller.event_loop.create_task(acquisition_controller._acquire())
+                self.assertTrue(run_periodic_until(document_controller, acquire_task.done), "the acquisition didn't finish")
+                data_item_map = acquire_task.result().data_item_map
+                scan_xdata = data_item_map[Acquisition.Channel(scan_hardware_source.hardware_source_id, "0")].xdata
+                camera_xdata = data_item_map[Acquisition.Channel(camera_hardware_source.hardware_source_id)].xdata
+                assert scan_xdata
+                assert camera_xdata
+                self.assertTrue(numpy.array_equal(numpy.arange(36, dtype=numpy.float32).reshape((6, 6)), scan_xdata.data), "the scan result has the wrong data")
+                # each spectrum is the sum of the three rows of its frame.
+                frame_indexes = 8 * numpy.arange(6)[:, numpy.newaxis] + 2 + numpy.arange(6)
+                self.assertTrue(numpy.array_equal(numpy.broadcast_to(3 * frame_indexes[..., numpy.newaxis], (6, 6, 11)), camera_xdata.data), "a camera frame is missing or at the wrong scan pixel")
+                # the subscan is the middle half of the 100 nm field of view in each direction, in 6 x 6 pixels which are
+                # 100 / 12 nm wide, and it is centered on 0 nm.
+                for xdata in (scan_xdata, camera_xdata):
+                    for calibration in xdata.dimensional_calibrations[:2]:
+                        self.assertAlmostEqual(100 / 12, calibration.scale)
+                        self.assertAlmostEqual(-25.0, calibration.offset)
+                        self.assertEqual("nm", calibration.units)
+
+    def test_synchronized_scan_acquires_the_line_scan(self) -> None:
+        test_context, _ = self.__synchronized_test_context(is_eels=True)
+        with test_context:
+            document_controller = test_context.document_controller
+            scan_hardware_source = test_context.scan_hardware_source
+            camera_hardware_source = test_context.camera_hardware_source
+            scan_hardware_source.line_scan_vector = ((0.25, 0.25), (0.75, 0.75))
+            scan_hardware_source.line_scan_enabled = True
+            with contextlib.closing(make_synchronized_scan_controller(document_controller, scan_hardware_source, camera_hardware_source, "eels_spectrum")) as acquisition_controller:
+                acquire_task = document_controller.event_loop.create_task(acquisition_controller._acquire())
+                self.assertTrue(run_periodic_until(document_controller, acquire_task.done), "the acquisition didn't finish")
+                data_item_map = acquire_task.result().data_item_map
+                scan_xdata = data_item_map[Acquisition.Channel(scan_hardware_source.hardware_source_id, "0")].xdata
+                camera_xdata = data_item_map[Acquisition.Channel(camera_hardware_source.hardware_source_id)].xdata
+                assert scan_xdata
+                assert camera_xdata
+                self.assertTrue(numpy.array_equal(numpy.arange(6, dtype=numpy.float32).reshape((1, 6)), scan_xdata.data), "the scan result has the wrong data")
+                # each spectrum is the sum of the three rows of its frame.
+                frame_indexes = 2 + numpy.arange(6).reshape((1, 6))
+                self.assertTrue(numpy.array_equal(numpy.broadcast_to(3 * frame_indexes[..., numpy.newaxis], (1, 6, 11)), camera_xdata.data), "a camera frame is missing or at the wrong scan pixel")
+                # the line is 100 * sqrt(0.5) nm long, in 6 pixels, and centered on 0 nm. the test checks only the calibration along
+                # the line, since a single scan frame and a scan sequence calibrate the other axis differently.
+                line_length_nm = 100 * math.sqrt(0.5)
+                for xdata in (scan_xdata, camera_xdata):
+                    line_calibration = xdata.dimensional_calibrations[1]
+                    self.assertAlmostEqual(line_length_nm / 6, line_calibration.scale)
+                    self.assertAlmostEqual(-line_length_nm / 2, line_calibration.offset)
+                    self.assertEqual("nm", line_calibration.units)
+
+    def test_synchronized_scan_restarts_playing_views(self) -> None:
+        test_context, _ = self.__synchronized_test_context()
+        with test_context:
+            document_controller = test_context.document_controller
+            scan_hardware_source = test_context.scan_hardware_source
+            camera_hardware_source = test_context.camera_hardware_source
+            scan_hardware_source.start_playing(sync_timeout=3.0)
+            camera_hardware_source.start_playing(sync_timeout=3.0)
+            try:
+                with contextlib.closing(make_synchronized_scan_controller(document_controller, scan_hardware_source, camera_hardware_source, "ronchigram")) as acquisition_controller:
+                    acquisition_controller.handle_button(typing.cast(typing.Any, None))
+                    self.assertFalse(scan_hardware_source.is_playing, "the scan view kept playing during the acquisition")
+                    self.assertFalse(camera_hardware_source.is_playing, "the camera view kept playing during the acquisition")
+                    self.assertTrue(run_periodic_until(document_controller, lambda: not acquisition_controller.is_acquiring_model.value), "the acquisition didn't finish")
+                self.assertTrue(scan_hardware_source.is_playing, "the scan view didn't restart after the acquisition")
+                self.assertTrue(camera_hardware_source.is_playing, "the camera view didn't restart after the acquisition")
+                # each view has to go on playing beyond the frame which it was acquiring when the acquisition ended.
+                self.assertTrue(scan_hardware_source.get_next_xdatas_to_start(5.0), "the scan view stopped after the acquisition")
+                self.assertTrue(camera_hardware_source.get_next_xdatas_to_start(5.0), "the camera view stopped after the acquisition")
+            finally:
+                scan_hardware_source.stop_playing(sync_timeout=3.0)
+                camera_hardware_source.stop_playing(sync_timeout=3.0)
+
+    def test_synchronized_scan_leaves_the_frame_parameters(self) -> None:
+        test_context, _ = self.__synchronized_test_context()
+        with test_context:
+            document_controller = test_context.document_controller
+            scan_hardware_source = test_context.scan_hardware_source
+            camera_hardware_source = test_context.camera_hardware_source
+            scan_frame_parameters = scan_hardware_source.get_current_frame_parameters()
+            scan_record_frame_parameters = scan_hardware_source.get_record_frame_parameters()
+            camera_frame_parameters = camera_hardware_source.get_current_frame_parameters()
+            with contextlib.closing(make_synchronized_scan_controller(document_controller, scan_hardware_source, camera_hardware_source, "ronchigram")) as acquisition_controller:
+                acquisition_controller.handle_button(typing.cast(typing.Any, None))
+                self.assertTrue(run_periodic_until(document_controller, lambda: not acquisition_controller.is_acquiring_model.value), "the acquisition didn't finish")
+            self.assertEqual(scan_frame_parameters.as_dict(), scan_hardware_source.get_current_frame_parameters().as_dict(), "the acquisition changed the scan's settings")
+            self.assertEqual(scan_record_frame_parameters.as_dict(), scan_hardware_source.get_record_frame_parameters().as_dict(), "the acquisition changed the scan's record settings")
+            self.assertEqual(camera_frame_parameters.as_dict(), camera_hardware_source.get_current_frame_parameters().as_dict(), "the acquisition changed the camera's settings")
+
+    def test_synchronized_camera_result_has_scan_metadata(self) -> None:
+        test_context, _ = self.__synchronized_test_context(is_eels=True)
+        with test_context:
+            document_controller = test_context.document_controller
+            scan_hardware_source = test_context.scan_hardware_source
+            camera_hardware_source = test_context.camera_hardware_source
+            with contextlib.closing(make_synchronized_scan_controller(document_controller, scan_hardware_source, camera_hardware_source, "eels_spectrum")) as acquisition_controller:
+                acquire_task = document_controller.event_loop.create_task(acquisition_controller._acquire())
+                self.assertTrue(run_periodic_until(document_controller, acquire_task.done), "the acquisition didn't finish")
+                data_item_map = acquire_task.result().data_item_map
+                camera_metadata = data_item_map[Acquisition.Channel(camera_hardware_source.hardware_source_id)].metadata
+                scan_result_metadata = data_item_map[Acquisition.Channel(scan_hardware_source.hardware_source_id, "0")].metadata
+                # the camera acquires with the panel's exposure of 5 ms, which differs from the camera's current exposure.
+                self.assertEqual(0.005, camera_metadata["hardware_source"]["exposure"])
+                self.assertEqual(test_context.instrument.counts_per_electron, camera_metadata["hardware_source"]["counts_per_electron"])
+                self.assertEqual(test_context.instrument.GetVal("EHT"), camera_metadata["instrument"]["high_tension"])
+                # the camera result's metadata names the scan device and the scan id of the HAADF result.
+                self.assertEqual(scan_hardware_source.hardware_source_id, camera_metadata["scan"]["hardware_source_id"])
+                self.assertEqual(scan_result_metadata["scan"]["scan_id"], camera_metadata["scan"]["scan_id"])
+
+    def test_instrument_is_synchronized_only_during_the_acquisition(self) -> None:
+        test_context, camera = self.__synchronized_test_context()
+        with test_context:
+            document_controller = test_context.document_controller
+            scan_hardware_source = test_context.scan_hardware_source
+            simulator = camera.frame_index_simulator
+            # the camera pauses during the second line of the scan.
+            simulator.pause_frame_index = 10
+            with contextlib.closing(make_synchronized_scan_controller(document_controller, scan_hardware_source, test_context.camera_hardware_source, "ronchigram")) as acquisition_controller:
+                acquisition_controller.handle_button(typing.cast(typing.Any, None))
+                try:
+                    self.assertTrue(run_periodic_until(document_controller, simulator.paused_event.is_set, 10.0), "the camera didn't reach its pause")
+                    self.assertTrue(test_context.instrument._is_synchronized, "the instrument isn't in its synchronized state during the acquisition")
+                    # the scan advances with each camera frame, so it can't finish its frame while the camera waits.
+                    self.assertTrue(scan_hardware_source.is_recording, "the scan didn't wait for the camera's frames")
+                finally:
+                    simulator.resume_event.set()
+                self.assertTrue(run_periodic_until(document_controller, lambda: not acquisition_controller.is_acquiring_model.value), "the acquisition didn't finish")
+            self.assertFalse(test_context.instrument._is_synchronized, "the instrument is still in its synchronized state after the acquisition")
+
+    def test_cancelled_synchronized_scan_restores_both_devices(self) -> None:
+        test_context, camera = self.__synchronized_test_context()
+        with test_context:
+            document_controller = test_context.document_controller
+            scan_hardware_source = test_context.scan_hardware_source
+            camera_hardware_source = test_context.camera_hardware_source
+            scan_record_frame_parameters = scan_hardware_source.get_record_frame_parameters()
+            camera_frame_parameters = camera_hardware_source.get_current_frame_parameters()
+            with contextlib.closing(make_synchronized_scan_controller(document_controller, scan_hardware_source, camera_hardware_source, "ronchigram", exposure=10.0)) as acquisition_controller:
+                acquisition_controller.handle_button(typing.cast(typing.Any, None))
+                self.assertTrue(run_periodic_until(document_controller, lambda: camera._is_acquire_synchronized_running and scan_hardware_source.is_recording, 10.0), "the acquisition didn't start")
+                acquisition_controller.handle_button(typing.cast(typing.Any, None))
+                # the acquisition would take 24 camera frames of 10 s each, so stopping even a frame late misses the limit.
+                self.assertTrue(run_periodic_until(document_controller, lambda: not acquisition_controller.is_acquiring_model.value, 5.0), "the acquisition didn't stop when the button was pressed again")
+            self.assertFalse(scan_hardware_source.is_recording, "the scan is still recording after the cancelled acquisition")
+            self.assertFalse(camera._is_acquire_synchronized_running, "the camera is still acquiring after the cancelled acquisition")
+            self.assertFalse(test_context.instrument._is_synchronized, "the instrument is still in its synchronized state after the cancelled acquisition")
+            self.assertEqual(scan_record_frame_parameters.as_dict(), scan_hardware_source.get_record_frame_parameters().as_dict(), "the cancelled acquisition changed the scan's record settings")
+            self.assertEqual(camera_frame_parameters.as_dict(), camera_hardware_source.get_current_frame_parameters().as_dict(), "the cancelled acquisition changed the camera's settings")
+
+    def test_synchronized_scan_failure_is_reported(self) -> None:
+        test_context, _ = self.__synchronized_test_context(camera_class=FailingSynchronizedBeginFrameIndexCamera)
+        with test_context:
+            document_controller = test_context.document_controller
+            scan_hardware_source = test_context.scan_hardware_source
+            with contextlib.closing(make_synchronized_scan_controller(document_controller, scan_hardware_source, test_context.camera_hardware_source, "ronchigram")) as acquisition_controller:
+                acquire_task = document_controller.event_loop.create_task(acquisition_controller._acquire())
+                # the acquisition also fails when no scan data arrives for 20 s, so a camera failure which the panel reports only that
+                # way misses the limit.
+                self.assertTrue(run_periodic_until(document_controller, acquire_task.done, 5.0), "the failure wasn't reported")
+                self.assertFalse(acquire_task.result().success)
