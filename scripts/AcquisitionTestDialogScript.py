@@ -584,7 +584,11 @@ class AcquisitionProcedureTest(Observable.Observable):
             return preflight_result
         procedure_results = await procedure.run_procedure()
         expected_results = procedure.get_expected_results()
-        return check_results(procedure_results, logger, expected_results)
+        result = check_results(procedure_results, logger, expected_results)
+        # the results of a view are the view's own data items, which deleting the results of the test keeps.
+        if not procedure.makes_data_items:
+            result.result = None
+        return result
 
 
 class AcquisitionProcedure:
@@ -596,6 +600,11 @@ class AcquisitionProcedure:
 
     def preflight(self) -> AcquisitionTestResult | None:
         return None
+
+    @property
+    def makes_data_items(self) -> bool:
+        """Return whether the procedure makes the data items of its results, rather than taking those of the views."""
+        return True
 
     async def run_procedure(self) -> AcquisitionPanel._AcquireResult:
         raise NotImplementedError()
@@ -740,6 +749,10 @@ class ViewAcquisitionProcedure(AcquisitionProcedure):
         if not self.detector.device:
             return make_not_available_result(f"Device type {self.detector.device_type_id} not found.")
         return None
+
+    @property
+    def makes_data_items(self) -> bool:
+        return False
 
     async def run_procedure(self) -> AcquisitionPanel._AcquireResult:
         self.detector.prepare()
