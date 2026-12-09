@@ -42,10 +42,11 @@ class ExecutorChannel:
 class ChannelUpdate:
     """The new data of one channel in an update.
 
-    data: the array of the channel's data, which the device may go on writing outside of the data slice.
+    data: the array of the channel's data, which may hold only the part which has arrived, and which the device may go on
+    writing outside of the data slice.
     data_slice: the part of the data which is new in this update.
     dest_slice: the place of the new data in the channel's result, or None when it has the place of the data slice.
-    metadata: the shape, data type, calibrations, and metadata of the data.
+    metadata: the shape, data type, calibrations, and metadata of the channel's whole result.
     """
 
     data: _NDArray
