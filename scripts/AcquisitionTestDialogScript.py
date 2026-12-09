@@ -1,14 +1,18 @@
 import asyncio
+import copy
 import dataclasses
 import enum
+import functools
 import json
 import logging
 import pkgutil
 import time
+import traceback
 import typing
 
 from nion.data import DataAndMetadata
 from nion.instrumentation import Acquisition
+from nion.instrumentation import AcquisitionPreferences
 from nion.instrumentation import camera_base as CameraBase
 from nion.instrumentation import HardwareSource
 from nion.instrumentation import scan_base as ScanBase
@@ -19,6 +23,7 @@ from nionswift_plugin.nion_instrumentation_ui import AcquisitionPanel
 from nion.ui import Declarative
 from nion.ui import Dialog
 from nion.utils import Converter
+from nion.utils import Geometry
 from nion.utils import Model
 from nion.utils import Observable
 from nion.utils import Registry
@@ -482,6 +487,118 @@ def acquisition_test_state_to_string(state: AcquisitionTestState | None) -> str:
         return "\N{LARGE BLUE CIRCLE}"
 
 
+class DeviceRestorePoint:
+    """The state which the control panel of a camera or scan device shows, saved so that restore sets it again.
+
+    The state is whether the device plays and its current frame parameters, and for a scan device, which channels are
+    enabled and the state, region and rotation of its subscan.
+    """
+
+    def __init__(self, device: HardwareSource.HardwareSource) -> None:
+        self.__device = device
+        self.__is_playing = device.is_playing
+        self.__frame_parameters = copy.deepcopy(device.get_current_frame_parameters())
+        self.__channel_enabled_list = list[bool]()
+        self.__subscan_state = STEMController.SubscanState.DISABLED_HIDDEN
+        self.__subscan_region = Geometry.FloatRect.empty_rect()
+        self.__subscan_rotation = 0.0
+        if isinstance(device, ScanBase.ScanHardwareSource):
+            self.__channel_enabled_list = [device.get_channel_enabled(channel_index) for channel_index in range(device.get_channel_count())]
+            self.__subscan_state = device.subscan_state
+            self.__subscan_region = device.subscan_region
+            self.__subscan_rotation = device.subscan_rotation
+
+    @property
+    def device_name(self) -> str:
+        """Return the name of the device, as its control panel shows it."""
+        return self.__device.display_name
+
+    def restore(self) -> None:
+        """Set the state of the device again."""
+        device = self.__device
+        if device.is_playing and not self.__is_playing:
+            device.stop_playing(sync_timeout=3.0)
+        # the channels and the subscan change the current frame parameters, so they are restored before them. disabling
+        # subscan shows its graphic, so the restore enables or disables subscan only if that changes, and then sets the
+        # saved state, which may hide the graphic.
+        if isinstance(device, ScanBase.ScanHardwareSource):
+            device.subscan_region = self.__subscan_region
+            device.subscan_rotation = self.__subscan_rotation
+            is_subscan_enabled = self.__subscan_state == STEMController.SubscanState.ENABLED_VISIBLE
+            if device.subscan_enabled != is_subscan_enabled:
+                device.subscan_enabled = is_subscan_enabled
+            device.subscan_state = self.__subscan_state
+            for channel_index, is_channel_enabled in enumerate(self.__channel_enabled_list):
+                device.set_channel_enabled(channel_index, is_channel_enabled)
+        device.set_current_frame_parameters(self.__frame_parameters)
+        if self.__is_playing and not device.is_playing:
+            device.start_playing(sync_timeout=3.0)
+
+
+class AcquisitionTestRestorePoint:
+    """The state of the microscope, its cameras and scan devices, and the acquisition panel, saved so that restore sets it again.
+
+    The state of the microscope is the value of each control which the test changes. The state of a device or of the
+    acquisition panel is what its panel shows.
+    """
+
+    def __init__(self, ap: AcquisitionPanel.AcquisitionPanel, stem_controller: STEMController.STEMController, control_names: typing.Sequence[str]) -> None:
+        self.__ap = ap
+        self.__stem_controller = stem_controller
+        self.__panel_configuration = ap._get_configuration()
+        self.__control_values = dict[str, float]()
+        for control_name in control_names:
+            has_value, value = stem_controller.TryGetVal(control_name)
+            if has_value and value is not None:
+                self.__control_values[control_name] = value
+        hardware_sources = HardwareSource.HardwareSourceManager().hardware_sources
+        self.__device_restore_points = [DeviceRestorePoint(hardware_source) for hardware_source in hardware_sources if isinstance(hardware_source, (CameraBase.CameraHardwareSource, ScanBase.ScanHardwareSource))]
+
+    def restore(self) -> typing.Sequence[str]:
+        """Set the state of the microscope, its devices and the acquisition panel again.
+
+        Each control, device and the panel is restored even when restoring an earlier one fails. Returns a message for each
+        one which failed.
+        """
+        restore_steps = list[tuple[str, typing.Callable[[], None]]]()
+        for control_name, value in self.__control_values.items():
+            restore_steps.append((f"the control {control_name}", functools.partial(self.__restore_control, control_name, value)))
+        for device_restore_point in self.__device_restore_points:
+            restore_steps.append((f"the device {device_restore_point.device_name}", device_restore_point.restore))
+        restore_steps.append(("the acquisition panel", self.__restore_panel))
+        messages = list[str]()
+        for name, restore_step in restore_steps:
+            try:
+                restore_step()
+            except Exception as e:
+                traceback.print_exc()
+                messages.append(f"The script couldn't restore {name}: {e}")
+        return messages
+
+    def __restore_control(self, control_name: str, value: float) -> None:
+        if self.__stem_controller.TryGetVal(control_name) != (True, value):
+            self.__stem_controller.SetVal(control_name, value)
+
+    def __restore_panel(self) -> None:
+        self.__ap._restore_configuration(self.__panel_configuration)
+
+
+# return the names of the microscope controls which the procedure changes: the control of a series, and the energy offset
+# of a multiple series, each as the acquisition preferences name it. a series of a camera control or of the magnification
+# changes the frame parameters of a device, which the device's restore point keeps.
+def get_microscope_control_names(procedure_record: ProcedureRecord) -> typing.Sequence[str]:
+    control_ids = set[str]()
+    if isinstance(procedure_record, AcquireProcedureRecord):
+        if isinstance(procedure_record.iteration, SeriesIterationRecord):
+            control_ids.add(procedure_record.iteration.control_id)
+        elif isinstance(procedure_record.iteration, MultipleSeriesIterationRecord):
+            control_ids.add("energy_offset")
+    acquisition_preferences = AcquisitionPreferences.acquisition_preferences
+    control_customizations = acquisition_preferences.control_customizations if acquisition_preferences else list()
+    return [control_customization.device_control_id for control_customization in control_customizations
+            if control_customization.control_id in control_ids and control_customization.control_description and control_customization.control_description.device_id == "stem"]
+
+
 class AcquisitionProcedureTest(Observable.Observable):
     def __init__(self, test: TestRecord) -> None:
         super().__init__()
@@ -544,15 +661,27 @@ class AcquisitionProcedureTest(Observable.Observable):
 
             result: AcquisitionTestResult | None = None
             exception: Exception | None = None
+            restore_point: AcquisitionTestRestorePoint | None = None
+            cleanup_messages = list[str]()
 
             try:
+                restore_point = AcquisitionTestRestorePoint(ap, stem_controller, get_microscope_control_names(self.__test.procedure))
                 start_time = time.time()
                 result = await self.acquire(ap, stem_controller, logger)
                 self.elapsed_time = time.time() - start_time
             except Exception as e:
-                import traceback
                 traceback.print_exc()
                 exception = e
+            finally:
+                # the state is restored also when the test fails or is cancelled.
+                try:
+                    if result and delete_results:
+                        result.delete_display_items(window)
+                except Exception as e:
+                    traceback.print_exc()
+                    cleanup_messages.append(f"The script couldn't delete the results: {e}")
+                if restore_point:
+                    cleanup_messages.extend(restore_point.restore())
 
             logger.info(f"Finishing acquisition test: {self.title}")
 
@@ -561,6 +690,8 @@ class AcquisitionProcedureTest(Observable.Observable):
             if not result:
                 result_messages.append(AcquisitionTestResultMessage(False, f"Acquisition test failed: {exception}"))
                 self.state = AcquisitionTestState.FAILED
+
+            result_messages.extend(AcquisitionTestResultMessage(False, message) for message in cleanup_messages)
 
             self.tooltip.value = "\n".join(f"{acquisition_test_state_to_string(r.status)} {r.message}" for r in result_messages)
 
@@ -572,9 +703,6 @@ class AcquisitionProcedureTest(Observable.Observable):
                 self.state = AcquisitionTestState.FAILED
 
             self.result = result
-
-            if result and delete_results:
-                result.delete_display_items(window)
         finally:
             is_stopped_model.value = was_stopped
 
@@ -1102,7 +1230,6 @@ class AcquisitionTestDialog(Declarative.Handler):
                         if self.__cancel:
                             break
                     except Exception as e:
-                        import traceback
                         traceback.print_exc()
             finally:
                 self.is_stopped_model.value = True
