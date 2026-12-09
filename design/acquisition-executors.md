@@ -43,6 +43,8 @@ Its metadata is that of a camera sequence through a data stream: the camera's pr
 
 The data of a camera sequence has a leading axis of its frames, even for a single frame. Its `channel_footprints` give the shape of the whole sequence in `float32`, since the camera's data type is known only once it acquires.
 
+With a `camera_base.ScanLayout`, the executor of `camera_base.make_camera_scan_executor` acquires one frame of a scan, a camera frame at each pixel. The camera takes the flyback frames of each row before the row's pixels, and returns its frames flat or in rows, possibly only the rows which have arrived. Each update holds the camera's data as the camera returns it, with an `AcquisitionExecutor.SourceLayout` of the row length and the flyback frames, so the executor doesn't crop or copy it. The update's data slice selects the new pixels by row and column, and its destination slice adds the scan's frame axis. Its metadata describes the whole result: the scan's frame, rows and columns, and the camera's frame. The scan layout holds the scan's calibrations, so that the result has the same calibrations from a camera which returns its frames flat as from one which returns them in rows. An update is one rectangle of the pixels which have arrived: the rest of a row which an earlier update sent in part, or else the complete rows, or else the start of a row. So a row shows while the camera acquires it, and at most three advances send whatever the camera delivers at once. The executor counts its units in pixels, and its estimate counts the flyback frames. A camera which reports only whole rows sends nothing within a row, so the watchdog also allows two rows.
+
 ### Scans
 
 A scan through a data stream records a single frame, and acquires two or more in the scan's sequence mode. `scan_base.make_scan_executor` makes an executor of the scan's channels which does the same. `ScanFrameAcquisitionExecutor` records a single frame, and the record scans the frame once and stops. `ScanSequenceAcquisitionExecutor` acquires two or more frames in the scan's sequence mode, in which the scan's view scans the frames one after another, and the scan keeps each complete frame in its sequence buffer.
@@ -65,6 +67,8 @@ A failure reaches the orchestrator, which aborts every track. A track raises the
 
 ## The processing network
 
+`ChannelUpdate.get_new_data` returns the new data of an update, which for data with a source layout is the frames of the new pixels without the flyback frames. For a NumPy array it is a view. `ExitNode` gives its sink only the new data, so for a device whose data is `float32`, the sink's write into the result is the one copy between the device and storage. The size of the device's data doesn't affect the cost of an update.
+
 From `begin` until `finish`, a `DataItemAssembledDataSink` keeps its data item live, in a transaction, and with its data loaded, as the panel keeps the data item of an acquisition through a data stream from its creation until it releases the acquisition.
 
 ## The panel's executor backend
@@ -75,7 +79,7 @@ The camera component describes images, EELS spectra which the camera sums from i
 
 To start an acquisition, the backend:
 
-- builds a network with a `TransformNode`, which turns the leading axis of the frames into a sequence axis with an empty calibration, or removes it for a single frame, and gives the result the data type `float32`, followed by an `ExitNode` with a `DataItemAssembledDataSink`;
+- builds a network with a `TransformNode`, which turns the leading axis of the frames into a sequence axis with an empty calibration, or removes it for a single frame and keeps a camera scan's collection axes, and gives the result the data type `float32`, converting only the new data of a device of another data type, followed by an `ExitNode` with a `DataItemAssembledDataSink`;
 - stops a playing view of the camera or the scan, and restarts it once the acquisition ends;
 - creates the data items in a callback on the event loop, from the executor's footprints, so that they exist before the first frame and take the acquisition index which the controller begins after the backend returns;
 - starts the run, and polls its progress every 250 ms.
