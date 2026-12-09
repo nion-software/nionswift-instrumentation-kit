@@ -15,11 +15,13 @@ from nion.device_kit import InstrumentDevice
 from nion.device_kit import ScanDevice
 from nion.instrumentation import AcquisitionExecutor
 from nion.instrumentation import HardwareSource
+from nion.instrumentation import ProcessingNetwork
 from nion.instrumentation import camera_base
 from nion.instrumentation import scan_base
 from nion.instrumentation import stem_controller
 from nion.instrumentation.test import AcquisitionTestContext
 from nion.instrumentation.test import AcquisitionTestContextConfiguration
+from nion.swift.model import DataItem
 from nion.swift.test import TestContext
 from nion.utils import DateTime
 from nion.utils import Geometry
@@ -66,6 +68,56 @@ class ReadoutFailureConfiguration(AcquisitionTestContextConfiguration.Acquisitio
         self.eels_camera_device = CameraDevice.Camera(self.eels_camera_device_id, "eels", "EELS", ReadoutFailureCameraSimulator(("", "eV")), self.instrument)
 
 
+# a frame index camera which acquires a scan through its sequence methods, which return the frames flat.
+class ScanSequenceFrameIndexCamera(AcquisitionTestContextConfiguration.FrameIndexCamera):
+
+    @property
+    def is_scan_sequence_supported(self) -> bool:
+        return True
+
+
+# a frame index camera which returns only the rows of a scan which have arrived, the last of them in part, until the scan
+# is complete, as some cameras do through their synchronized methods.
+class ArrivedRowsFrameIndexCamera(AcquisitionTestContextConfiguration.FrameIndexCamera):
+
+    # runs on the thread which calls the camera's continue method.
+    def acquire_synchronized_continue(self, *, update_period: float = 1.0, **kwargs: typing.Any) -> camera_base.PartialData:
+        partial_data = super().acquire_synchronized_continue(update_period=update_period, **kwargs)
+        xdata = partial_data.xdata
+        valid_count = partial_data.valid_count or 0
+        if 0 < valid_count and not partial_data.is_complete:
+            # the data has the rows of the scan, flyback frames included.
+            row_count = -(-valid_count // xdata.data_shape[1])
+            xdata = DataAndMetadata.new_data_and_metadata(xdata._data_ex[:row_count], metadata=xdata.metadata, data_descriptor=xdata.data_descriptor)
+        return camera_base.PartialData(xdata, partial_data.is_complete, partial_data.is_canceled, None, partial_data.valid_count)
+
+
+# the test configuration, with a frame index camera of the camera class as its EELS camera.
+class FrameIndexConfiguration(AcquisitionTestContextConfiguration.AcquisitionTestContextConfiguration):
+
+    def __init__(self, camera_class: type[AcquisitionTestContextConfiguration.FrameIndexCamera]) -> None:
+        super().__init__()
+        self.eels_camera_device.close()
+        self.frame_index_camera = camera_class(self.eels_camera_device_id, self.instrument, camera_type="eels")
+        self.eels_camera_device = self.frame_index_camera
+
+
+# return the layout of a scan of 3 rows of 6 pixels, whose camera takes 2 flyback frames at the start of each row, as the
+# simulated scan does.
+def make_scan_layout() -> camera_base.ScanLayout:
+    calibrations = (Calibration.Calibration(-25.0, 100 / 6, "nm"), Calibration.Calibration(-50.0, 100 / 6, "nm"))
+    return camera_base.ScanLayout(Geometry.IntSize(3, 6), 2, calibrations)
+
+
+# return the index of the camera's frame at each pixel of a scan of the layout, counting from 0, as a frame index camera
+# takes them. the camera takes the flyback frames of each row before the row's pixels.
+def get_scan_frame_indexes(scan_layout: camera_base.ScanLayout) -> numpy.typing.NDArray[numpy.float32]:
+    row_length = scan_layout.shape.width + scan_layout.flyback_pixels
+    rows = numpy.arange(scan_layout.shape.height, dtype=numpy.float32)[:, numpy.newaxis]
+    columns = numpy.arange(scan_layout.shape.width, dtype=numpy.float32)
+    return typing.cast(numpy.typing.NDArray[numpy.float32], rows * row_length + scan_layout.flyback_pixels + columns)
+
+
 # return the result of the channel, of the data shape, assembled from the new data of each update at its destination,
 # with zeros where no update wrote.
 def assemble_result(updates: typing.Sequence[AcquisitionExecutor.AcquisitionUpdate], channel: AcquisitionExecutor.ExecutorChannel,
@@ -74,7 +126,7 @@ def assemble_result(updates: typing.Sequence[AcquisitionExecutor.AcquisitionUpda
     for update in updates:
         if channel_update := update.channel_updates.get(channel):
             dest_slice = channel_update.dest_slice if channel_update.dest_slice is not None else channel_update.data_slice
-            data[dest_slice] = channel_update.data[channel_update.data_slice]
+            data[dest_slice] = channel_update.get_new_data()
     return data
 
 
@@ -327,6 +379,168 @@ class TestAcquisitionExecutorClass(unittest.TestCase):
             data = assemble_data(run_to_completion(executor), channel)
             self.assertEqual((4, 1024), data.shape)
             self.assertEqual(data.shape, footprint.data_shape, "the footprint doesn't have the shape of the data")
+
+    def test_camera_scan_puts_each_frame_at_its_pixel(self) -> None:
+        # one camera returns the frames of a scan flat, and the other in the rows of the scan.
+        for camera_class in (ScanSequenceFrameIndexCamera, AcquisitionTestContextConfiguration.FrameIndexCamera):
+            with self.subTest(camera_class=camera_class.__name__):
+                with AcquisitionTestContext.test_context(FrameIndexConfiguration(camera_class), is_eels=True) as test_context:
+                    camera_hardware_source = test_context.camera_hardware_source
+                    camera_frame_parameters = camera_hardware_source.get_current_frame_parameters()
+                    camera_frame_parameters.binning = 1
+                    camera_frame_parameters.exposure_ms = 5
+                    scan_layout = make_scan_layout()
+                    executor = camera_base.make_camera_scan_executor(camera_hardware_source, camera_frame_parameters, scan_layout)
+                    channel = AcquisitionExecutor.ExecutorChannel(camera_hardware_source.hardware_source_id)
+                    updates = run_to_completion(executor)
+                    result = assemble_result(updates, channel, (1, 3, 6, 3, 11))
+                    frame_indexes = numpy.broadcast_to(get_scan_frame_indexes(scan_layout)[:, :, numpy.newaxis, numpy.newaxis], (3, 6, 3, 11))
+                    self.assertTrue(numpy.array_equal(frame_indexes, result[0]), f"the camera's frames aren't at their pixels: {result[0, :, :, 0, 0].tolist()}")
+                    data_metadata = updates[-1].channel_updates[channel].metadata
+                    self.assertEqual(DataAndMetadata.DataDescriptor(True, 2, 2), data_metadata.data_descriptor)
+                    calibrations = [Calibration.Calibration()] + list(scan_layout.calibrations) + list(camera_hardware_source.get_camera_calibrations(camera_frame_parameters))
+                    self.assertEqual(calibrations, list(data_metadata.dimensional_calibrations), "the result doesn't have the layout's and the camera's calibrations")
+                    intensity_calibration = camera_hardware_source.get_camera_intensity_calibration(camera_frame_parameters)
+                    self.assertEqual(intensity_calibration, data_metadata.intensity_calibration, "the result doesn't have the camera's intensity calibration")
+                    hardware_source_metadata = data_metadata.metadata.get("hardware_source", dict())
+                    self.assertEqual(0.005, hardware_source_metadata.get("exposure"), "the result doesn't have the camera's metadata")
+
+    def test_camera_scan_sends_a_partly_acquired_row(self) -> None:
+        configuration = FrameIndexConfiguration(AcquisitionTestContextConfiguration.FrameIndexCamera)
+        with AcquisitionTestContext.test_context(configuration, is_eels=True) as test_context:
+            camera_hardware_source = test_context.camera_hardware_source
+            # each camera update holds 2 frames and a row takes 8, so that an update ends within a row.
+            camera_hardware_source._update_period_for_testing = 0.0125
+            camera_frame_parameters = camera_hardware_source.get_current_frame_parameters()
+            camera_frame_parameters.binning = 1
+            camera_frame_parameters.exposure_ms = 5
+            # the camera pauses before its 13th frame, once it has reported the first row, and the flyback frames and 2
+            # pixels of the second.
+            frame_index_simulator = configuration.frame_index_camera.frame_index_simulator
+            frame_index_simulator.pause_frame_index = 12
+            scan_layout = make_scan_layout()
+            executor = camera_base.make_camera_scan_executor(camera_hardware_source, camera_frame_parameters, scan_layout)
+            channel = AcquisitionExecutor.ExecutorChannel(camera_hardware_source.hardware_source_id)
+            result = numpy.zeros((1, 3, 6, 3, 11), numpy.float32)
+
+            # write the new data of each update as it arrives, as the panel's sink does, since the camera goes on writing
+            # into the data of an earlier update.
+            def write_update(update: AcquisitionExecutor.AcquisitionUpdate) -> None:
+                channel_update = update.channel_updates[channel]
+                assert channel_update.dest_slice is not None
+                result[channel_update.dest_slice] = channel_update.get_new_data()
+
+            # the listener writes the updates until the test ends.
+            listener = executor.update_ready_event.listen(write_update)
+            frame_indexes = get_scan_frame_indexes(scan_layout)
+
+            # wait for the camera to pause, and check that the executor sends the pixels which have arrived.
+            def assert_sent_at_pause(pixel_count: int) -> None:
+                self.assertTrue(frame_index_simulator.paused_event.wait(10.0), "the camera didn't reach its pause")
+                deadline = time.monotonic() + 5.0
+                while executor.completed_count < pixel_count and time.monotonic() < deadline:
+                    executor.advance()
+                partial_frame_indexes = frame_indexes.copy()
+                partial_frame_indexes.reshape(-1)[pixel_count:] = 0
+                self.assertTrue(numpy.array_equal(partial_frame_indexes, result[0, :, :, 0, 0]), f"the pixels of the partly acquired row aren't in place: {result[0, :, :, 0, 0].tolist()}")
+
+            executor.prepare()
+            executor.start()
+            is_finished = False
+            try:
+                assert_sent_at_pause(8)
+                # the camera reports 2 more pixels of the second row, and then pauses before its 15th frame, in an update
+                # which holds the rest of the scan.
+                camera_hardware_source._update_period_for_testing = None
+                frame_index_simulator.pause_frame_index = 14
+                frame_index_simulator.paused_event.clear()
+                frame_index_simulator.resume_event.set()
+                assert_sent_at_pause(10)
+                frame_index_simulator.resume_event.set()
+                deadline = time.monotonic() + 10.0
+                while not executor.advance():
+                    self.assertLess(time.monotonic(), deadline, "the scan didn't finish")
+                executor.finish()
+                is_finished = True
+            finally:
+                frame_index_simulator.resume_event.set()
+                if not is_finished:
+                    executor.abort()
+            self.assertTrue(numpy.array_equal(frame_indexes, result[0, :, :, 0, 0]), f"the camera's frames aren't at their pixels: {result[0, :, :, 0, 0].tolist()}")
+
+    def test_camera_scan_shows_rows_as_they_arrive(self) -> None:
+        configuration = FrameIndexConfiguration(ArrivedRowsFrameIndexCamera)
+        with AcquisitionTestContext.test_context(configuration, is_eels=True) as test_context:
+            camera_hardware_source = test_context.camera_hardware_source
+            # each camera update holds 2 frames, so that the camera reports each frame before its pause.
+            camera_hardware_source._update_period_for_testing = 0.0125
+            camera_frame_parameters = camera_hardware_source.get_current_frame_parameters()
+            camera_frame_parameters.binning = 1
+            camera_frame_parameters.exposure_ms = 5
+            # the camera pauses before its 13th frame, once it has reported the first row, and the flyback frames and 2
+            # pixels of the second, so that it returns only the first two rows.
+            frame_index_simulator = configuration.frame_index_camera.frame_index_simulator
+            frame_index_simulator.pause_frame_index = 12
+            scan_layout = make_scan_layout()
+            executor = camera_base.make_camera_scan_executor(camera_hardware_source, camera_frame_parameters, scan_layout)
+            channel = AcquisitionExecutor.ExecutorChannel(camera_hardware_source.hardware_source_id)
+            footprint = executor.channel_footprints[channel]
+            document_model = test_context.document_model
+            data_item = DataItem.DataItem()
+            document_model.append_data_item(data_item)
+            data_item.reserve_data(data_shape=footprint.data_shape, data_dtype=numpy.dtype(numpy.float32), data_descriptor=footprint.data_descriptor)
+            sink = ProcessingNetwork.DataItemAssembledDataSink(document_model)
+            exit_node = ProcessingNetwork.ExitNode(sink)
+            # the listener writes each update into the data item as it arrives, as the panel's network does, until the test
+            # ends.
+            listener = executor.update_ready_event.listen(lambda update: exit_node.receive(channel, update.channel_updates[channel], update.is_frame_complete))
+            frame_indexes = get_scan_frame_indexes(scan_layout)
+            sink.begin(data_item)
+            executor.prepare()
+            executor.start()
+            is_finished = False
+            try:
+                self.assertTrue(frame_index_simulator.paused_event.wait(10.0), "the camera didn't reach its pause")
+                deadline = time.monotonic() + 5.0
+                while executor.completed_count < 8 and time.monotonic() < deadline:
+                    executor.advance()
+                document_model.perform_data_item_updates()
+                partial_frame_indexes = frame_indexes.copy()
+                partial_frame_indexes.reshape(-1)[8:] = 0
+                data = data_item.data
+                assert data is not None
+                self.assertTrue(numpy.array_equal(partial_frame_indexes, data[0, :, :, 0, 0]), f"the result doesn't show the rows which have arrived: {data[0, :, :, 0, 0].tolist()}")
+                frame_index_simulator.resume_event.set()
+                deadline = time.monotonic() + 10.0
+                while not executor.advance():
+                    self.assertLess(time.monotonic(), deadline, "the scan didn't finish")
+                executor.finish()
+                is_finished = True
+                document_model.perform_data_item_updates()
+            finally:
+                frame_index_simulator.resume_event.set()
+                if not is_finished:
+                    executor.abort()
+                # the document doesn't close while its data item is in a transaction.
+                sink.finish()
+            data = data_item.data
+            assert data is not None
+            self.assertTrue(numpy.array_equal(frame_indexes, data[0, :, :, 0, 0]), f"the camera's frames aren't at their pixels: {data[0, :, :, 0, 0].tolist()}")
+
+    def test_camera_scan_estimate_counts_flyback_frames(self) -> None:
+        with AcquisitionTestContext.test_context(FrameIndexConfiguration(AcquisitionTestContextConfiguration.FrameIndexCamera), is_eels=True) as test_context:
+            camera_hardware_source = test_context.camera_hardware_source
+            camera_frame_parameters = camera_hardware_source.get_current_frame_parameters()
+            camera_frame_parameters.binning = 1
+            camera_frame_parameters.exposure_ms = 5
+            executor = camera_base.make_camera_scan_executor(camera_hardware_source, camera_frame_parameters, make_scan_layout(), processing="sum_project")
+            # the camera takes 3 rows of 8 frames, 2 flyback frames and 6 pixels.
+            self.assertAlmostEqual(3 * 8 * 0.005, executor.estimated_duration)
+            channel = AcquisitionExecutor.ExecutorChannel(camera_hardware_source.hardware_source_id)
+            footprint = executor.channel_footprints[channel]
+            updates = run_to_completion(executor)
+            self.assertEqual(updates[-1].channel_updates[channel].metadata.data_shape, footprint.data_shape, "the footprint doesn't have the shape of the result")
+            self.assertEqual((1, 3, 6, 11), footprint.data_shape, "the footprint isn't that of the scan's spectra")
 
     def test_scan_sequence_puts_each_frame_at_its_index(self) -> None:
         with AcquisitionTestContext.test_context(ScanDataGeneratorConfiguration(PixelIndexScanDataGenerator())) as test_context:

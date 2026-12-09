@@ -138,7 +138,7 @@ class CameraSimulator:
 
 # a camera simulator whose frames are filled with their index, counting from 0, so that a test can tell where each frame
 # arrived. it sets paused_event and waits for resume_event before the frame at pause_frame_index, as a camera which waits
-# for a trigger does.
+# for a trigger does. it clears resume_event once it resumes, so that a test can pause it again at a later frame.
 class FrameIndexCameraSimulator(CameraSimulator):
 
     def __init__(self, dimensional_units: typing.Sequence[str], *, counts_per_electron: float | None) -> None:
@@ -153,6 +153,7 @@ class FrameIndexCameraSimulator(CameraSimulator):
         if self.__frame_index == self.pause_frame_index:
             self.paused_event.set()
             self.resume_event.wait(10.0)
+            self.resume_event.clear()
         data = numpy.full((readout_area.height // binning_shape.height, readout_area.width // binning_shape.width), self.__frame_index, numpy.float32)
         self.__frame_index += 1
         return DataAndMetadata.new_data_and_metadata(data)

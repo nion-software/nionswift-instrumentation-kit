@@ -2397,37 +2397,102 @@ class CameraDeviceSequenceStreamDelegate(CameraDeviceStreamInterface):
             self.__partial_data_info = typing.cast(typing.Any, None)
 
 
+@dataclasses.dataclass(frozen=True)
+class CameraSequence:
+    """A sequence of frames, which a camera takes one after another.
+
+    count: the number of frames.
+    """
+
+    count: int
+
+
+@dataclasses.dataclass(frozen=True)
+class ScanLayout:
+    """The pixels of a scan, at each of which a camera takes one frame.
+
+    shape: the rows and columns of the scan's pixels.
+    flyback_pixels: the number of frames which the camera takes at the start of each row, before the row's first pixel,
+    while the scan returns from the end of the previous row.
+    calibrations: the calibrations of the scan's rows and columns.
+    """
+
+    shape: Geometry.IntSize
+    flyback_pixels: int
+    # a calibration is mutable, so the layout holds copies in a tuple, which a later change to the caller's calibrations
+    # doesn't reach.
+    calibrations: tuple[Calibration.Calibration, Calibration.Calibration]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "calibrations", tuple(copy.deepcopy(calibration) for calibration in self.calibrations))
+
+
+# return the rows and columns of the pixels of a scan which the next update sends, and the number of pixels sent after it,
+# from the number sent before it and the number which have arrived, in rows of the width. the pixels are one rectangle:
+# the rest of a partly sent row, or else the complete rows which have arrived, or else the start of a row.
+def _get_next_scan_pixels(sent_count: int, valid_count: int, width: int) -> tuple[slice, slice, int]:
+    row, column = divmod(sent_count, width)
+    valid_row, valid_column = divmod(valid_count, width)
+    if column > 0 or valid_row == row:
+        end_column = width if valid_row > row else valid_column
+        return slice(row, row + 1), slice(column, end_column), row * width + end_column
+    return slice(row, valid_row), slice(0, width), valid_row * width
+
+
 class CameraAcquisitionExecutor(AcquisitionExecutor.AcquisitionExecutor):
-    """Acquires a sequence of frames through the camera's sequence methods.
+    """Acquires a sequence of frames, or a frame at each pixel of a scan, through the hardware source's sequence methods.
 
     The executor's frame parameters are the camera's current frame parameters while it runs, and it restores the
     camera's earlier frame parameters when it finishes or aborts. The metadata of each update holds the camera's
     properties and the instrument's properties, as the metadata of a camera sequence through a data stream does.
 
+    The collection is the frames which the executor acquires, as a camera sequence or a scan layout.
+
+    With a scan layout, the executor acquires one frame of a scan, which is a camera frame at each pixel of the layout.
+    Its result has a leading axis of the scan's frame, then the scan's rows and columns, with the layout's calibrations
+    on the scan's axes. Each update holds the camera's data as the camera delivers it, with its source layout, and its
+    data slice selects one rectangle of the pixels which have arrived. The executor counts its units in pixels.
+
     A thread of its own calls the camera's continue method, so that advance, which runs on the event loop, doesn't wait
     for the camera. The next advance raises an exception which a camera call raised on that thread.
     """
 
-    def __init__(self, camera_hardware_source: CameraHardwareSource, camera_frame_parameters: CameraFrameParameters, count: int) -> None:
+    def __init__(self, camera_hardware_source: CameraHardwareSource, camera_frame_parameters: CameraFrameParameters, collection: CameraSequence | ScanLayout) -> None:
         super().__init__()
         self.__camera_hardware_source = camera_hardware_source
         self.__camera_frame_parameters = copy.deepcopy(camera_frame_parameters)
-        self.__count = count
+        self.__collection = collection
         self.__channel = AcquisitionExecutor.ExecutorChannel(camera_hardware_source.hardware_source_id)
         self.__completed_count = 0
         self.__is_sequence_begun = False
+
+        # the shape of the collection of the camera's frames, and the number of units which the executor delivers. for a
+        # camera sequence, the collection holds its count of frames, and each frame is a unit. for a scan layout, the
+        # collection has a row of frames for each row of the scan, flyback frames first, and each pixel of the scan is a
+        # unit.
+        if isinstance(collection, ScanLayout):
+            self.__collection_shape: DataAndMetadata.ShapeType = (collection.shape.height, collection.shape.width + collection.flyback_pixels)
+            self.__expected_count = collection.shape.height * collection.shape.width
+            self.__source_layout: AcquisitionExecutor.SourceLayout | None = AcquisitionExecutor.SourceLayout(self.__collection_shape[1], collection.flyback_pixels)
+        else:
+            self.__collection_shape = (collection.count,)
+            self.__expected_count = collection.count
+            self.__source_layout = None
+        self.__frame_count = math.prod(self.__collection_shape)
 
         # the camera's current frame parameters, kept in prepare and restored in finish or abort, and the instrument's
         # properties, gathered in prepare.
         self.__original_camera_frame_parameters: CameraFrameParameters | None = None
         self.__instrument_metadata: dict[str, typing.Any] = dict()
 
-        # the polling thread and the state which it shares with the event loop thread. the lock protects the latest
-        # calibrated data, its valid count and whether it is complete, and an exception raised by a camera call.
+        # the polling thread and the state which it shares with the event loop thread. the lock protects the latest data
+        # and the metadata of the whole result, the number of valid units and whether the data is complete, and an
+        # exception raised by a camera call.
         self.__polling_thread: threading.Thread | None = None
         self.__polling_stop_event = threading.Event()
         self.__polling_lock = threading.Lock()
-        self.__xdata: DataAndMetadata.DataAndMetadata | None = None
+        self.__data: numpy.typing.NDArray[typing.Any] | None = None
+        self.__data_metadata: DataAndMetadata.DataMetadata | None = None
         self.__valid_count = 0
         self.__is_complete = False
         self.__polling_error: Exception | None = None
@@ -2447,7 +2512,7 @@ class CameraAcquisitionExecutor(AcquisitionExecutor.AcquisitionExecutor):
 
     @property
     def expected_count(self) -> int | None:
-        return self.__count
+        return self.__expected_count
 
     @property
     def completed_count(self) -> int:
@@ -2455,7 +2520,7 @@ class CameraAcquisitionExecutor(AcquisitionExecutor.AcquisitionExecutor):
 
     @property
     def estimated_duration(self) -> float | None:
-        return self.__camera_frame_parameters.exposure_ms / 1000.0 * self.__count
+        return self.__camera_frame_parameters.exposure_ms / 1000.0 * self.__frame_count
 
     @property
     def channel_footprints(self) -> typing.Mapping[AcquisitionExecutor.ExecutorChannel, DataAndMetadata.DataMetadata]:
@@ -2464,7 +2529,14 @@ class CameraAcquisitionExecutor(AcquisitionExecutor.AcquisitionExecutor):
         # for a camera which delivers a frame of one row as 1D data.
         frame_data_shape = self.__camera_hardware_source.get_frame_data_shape(self.__camera_frame_parameters)
         frame_shape = frame_data_shape[-1:] if self.__camera_frame_parameters.processing == "sum_project" else frame_data_shape
-        return {self.__channel: DataAndMetadata.DataMetadata(data_shape=(self.__count,) + frame_shape, data_dtype=numpy.float32)}
+        collection = self.__collection
+        # the data of a scan has a leading axis of the scan's frame, which DataMetadata doesn't infer from the shape, so the
+        # footprint gives its descriptor.
+        if isinstance(collection, ScanLayout):
+            data_shape = (1, collection.shape.height, collection.shape.width) + frame_shape
+            data_descriptor = DataAndMetadata.DataDescriptor(True, 2, len(frame_shape))
+            return {self.__channel: DataAndMetadata.DataMetadata(data_shape=data_shape, data_dtype=numpy.float32, data_descriptor=data_descriptor)}
+        return {self.__channel: DataAndMetadata.DataMetadata(data_shape=(collection.count,) + frame_shape, data_dtype=numpy.float32)}
 
     # runs on a worker thread.
     def _prepare(self) -> None:
@@ -2472,11 +2544,11 @@ class CameraAcquisitionExecutor(AcquisitionExecutor.AcquisitionExecutor):
         STEMController.update_instrument_properties(self.__instrument_metadata, instrument_controller, self.__camera_hardware_source.camera)
         self.__original_camera_frame_parameters = self.__camera_hardware_source.get_current_frame_parameters()
         self.__camera_hardware_source.set_current_frame_parameters(self.__camera_frame_parameters)
-        self.__camera_hardware_source.acquire_sequence_prepare(self.__count)
+        self.__camera_hardware_source.acquire_sequence_prepare(self.__frame_count, collection_shape=self.__collection_shape)
 
     # runs on a worker thread.
     def _start(self) -> None:
-        partial_data = self.__camera_hardware_source.acquire_sequence_begin(self.__camera_frame_parameters, self.__count)
+        partial_data = self.__camera_hardware_source.acquire_sequence_begin(self.__camera_frame_parameters, self.__frame_count, collection_shape=self.__collection_shape)
         self.__is_sequence_begun = True
         self.__store_partial_data(partial_data)
         # a daemon thread, so that a camera which never returns from continue doesn't keep the application from exiting.
@@ -2511,36 +2583,62 @@ class CameraAcquisitionExecutor(AcquisitionExecutor.AcquisitionExecutor):
         metadata["instrument"] = copy.deepcopy(self.__instrument_metadata)
         data_calibrations = self.__camera_hardware_source.get_camera_calibrations(self.__camera_frame_parameters)
         data_intensity_calibration = self.__camera_hardware_source.get_camera_intensity_calibration(self.__camera_frame_parameters)
-        xdata = crop_and_calibrate(uncropped_xdata, 0, None, data_calibrations, data_intensity_calibration, metadata)
-        with self.__polling_lock:
-            self.__xdata = xdata
-            self.__valid_count = valid_count
-            self.__is_complete = partial_data.is_complete
-
-    # runs on the event loop thread, and calls no camera method. the camera goes on writing later frames into the data
-    # of the stored result, so an update covers only the frames which the result reports as valid.
-    def _advance(self) -> bool:
-        with self.__polling_lock:
-            xdata = self.__xdata
-            valid_count = self.__valid_count
-            is_complete = self.__is_complete
-            polling_error = self.__polling_error
-        assert xdata is not None
-        if valid_count > self.__completed_count:
+        collection = self.__collection
+        if isinstance(collection, ScanLayout):
+            # the camera may return only the rows which have arrived, so the metadata has the shape of the whole scan.
+            data = uncropped_xdata.data
+            frame_shape = tuple(uncropped_xdata.datum_dimension_shape)
+            data_metadata = DataAndMetadata.DataMetadata(data_shape=(1, collection.shape.height, collection.shape.width) + frame_shape,
+                                                         data_dtype=uncropped_xdata.data_dtype, intensity_calibration=data_intensity_calibration,
+                                                         dimensional_calibrations=[Calibration.Calibration()] + list(collection.calibrations) + list(data_calibrations),
+                                                         metadata=metadata, data_descriptor=DataAndMetadata.DataDescriptor(True, 2, len(frame_shape)))
+            # the camera's valid count includes the flyback frames, and the executor counts the scan's pixels.
+            row_length = self.__collection_shape[1]
+            valid_count = valid_count // row_length * collection.shape.width + max(0, valid_count % row_length - collection.flyback_pixels)
+        else:
+            xdata = crop_and_calibrate(uncropped_xdata, 0, None, data_calibrations, data_intensity_calibration, metadata)
             data = xdata.data
-            assert data is not None
-            data_slice = (slice(self.__completed_count, valid_count),) + (slice(None),) * (data.ndim - 1)
             # the camera may return only the frames which have arrived, so the metadata has the shape of the whole sequence.
-            data_metadata = DataAndMetadata.DataMetadata(data_shape=(self.__count,) + xdata.data_shape[1:], data_dtype=xdata.data_dtype,
+            data_metadata = DataAndMetadata.DataMetadata(data_shape=(collection.count,) + xdata.data_shape[1:], data_dtype=xdata.data_dtype,
                                                          intensity_calibration=xdata.intensity_calibration, dimensional_calibrations=xdata.dimensional_calibrations,
                                                          metadata=xdata.metadata, timestamp=xdata.timestamp, data_descriptor=xdata.data_descriptor,
                                                          timezone=xdata.timezone, timezone_offset=xdata.timezone_offset)
-            channel_update = AcquisitionExecutor.ChannelUpdate(data, data_slice, None, data_metadata)
-            self._send_update(AcquisitionExecutor.AcquisitionUpdate({self.__channel: channel_update}, True))
-            self.__completed_count = valid_count
+        with self.__polling_lock:
+            self.__data = data
+            self.__data_metadata = data_metadata
+            self.__valid_count = valid_count
+            self.__is_complete = partial_data.is_complete
+
+    # runs on the event loop thread, and calls no camera method. the camera goes on writing later frames into the stored
+    # data, so an update covers only the valid units.
+    def _advance(self) -> bool:
+        with self.__polling_lock:
+            data = self.__data
+            data_metadata = self.__data_metadata
+            valid_count = self.__valid_count
+            is_complete = self.__is_complete
+            polling_error = self.__polling_error
+        assert data is not None
+        assert data_metadata is not None
+        if valid_count > self.__completed_count:
+            dest_slice: AcquisitionExecutor.SliceType | None
+            if isinstance(self.__collection, ScanLayout):
+                rows, columns, completed_count = _get_next_scan_pixels(self.__completed_count, valid_count, self.__collection.shape.width)
+                data_slice = (rows, columns) + (slice(None),) * data_metadata.datum_dimension_count
+                dest_slice = (slice(0, 1),) + data_slice
+                is_frame_complete = completed_count == self.__expected_count
+            else:
+                completed_count = valid_count
+                data_slice = (slice(self.__completed_count, valid_count),) + (slice(None),) * (data.ndim - 1)
+                dest_slice = None
+                is_frame_complete = True
+            channel_update = AcquisitionExecutor.ChannelUpdate(data, data_slice, dest_slice, data_metadata, self.__source_layout)
+            self._send_update(AcquisitionExecutor.AcquisitionUpdate({self.__channel: channel_update}, is_frame_complete))
+            self.__completed_count = completed_count
         if polling_error is not None:
             raise polling_error
-        return is_complete
+        # with a scan layout, an update may leave pixels which have arrived to the next update.
+        return is_complete and self.__completed_count == valid_count
 
     # runs on a worker thread.
     def _finish(self) -> None:
@@ -2587,7 +2685,18 @@ def make_camera_sequence_executor(camera_hardware_source: CameraHardwareSource, 
     """
     camera_frame_parameters = copy.deepcopy(camera_frame_parameters)
     camera_frame_parameters.processing = processing
-    return CameraAcquisitionExecutor(camera_hardware_source, camera_frame_parameters, count)
+    return CameraAcquisitionExecutor(camera_hardware_source, camera_frame_parameters, CameraSequence(count))
+
+
+def make_camera_scan_executor(camera_hardware_source: CameraHardwareSource, camera_frame_parameters: CameraFrameParameters,
+                              scan_layout: ScanLayout, *, processing: str | None = None) -> CameraAcquisitionExecutor:
+    """Return an executor which acquires a frame at each pixel of the scan layout with the frame parameters.
+
+    The processing replaces that of the frame parameters, as for make_camera_sequence_executor.
+    """
+    camera_frame_parameters = copy.deepcopy(camera_frame_parameters)
+    camera_frame_parameters.processing = processing
+    return CameraAcquisitionExecutor(camera_hardware_source, camera_frame_parameters, scan_layout)
 
 
 class CameraDataStream(Acquisition.DataStream):
