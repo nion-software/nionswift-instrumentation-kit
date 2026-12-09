@@ -3051,6 +3051,34 @@ def find_component(acquisition_configuration: AcquisitionConfiguration, componen
     raise RuntimeError(f"Component not found: {component_key} {component_id}")
 
 
+# restore the fields of the entity to the properties which its write_to_dict returned earlier. a field which already has
+# its earlier value isn't set. each item of an array which the properties hold is restored in place, since a handler may
+# hold the item; an item which they don't hold is removed, and an item which is missing is made from its properties at
+# its index. the restore doesn't change the order of the items which it keeps.
+def _restore_entity(entity: Schema.Entity, properties: typing.Mapping[str, typing.Any]) -> None:
+    current_properties = entity.write_to_dict()
+    for field_name in properties.keys() | current_properties.keys():
+        if field_name in ("type", "version", "uuid", "modified"):
+            continue
+        value = properties.get(field_name)
+        if isinstance(entity.get_field(field_name), Schema.ArrayField):
+            item_properties_list = typing.cast(typing.Sequence[typing.Mapping[str, typing.Any]], value or list())
+            item_uuids = {item_properties.get("uuid") for item_properties in item_properties_list}
+            for item in list(typing.cast(typing.Sequence[Schema.Entity], entity._get_array_items(field_name))):
+                if str(item.uuid) not in item_uuids:
+                    entity._remove_item(field_name, item)
+            items = {str(item.uuid): item for item in typing.cast(typing.Sequence[Schema.Entity], entity._get_array_items(field_name))}
+            for index, item_properties in enumerate(item_properties_list):
+                if existing_item := items.get(item_properties.get("uuid", str())):
+                    _restore_entity(existing_item, item_properties)
+                else:
+                    entity_type = Schema.get_entity_type(item_properties["type"])
+                    assert entity_type
+                    entity._insert_item(field_name, index, entity_type.create(None, item_properties))
+        elif value != current_properties.get(field_name):
+            setattr(entity, field_name, value)
+
+
 class _AcquireResult:
     """The result of an acquisition. This is used to pass data between the acquisition controller and the acquisition panel."""
 
@@ -3200,6 +3228,54 @@ class AcquisitionPanel(Panel.Panel):
         assert device_component_handler
         component_entity_ = find_component(acquisition_configuration, "acquisition_device_components", "acquisition_device_component_scan")
         return device_component_handler._get_scan_hardware_source_id_list()
+
+    def _get_configuration(self) -> typing.Mapping[str, typing.Any]:
+        """Return a copy of the configuration, which holds each setting the panel shows, except the backend checkbox."""
+        assert acquisition_configuration
+        return copy.deepcopy(acquisition_configuration.write_to_dict())
+
+    def _restore_configuration(self, properties: typing.Mapping[str, typing.Any]) -> None:
+        """Restore the configuration, and with it the settings which the panel shows, from a copy which _get_configuration returned."""
+        assert acquisition_configuration
+        # the combo boxes and the device choices read the configuration only when they are made, so the panel first makes
+        # each selection again through its handler, and then restores the configuration, which the selections change. a
+        # device choice shows the first device when the configuration holds no device or a device which isn't registered,
+        # as it does when it is made.
+        components = {component["type"]: component for components_key in ("acquisition_method_components", "acquisition_device_components") for component in properties.get(components_key, list())}
+        self._method_component_id = properties.get("acquisition_method_component_id", str())
+        series_handler = typing.cast(SeriesAcquisitionMethodComponentHandler | None, self._acquisition_controller._get_method_component_handler("series-acquire"))
+        assert series_handler
+        series_handler._control_combo_box_handler._set_item_by_id(components.get("acquisition_method_component_series_acquire", dict()).get("control_id", str()))
+        tableau_handler = typing.cast(TableauAcquisitionMethodComponentHandler | None, self._acquisition_controller._get_method_component_handler("tableau-acquire"))
+        assert tableau_handler
+        tableau_component = components.get("acquisition_method_component_tableau_acquire", dict())
+        tableau_handler._control_combo_box_handler._set_item_by_id(tableau_component.get("control_id", str()))
+        tableau_handler._axis_combo_box_handler._set_item_by_id(tableau_component.get("axis_id", str()))
+        scan_handler = typing.cast(ScanAcquisitionDeviceComponentHandler | None, self._acquisition_controller._get_device_component_handler("scan"))
+        assert scan_handler
+        synchronized_scan_handler = typing.cast(SynchronizedScanAcquisitionDeviceComponentHandler | None, self._acquisition_controller._get_device_component_handler("synchronized-scan"))
+        assert synchronized_scan_handler
+        camera_handler = typing.cast(CameraAcquisitionDeviceComponentHandler | None, self._acquisition_controller._get_device_component_handler("camera"))
+        assert camera_handler
+        scan_device_ids = scan_handler._get_scan_hardware_source_id_list()
+        camera_device_ids = camera_handler._get_camera_hardware_source_id_list()
+
+        def get_device_id(component: typing.Mapping[str, typing.Any], device_id_key: str, device_ids: typing.Sequence[str]) -> str:
+            device_id = component.get(device_id_key)
+            if isinstance(device_id, str) and device_id in device_ids:
+                return device_id
+            return device_ids[0] if device_ids else str()
+
+        scan_component = components.get("acquisition_device_component_scan", dict())
+        scan_handler._set_scan_hardware_source(get_device_id(scan_component, "scan_device_id", scan_device_ids))
+        synchronized_scan_component = components.get("acquisition_device_component_synchronized_scan", dict())
+        synchronized_scan_handler._set_scan_hardware_source(get_device_id(synchronized_scan_component, "scan_device_id", scan_device_ids), synchronized_scan_component.get("scan_width"))
+        synchronized_scan_handler._set_camera_hardware_source(get_device_id(synchronized_scan_component, "camera_device_id", camera_device_ids),
+                                                              synchronized_scan_component.get("camera_channel_id", str()), synchronized_scan_component.get("camera_exposure"))
+        camera_component = components.get("acquisition_device_component_camera", dict())
+        camera_handler._set_camera_hardware_source(get_device_id(camera_component, "camera_device_id", camera_device_ids), camera_component.get("camera_channel_id", str()),
+                                                   camera_component.get("camera_exposure"))
+        _restore_entity(acquisition_configuration, properties)
 
     async def _acquire(self) -> _AcquireResult:
         return await self._acquisition_controller._acquire()

@@ -232,6 +232,45 @@ def find_control_values(acquisition_configuration: AcquisitionPanel.AcquisitionC
     return next(control_values for control_values in method_component_entity._get_array_items(control_values_list_key) if control_values.control_id == control_id)
 
 
+# an acquisition panel, as the workspace makes it, with a configuration and preferences of its own, which replace the
+# global ones until the panel closes. the preferences offer defocus and the energy offset as 1D controls. a camera device
+# id gives the configuration the camera of an earlier session.
+@contextlib.contextmanager
+def acquisition_panel(document_controller: DocumentController.DocumentController, *, camera_device_id: str | None = None) -> typing.Iterator[AcquisitionPanel.AcquisitionPanel]:
+    old_acquisition_configuration = AcquisitionPanel.acquisition_configuration
+    old_acquisition_preferences = AcquisitionPreferences.acquisition_preferences
+    acquisition_configuration = AcquisitionPanel.AcquisitionConfiguration(ApplicationData.ApplicationData())
+    if camera_device_id:
+        camera_entity_type = Schema.get_entity_type("acquisition_device_component_camera")
+        assert camera_entity_type
+        camera_component = camera_entity_type.create()
+        camera_component.camera_device_id = camera_device_id
+        acquisition_configuration._append_item("acquisition_device_components", camera_component)
+    acquisition_preferences = AcquisitionPreferences.AcquisitionPreferences(ApplicationData.ApplicationData())
+    for control_id, device_control_id in (("defocus", "C10"), ("energy_offset", "EELS_MagneticShift_Offset")):
+        control_customization = AcquisitionPreferences.ControlCustomizationSchema.create(None, {"control_id": control_id, "device_control_id": device_control_id, "delay": 0.0})
+        acquisition_preferences._append_item("control_customizations", control_customization)
+    AcquisitionPanel.acquisition_configuration = acquisition_configuration
+    AcquisitionPreferences.acquisition_preferences = acquisition_preferences
+    try:
+        panel = AcquisitionPanel.AcquisitionPanel(document_controller, "acquisition-panel", dict())
+        with contextlib.closing(panel):
+            yield panel
+    finally:
+        AcquisitionPanel.acquisition_configuration = old_acquisition_configuration
+        AcquisitionPreferences.acquisition_preferences = old_acquisition_preferences
+        acquisition_configuration.close()
+
+
+# return the properties without the modification time of each entity, which a restore changes.
+def without_modification_times(properties: typing.Any) -> typing.Any:
+    if isinstance(properties, typing.Mapping):
+        return {key: without_modification_times(value) for key, value in properties.items() if key != "modified"}
+    if isinstance(properties, list):
+        return [without_modification_times(value) for value in properties]
+    return properties
+
+
 class TestCameraControlClass(unittest.TestCase):
 
     def setUp(self) -> None:
@@ -1279,3 +1318,39 @@ class TestCameraControlClass(unittest.TestCase):
                 # way misses the limit.
                 self.assertTrue(run_periodic_until(document_controller, acquire_task.done, 5.0), "the failure wasn't reported")
                 self.assertFalse(acquire_task.result().success)
+
+    def test_restored_configuration_shows_the_earlier_settings(self) -> None:
+        with self.__test_context(is_both_cameras=True) as test_context:
+            ronchigram_camera_id = test_context.camera_hardware_source.hardware_source_id
+            eels_camera_id = test_context.eels_hardware_source.hardware_source_id
+            with acquisition_panel(test_context.document_controller) as panel:
+                panel._activate_series_acquire("energy_offset", AcquisitionPanel.ControlValues(3, 1.0, 2.0))
+                panel._activate_camera_acquire(eels_camera_id, "eels_image", 0.01)
+                configuration = panel._get_configuration()
+                panel._activate_series_acquire("defocus", AcquisitionPanel.ControlValues(5, 0.0, 1e-9))
+                panel._activate_camera_acquire(ronchigram_camera_id, "ronchigram", 0.02)
+                panel._activate_multiple_acquire([AcquisitionPanel.MultipleAcquireEntry(5.0, 0.02, 3, True)])
+                panel._activate_scan_acquire(test_context.scan_hardware_source.hardware_source_id)
+                panel._restore_configuration(configuration)
+                acquisition_controller = panel._acquisition_controller
+                series_component = typing.cast(AcquisitionPanel.SeriesAcquisitionMethodComponentHandler, acquisition_controller._get_method_component_handler("series-acquire"))
+                camera_settings = typing.cast(AcquisitionPanel.CameraAcquisitionDeviceComponentHandler, acquisition_controller._get_device_component_handler("camera"))._camera_settings_model
+                self.assertEqual("series-acquire", panel._method_component_id, "the panel shows another method")
+                self.assertEqual("energy_offset", series_component._control_combo_box_handler.current_item.control_id, "the panel shows another series control")
+                self.assertEqual("camera", panel._device_component_id, "the panel shows another mode")
+                self.assertEqual(eels_camera_id, camera_settings.camera_hardware_source.hardware_source_id, "the panel shows another camera")
+                self.assertEqual("eels_image", camera_settings.channel_descriptions[camera_settings.channel_index].channel_id, "the panel shows another camera channel")
+                self.assertEqual(without_modification_times(configuration), without_modification_times(panel._get_configuration()), "the panel holds other settings")
+
+    def test_restore_replaces_a_missing_camera(self) -> None:
+        # a configuration from an earlier session may name a camera which isn't registered now, and the panel shows the
+        # first camera in its place.
+        with self.__test_context(is_both_cameras=True) as test_context:
+            with acquisition_panel(test_context.document_controller, camera_device_id="removed_camera") as panel:
+                camera_handler = typing.cast(AcquisitionPanel.CameraAcquisitionDeviceComponentHandler, panel._acquisition_controller._get_device_component_handler("camera"))
+                camera_ids = camera_handler._get_camera_hardware_source_id_list()
+                configuration = panel._get_configuration()
+                panel._activate_camera_acquire(camera_ids[-1], camera_handler._get_camera_hardware_source_channel_id_list(camera_ids[-1])[0], 0.01)
+                panel._restore_configuration(configuration)
+                camera_settings = camera_handler._camera_settings_model
+                self.assertEqual(camera_ids[0], camera_settings.camera_hardware_source.hardware_source_id, "the panel shows the camera of the test in place of the first camera")
