@@ -542,6 +542,19 @@ class TestAcquisitionExecutorClass(unittest.TestCase):
             self.assertEqual(updates[-1].channel_updates[channel].metadata.data_shape, footprint.data_shape, "the footprint doesn't have the shape of the result")
             self.assertEqual((1, 3, 6, 11), footprint.data_shape, "the footprint isn't that of the scan's spectra")
 
+    def test_camera_scan_timeout_allows_a_long_row(self) -> None:
+        with AcquisitionTestContext.test_context(is_eels=True) as test_context:
+            camera_hardware_source = test_context.camera_hardware_source
+            camera_frame_parameters = camera_hardware_source.get_current_frame_parameters()
+            camera_frame_parameters.exposure_ms = 250
+            # a row of 2 flyback frames and 512 pixels takes 128.5 s, and a camera which reports only whole rows sends no
+            # update within it.
+            scan_layout = camera_base.ScanLayout(Geometry.IntSize(4, 512), 2, (Calibration.Calibration(), Calibration.Calibration()))
+            executor = camera_base.make_camera_scan_executor(camera_hardware_source, camera_frame_parameters, scan_layout)
+            timeout = executor.timeout
+            assert timeout is not None
+            self.assertGreater(timeout, 514 * 0.25, "the executor times out within a row")
+
     def test_scan_sequence_puts_each_frame_at_its_index(self) -> None:
         with AcquisitionTestContext.test_context(ScanDataGeneratorConfiguration(PixelIndexScanDataGenerator())) as test_context:
             scan_hardware_source = test_context.scan_hardware_source
