@@ -130,6 +130,7 @@ class ComboBoxHandler(Declarative.Handler):
         super().__init__()
 
         self.__id_getter = id_getter
+        self.__selection_storage_model = selection_storage_model
 
         # create a filtered list model with the sort key and filter key.
         self.sorted_items = ListModel.FilteredListModel(container=container, items_key=items_key)
@@ -168,12 +169,16 @@ class ComboBoxHandler(Declarative.Handler):
 
         update_selected_item(self.item_list, self.selected_index_model, self.selected_item_value_stream, "value")
 
+        # a later change to the stored identifier, such as a restore of the configuration, selects its item.
+        self.__selection_storage_changed_listener = selection_storage_model.property_changed_event.listen(weak_partial(ComboBoxHandler.__handle_selection_storage_changed, self))
+
         # build the UI
         u = Declarative.DeclarativeUI()
         self.ui_view = u.create_combo_box(items_ref="@binding(item_list.value)",
                                           current_index="@binding(selected_index_model.value)")
 
     def close(self) -> None:
+        self.__selection_storage_changed_listener = typing.cast(typing.Any, None)
         self.__selected_component_index_listener.close()
         self.__selected_component_index_listener = typing.cast(typing.Any, None)
         self.selected_item_value_stream.remove_ref()
@@ -190,6 +195,14 @@ class ComboBoxHandler(Declarative.Handler):
     def current_item(self) -> typing.Any:
         index = self.selected_index_model.value or 0
         return self.sorted_items.items[index]
+
+    def __handle_selection_storage_changed(self, property_name: str) -> None:
+        if property_name == "value":
+            current_item = self.selected_item_value_stream.value
+            item_id = self.__selection_storage_model.value
+            # an identifier which doesn't correspond to an item, or an empty one, keeps the item which the combo box shows.
+            if item_id and (not current_item or self.__id_getter(current_item) != item_id):
+                self._set_item_by_id(item_id)
 
     def _set_item_by_id(self, item_id: str) -> None:
         # set the selected item by id.
@@ -943,7 +956,7 @@ class HardwareSourceChoiceModel(Observable.Observable):
 
         # the hardware source choice associates a device id with a hardware source and also facilitates a combo box.
         # it will not be presented in the UI unless multiple choices exist.
-        self.__hardware_source_choice = HardwareSourceChoice.HardwareSourceChoice(self.__hardware_source_choice_model, filter)
+        self.__hardware_source_choice = HardwareSourceChoice.HardwareSourceChoice(self.__hardware_source_choice_model, filter, follows_choice_model=True)
 
         # a model that indicates whether the hardware source choice should be presented in the UI.
         def is_enabled(x: typing.Optional[typing.List[typing.Optional[HardwareSource.HardwareSource]]]) -> bool:
@@ -1272,6 +1285,9 @@ class CameraSettingsModel(DeviceSettingsModel):
         # use weak_partial to avoid self reference and facilitate no-close.
         self.__exposure_changed_listener = self.__camera_config_exposure_model.property_changed_event.listen(weak_partial(CameraSettingsModel.__handle_exposure_changed, self))
 
+        # the channel index follows each change to the channel in the configuration, including one which its setter makes.
+        self.__channel_changed_listener = self.__camera_hardware_source_channel_model.property_changed_event.listen(weak_partial(CameraSettingsModel.__handle_channel_changed, self))
+
         self._finish_init()
 
         self.__handle_exposure_changed("value")
@@ -1281,6 +1297,10 @@ class CameraSettingsModel(DeviceSettingsModel):
         if property == "value":
             if self.hardware_source:
                 self._update_settings(self.hardware_source)
+
+    def __handle_channel_changed(self, property: str) -> None:
+        if property == "value":
+            self.notify_property_changed("channel_index")
 
     @property
     def camera_frame_parameters(self) -> typing.Optional[camera_base.CameraFrameParameters]:
@@ -1339,7 +1359,6 @@ class CameraSettingsModel(DeviceSettingsModel):
         channel_id = self.__channel_descriptions[value].channel_id if (value is not None and 0 <= value < len(self.__channel_descriptions)) else self.__channel_descriptions[0].channel_id
         if channel_id != self.__camera_hardware_source_channel_model.value:
             self.__camera_hardware_source_channel_model.value = channel_id
-            self.notify_property_changed("channel_index")
 
     def __update_channel_descriptions(self) -> None:
         # when the list of hardware sources changes or the selected hardware source changes, the list of available
@@ -1356,6 +1375,8 @@ class CameraSettingsModel(DeviceSettingsModel):
             self.__camera_hardware_source_channel_model.value = output.channel_id
         if channel_descriptions_changed:
             self.notify_property_changed("channel_descriptions")
+            # a combo box finds the channel index in the channel descriptions, so the index is notified after them.
+            self.notify_property_changed("channel_index")
 
     def get_byte_dimensions(self, camera_size: tuple[int, int]) -> tuple[int, ...]:
         item_size = numpy.dtype(numpy.float32).itemsize
@@ -3056,8 +3077,10 @@ def find_component(acquisition_configuration: AcquisitionConfiguration, componen
 # hold the item; an item which they don't hold is removed, and an item which is missing is made from its properties at
 # its index. the restore doesn't change the order of the items which it keeps.
 def _restore_entity(entity: Schema.Entity, properties: typing.Mapping[str, typing.Any]) -> None:
-    current_properties = entity.write_to_dict()
-    for field_name in properties.keys() | current_properties.keys():
+    # the fields are set in the order of the properties, and each is compared with its value when it is set, since a
+    # panel which shows the entity may change one field when another is set.
+    field_names = list(properties.keys()) + [field_name for field_name in entity.write_to_dict().keys() if field_name not in properties]
+    for field_name in field_names:
         if field_name in ("type", "version", "uuid", "modified"):
             continue
         value = properties.get(field_name)
@@ -3075,7 +3098,7 @@ def _restore_entity(entity: Schema.Entity, properties: typing.Mapping[str, typin
                     entity_type = Schema.get_entity_type(item_properties["type"])
                     assert entity_type
                     entity._insert_item(field_name, index, entity_type.create(None, item_properties))
-        elif value != current_properties.get(field_name):
+        elif value != entity.write_to_dict().get(field_name):
             setattr(entity, field_name, value)
 
 
@@ -3253,44 +3276,6 @@ class AcquisitionPanel(Panel.Panel):
     def _restore_configuration(self, properties: typing.Mapping[str, typing.Any]) -> None:
         """Restore the configuration, and with it the settings which the panel shows, from a copy which _get_configuration returned."""
         assert acquisition_configuration
-        # the combo boxes and the device choices read the configuration only when they are made, so the panel first makes
-        # each selection again through its handler, and then restores the configuration, which the selections change. a
-        # device choice shows the first device when the configuration holds no device or a device which isn't registered,
-        # as it does when it is made.
-        components = {component["type"]: component for components_key in ("acquisition_method_components", "acquisition_device_components") for component in properties.get(components_key, list())}
-        self._method_component_id = properties.get("acquisition_method_component_id", str())
-        series_handler = typing.cast(SeriesAcquisitionMethodComponentHandler | None, self._acquisition_controller._get_method_component_handler("series-acquire"))
-        assert series_handler
-        series_handler._control_combo_box_handler._set_item_by_id(components.get("acquisition_method_component_series_acquire", dict()).get("control_id", str()))
-        tableau_handler = typing.cast(TableauAcquisitionMethodComponentHandler | None, self._acquisition_controller._get_method_component_handler("tableau-acquire"))
-        assert tableau_handler
-        tableau_component = components.get("acquisition_method_component_tableau_acquire", dict())
-        tableau_handler._control_combo_box_handler._set_item_by_id(tableau_component.get("control_id", str()))
-        tableau_handler._axis_combo_box_handler._set_item_by_id(tableau_component.get("axis_id", str()))
-        scan_handler = typing.cast(ScanAcquisitionDeviceComponentHandler | None, self._acquisition_controller._get_device_component_handler("scan"))
-        assert scan_handler
-        synchronized_scan_handler = typing.cast(SynchronizedScanAcquisitionDeviceComponentHandler | None, self._acquisition_controller._get_device_component_handler("synchronized-scan"))
-        assert synchronized_scan_handler
-        camera_handler = typing.cast(CameraAcquisitionDeviceComponentHandler | None, self._acquisition_controller._get_device_component_handler("camera"))
-        assert camera_handler
-        scan_device_ids = scan_handler._get_scan_hardware_source_id_list()
-        camera_device_ids = camera_handler._get_camera_hardware_source_id_list()
-
-        def get_device_id(component: typing.Mapping[str, typing.Any], device_id_key: str, device_ids: typing.Sequence[str]) -> str:
-            device_id = component.get(device_id_key)
-            if isinstance(device_id, str) and device_id in device_ids:
-                return device_id
-            return device_ids[0] if device_ids else str()
-
-        scan_component = components.get("acquisition_device_component_scan", dict())
-        scan_handler._set_scan_hardware_source(get_device_id(scan_component, "scan_device_id", scan_device_ids))
-        synchronized_scan_component = components.get("acquisition_device_component_synchronized_scan", dict())
-        synchronized_scan_handler._set_scan_hardware_source(get_device_id(synchronized_scan_component, "scan_device_id", scan_device_ids), synchronized_scan_component.get("scan_width"))
-        synchronized_scan_handler._set_camera_hardware_source(get_device_id(synchronized_scan_component, "camera_device_id", camera_device_ids),
-                                                              synchronized_scan_component.get("camera_channel_id", str()), synchronized_scan_component.get("camera_exposure"))
-        camera_component = components.get("acquisition_device_component_camera", dict())
-        camera_handler._set_camera_hardware_source(get_device_id(camera_component, "camera_device_id", camera_device_ids), camera_component.get("camera_channel_id", str()),
-                                                   camera_component.get("camera_exposure"))
         _restore_entity(acquisition_configuration, properties)
 
     async def _acquire(self) -> _AcquireResult:
