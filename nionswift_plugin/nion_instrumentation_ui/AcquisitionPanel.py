@@ -3127,6 +3127,22 @@ class AcquisitionPanel(Panel.Panel):
         assert self._acquisition_controller
         self._acquisition_controller._device_component_id = value
 
+    @property
+    def _use_executor_backend(self) -> bool:
+        """Return whether the backend checkbox is checked, which chooses the executor backend while the feature shows it."""
+        assert self._acquisition_controller
+        return bool(self._acquisition_controller.use_executor_backend_model.value)
+
+    @_use_executor_backend.setter
+    def _use_executor_backend(self, value: bool) -> None:
+        assert self._acquisition_controller
+        self._acquisition_controller.use_executor_backend_model.value = value
+
+    def _get_unsupported_reason(self) -> str | None:
+        """Return the reason why the chosen backend doesn't run the selected acquisition, or None if it does."""
+        assert self._acquisition_controller
+        return self._acquisition_controller.unsupported_reason_model.value
+
     def _activate_basic_acquire(self) -> None:
         self._method_component_id = "basic-acquire"
 
