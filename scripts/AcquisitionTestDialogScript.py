@@ -36,6 +36,13 @@ class AcquisitionTestState(enum.Enum):
     SUCCEEDED = 2
     FAILED = 3
     NOT_AVAILABLE = 4
+    SKIPPED = 5
+
+
+class AcquisitionTestBackend(enum.Enum):
+    """The acquisition panel backend which runs each test that acquires through the panel."""
+    DATA_STREAM = "data-stream"
+    EXECUTORS = "executors"
 
 
 class AcquisitionTestResultMessage:
@@ -64,6 +71,13 @@ class AcquisitionTestResult:
 def make_not_available_result(message: str) -> AcquisitionTestResult:
     result = AcquisitionTestResult()
     result.messages.append(AcquisitionTestResultMessage(message=message, state=AcquisitionTestState.NOT_AVAILABLE))
+    return result
+
+
+# return the result of a test which the chosen backend doesn't run, with the message which says why.
+def make_skipped_result(message: str) -> AcquisitionTestResult:
+    result = AcquisitionTestResult()
+    result.messages.append(AcquisitionTestResultMessage(message=message, state=AcquisitionTestState.SKIPPED))
     return result
 
 
@@ -483,6 +497,8 @@ def acquisition_test_state_to_string(state: AcquisitionTestState | None) -> str:
         return "\N{WHITE HEAVY CHECK MARK}"
     elif state == AcquisitionTestState.FAILED:
         return "\N{CROSS MARK}"
+    elif state == AcquisitionTestState.SKIPPED:
+        return "\N{BLACK RIGHT-POINTING DOUBLE TRIANGLE WITH VERTICAL BAR}"
     else:
         return "\N{LARGE BLUE CIRCLE}"
 
@@ -538,14 +554,17 @@ class DeviceRestorePoint:
 class AcquisitionTestRestorePoint:
     """The state of the microscope, its cameras and scan devices, and the acquisition panel, saved so that restore sets it again.
 
-    The state of the microscope is the value of each control which the test changes. The state of a device or of the
-    acquisition panel is what its panel shows.
+    The state of the microscope is the value of each control which the test changes. The state of a device is what its
+    control panel shows. The state of the acquisition panel is what it shows, including the backend checkbox, and whether
+    the developer feature shows the checkbox.
     """
 
     def __init__(self, ap: AcquisitionPanel.AcquisitionPanel, stem_controller: STEMController.STEMController, control_names: typing.Sequence[str]) -> None:
         self.__ap = ap
         self.__stem_controller = stem_controller
         self.__panel_configuration = ap._get_configuration()
+        self.__use_executor_backend = ap._use_executor_backend
+        self.__is_backend_choice_enabled = AcquisitionPanel.backend_choice_feature.enabled
         self.__control_values = dict[str, float]()
         for control_name in control_names:
             has_value, value = stem_controller.TryGetVal(control_name)
@@ -566,6 +585,7 @@ class AcquisitionTestRestorePoint:
         for device_restore_point in self.__device_restore_points:
             restore_steps.append((f"the device {device_restore_point.device_name}", device_restore_point.restore))
         restore_steps.append(("the acquisition panel", self.__restore_panel))
+        restore_steps.append(("the backend checkbox of the acquisition panel", self.__restore_backend_checkbox))
         messages = list[str]()
         for name, restore_step in restore_steps:
             try:
@@ -582,6 +602,10 @@ class AcquisitionTestRestorePoint:
     def __restore_panel(self) -> None:
         self.__ap._restore_configuration(self.__panel_configuration)
 
+    def __restore_backend_checkbox(self) -> None:
+        self.__ap._use_executor_backend = self.__use_executor_backend
+        AcquisitionPanel.backend_choice_feature.enabled = self.__is_backend_choice_enabled
+
 
 # return the names of the microscope controls which the procedure changes: the control of a series, and the energy offset
 # of a multiple series, each as the acquisition preferences name it. a series of a camera control or of the magnification
@@ -597,6 +621,11 @@ def get_microscope_control_names(procedure_record: ProcedureRecord) -> typing.Se
     control_customizations = acquisition_preferences.control_customizations if acquisition_preferences else list()
     return [control_customization.device_control_id for control_customization in control_customizations
             if control_customization.control_id in control_ids and control_customization.control_description and control_customization.control_description.device_id == "stem"]
+
+
+# return the name of the backend, as a message about a skipped test gives it.
+def get_backend_name(backend: AcquisitionTestBackend) -> str:
+    return "data stream" if backend == AcquisitionTestBackend.DATA_STREAM else "executor"
 
 
 class AcquisitionProcedureTest(Observable.Observable):
@@ -642,7 +671,7 @@ class AcquisitionProcedureTest(Observable.Observable):
         self.notify_property_changed("result")
         self.notify_property_changed("has_result")
 
-    async def run_test_async(self, window: DocumentController.DocumentController, is_stopped_model: Model.ValueModel[bool], delete_results: bool) -> None:
+    async def run_test_async(self, window: DocumentController.DocumentController, is_stopped_model: Model.ValueModel[bool], delete_results: bool, backend: AcquisitionTestBackend) -> None:
         was_stopped = is_stopped_model.value
         is_stopped_model.value = False
         try:
@@ -667,7 +696,7 @@ class AcquisitionProcedureTest(Observable.Observable):
             try:
                 restore_point = AcquisitionTestRestorePoint(ap, stem_controller, get_microscope_control_names(self.__test.procedure))
                 start_time = time.time()
-                result = await self.acquire(ap, stem_controller, logger)
+                result = await self.acquire(ap, stem_controller, logger, backend)
                 self.elapsed_time = time.time() - start_time
             except Exception as e:
                 traceback.print_exc()
@@ -699,6 +728,8 @@ class AcquisitionProcedureTest(Observable.Observable):
                 self.state = AcquisitionTestState.SUCCEEDED
             elif any(r.status == AcquisitionTestState.NOT_AVAILABLE for r in result_messages):
                 self.state = AcquisitionTestState.NOT_AVAILABLE
+            elif all(r.status in (AcquisitionTestState.SUCCEEDED, AcquisitionTestState.SKIPPED) for r in result_messages):
+                self.state = AcquisitionTestState.SKIPPED
             else:
                 self.state = AcquisitionTestState.FAILED
 
@@ -706,10 +737,13 @@ class AcquisitionProcedureTest(Observable.Observable):
         finally:
             is_stopped_model.value = was_stopped
 
-    async def acquire(self, ap: AcquisitionPanel.AcquisitionPanel, stem_controller: STEMController.STEMController, logger: logging.Logger) -> AcquisitionTestResult:
+    async def acquire(self, ap: AcquisitionPanel.AcquisitionPanel, stem_controller: STEMController.STEMController, logger: logging.Logger, backend: AcquisitionTestBackend) -> AcquisitionTestResult:
         procedure = create_acquisition_procedure(self.__test.procedure, ap, stem_controller, logger)
         if preflight_result := procedure.preflight():
             return preflight_result
+        procedure.activate()
+        if unsupported_reason := procedure.choose_backend(backend):
+            return make_skipped_result(f"Skipped, since the {get_backend_name(backend)} backend doesn't run it: {unsupported_reason}")
         procedure_results = await procedure.run_procedure()
         expected_results = procedure.get_expected_results()
         result = check_results(procedure_results, logger, expected_results)
@@ -733,6 +767,17 @@ class AcquisitionProcedure:
     def makes_data_items(self) -> bool:
         """Return whether the procedure makes the data items of its results, rather than taking those of the views."""
         return True
+
+    def activate(self) -> None:
+        """Configure the devices and the acquisition panel for the procedure."""
+        raise NotImplementedError()
+
+    def choose_backend(self, backend: AcquisitionTestBackend) -> str | None:
+        """Choose the backend which runs the procedure, and return the reason why it doesn't run it, or None if it does.
+
+        A procedure which doesn't acquire through the acquisition panel doesn't use a backend.
+        """
+        return None
 
     async def run_procedure(self) -> AcquisitionPanel._AcquireResult:
         raise NotImplementedError()
@@ -882,8 +927,10 @@ class ViewAcquisitionProcedure(AcquisitionProcedure):
     def makes_data_items(self) -> bool:
         return False
 
-    async def run_procedure(self) -> AcquisitionPanel._AcquireResult:
+    def activate(self) -> None:
         self.detector.prepare()
+
+    async def run_procedure(self) -> AcquisitionPanel._AcquireResult:
         self.detector.device.start_playing(sync_timeout=3.0)
         start = time.time()
         while time.time() - start < 5.0:
@@ -1028,7 +1075,7 @@ class AcquireAcquisitionProcedure(AcquisitionProcedure):
             return make_not_available_result(f"Only a single camera-like detector is allowed.")
         return None
 
-    async def run_procedure(self) -> AcquisitionPanel._AcquireResult:
+    def activate(self) -> None:
         self.iteration.activate(self.ap)
         if len(self.detectors) == 1:
             detector = self.detectors[0]
@@ -1041,7 +1088,6 @@ class AcquireAcquisitionProcedure(AcquisitionProcedure):
                 self.ap._activate_camera_acquire(detector.device.hardware_source_id, hardware_source_channel_description_id, exposure)
             else:
                 self.ap._activate_scan_acquire(detector.device.hardware_source_id)
-            acquire_result = await self.ap._acquire()
         elif len(self.detectors) == 2:
             for detector in self.detectors:
                 detector.prepare()
@@ -1054,9 +1100,20 @@ class AcquireAcquisitionProcedure(AcquisitionProcedure):
             scan_hardware_source = typing.cast(ScanBase.ScanHardwareSource, scan_detector.device)
             scan_size = scan_hardware_source.get_current_frame_parameters().scan_size
             self.ap._activate_synchronized_acquire(scan_detector.device.hardware_source_id, scan_size.width, camera_detector.device.hardware_source_id, hardware_source_channel_description_id, exposure)
-            acquire_result = await self.ap._acquire()
         else:
             raise NotImplementedError()
+
+    def choose_backend(self, backend: AcquisitionTestBackend) -> str | None:
+        # the panel chooses the executor backend only while the feature is enabled and the checkbox is checked. the user's
+        # settings keep the feature, so the feature is enabled only for the executor backend.
+        use_executor_backend = backend == AcquisitionTestBackend.EXECUTORS
+        if use_executor_backend:
+            AcquisitionPanel.backend_choice_feature.enabled = True
+        self.ap._use_executor_backend = use_executor_backend
+        return self.ap._get_unsupported_reason()
+
+    async def run_procedure(self) -> AcquisitionPanel._AcquireResult:
+        acquire_result = await self.ap._acquire()
         # special hack until channel results are cleaned up. this is necessary because the acquisition panel current
         # uses a result key of the eels_camera_id instead of the eels_camera_id + processing.
         for detector in self.detectors:
@@ -1120,11 +1177,12 @@ def parse_expected_result_channel(channel_record: ChannelRecord, device: Hardwar
 
 
 class AcquisitionTestHandler(Declarative.Handler):
-    def __init__(self, acquisition_test: AcquisitionProcedureTest, window: DocumentController.DocumentController, is_stopped_model: Model.ValueModel[bool]) -> None:
+    def __init__(self, acquisition_test: AcquisitionProcedureTest, window: DocumentController.DocumentController, is_stopped_model: Model.ValueModel[bool], backend_model: Model.ValueModel[str]) -> None:
         super().__init__()
         self.acquisition_test = acquisition_test
         self.window = window
         self.is_stopped_model = is_stopped_model
+        self.backend_model = backend_model
         self.elapsed_time_converter = Converter.PhysicalValueToStringConverter("s", 1, "{:.1f}")
         u = Declarative.DeclarativeUI()
         self.ui_view = u.create_row(
@@ -1150,7 +1208,8 @@ class AcquisitionTestHandler(Declarative.Handler):
         )
 
     def handle_run_clicked(self, widget: Declarative.UIWidget) -> None:
-        self.window.event_loop.create_task(self.acquisition_test.run_test_async(self.window, self.is_stopped_model, False))
+        backend = AcquisitionTestBackend(self.backend_model.value)
+        self.window.event_loop.create_task(self.acquisition_test.run_test_async(self.window, self.is_stopped_model, False, backend))
 
     def handle_delete_clicked(self, widget: Declarative.UIWidget) -> None:
         result = self.acquisition_test.result
@@ -1169,6 +1228,9 @@ class AcquisitionTestDialog(Declarative.Handler):
 
         self.is_run_all_model = Model.PropertyModel[bool](False)
         self.__cancel = False
+
+        # the backend which runs the tests which acquire through the acquisition panel, as the value of its enum.
+        self.backend_model = Model.PropertyModel[str](AcquisitionTestBackend.DATA_STREAM.value)
 
         def is_enabled(b: typing.Optional[bool]) -> str:
             return "Run All" if not b else "Cancel"
@@ -1192,6 +1254,12 @@ class AcquisitionTestDialog(Declarative.Handler):
         ui_view = u.create_column(
             u.create_scroll_area(u.create_column(items="acquisition_tests", item_component_id="acquisition_test", margin_vertical=4), min_width=480, min_height=400),
             u.create_row(
+                u.create_label(text="Backend"),
+                u.create_radio_button(text="Data Stream", value=AcquisitionTestBackend.DATA_STREAM.value, group_value="@binding(backend_model.value)", enabled="@binding(is_stopped_model.value)"),
+                u.create_radio_button(text="Executors", value=AcquisitionTestBackend.EXECUTORS.value, group_value="@binding(backend_model.value)", enabled="@binding(is_stopped_model.value)"),
+                u.create_stretch(),
+                spacing=8, margin_horizontal=8, margin_top=8),
+            u.create_row(
                 u.create_stretch(),
                 u.create_push_button(text="Reset", enabled="@binding(is_stopped_model.value)", on_clicked="handle_reset_clicked", style="minimal"),
                 u.create_push_button(text="@binding(run_all_button_text_model.value)", enabled="@binding(run_all_enabled_model.value)", on_clicked="handle_run_all_clicked", style="minimal"),
@@ -1202,7 +1270,7 @@ class AcquisitionTestDialog(Declarative.Handler):
 
     def create_handler(self, component_id: str, container: typing.Any = None, item: typing.Any = None, **kwargs: typing.Any) -> typing.Optional[Declarative.HandlerLike]:
         if component_id == "acquisition_test":
-            return AcquisitionTestHandler(typing.cast(AcquisitionProcedureTest, item), self.window, self.is_stopped_model)
+            return AcquisitionTestHandler(typing.cast(AcquisitionProcedureTest, item), self.window, self.is_stopped_model, self.backend_model)
         return None
 
     def handle_reset_clicked(self, widget: Declarative.UIWidget) -> None:
@@ -1219,6 +1287,8 @@ class AcquisitionTestDialog(Declarative.Handler):
         for acquisition_test in self.acquisition_tests:
             acquisition_test.state = AcquisitionTestState.NOT_STARTED
 
+        backend = AcquisitionTestBackend(self.backend_model.value)
+
         async def run_all() -> None:
             self.__cancel = False
             self.is_run_all_model.value = True
@@ -1226,7 +1296,7 @@ class AcquisitionTestDialog(Declarative.Handler):
             try:
                 for acquisition_test in self.acquisition_tests:
                     try:
-                        await acquisition_test.run_test_async(self.window, self.is_stopped_model, True)
+                        await acquisition_test.run_test_async(self.window, self.is_stopped_model, True, backend)
                         if self.__cancel:
                             break
                     except Exception as e:
