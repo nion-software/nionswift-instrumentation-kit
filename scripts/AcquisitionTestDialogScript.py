@@ -45,15 +45,15 @@ class AcquisitionTestResult:
         self.result: AcquisitionPanel._AcquireResult | None = None
 
     def delete_display_items(self, window: DocumentController.DocumentController) -> None:
-        ar = self.result
-        assert ar
-        data_item_map = ar.data_item_map
-        for channel in data_item_map.keys():
-            data_item = data_item_map[channel]
-            if data_item:
-                display_item = window.document_model.get_display_item_for_data_item(data_item)
-                if display_item:
-                    window.delete_display_items([display_item])
+        # a test which didn't acquire, such as one whose device isn't available, has no display items.
+        if ar := self.result:
+            data_item_map = ar.data_item_map
+            for channel in data_item_map.keys():
+                data_item = data_item_map[channel]
+                if data_item:
+                    display_item = window.document_model.get_display_item_for_data_item(data_item)
+                    if display_item:
+                        window.delete_display_items([display_item])
 
 
 def make_not_available_result(message: str) -> AcquisitionTestResult:
