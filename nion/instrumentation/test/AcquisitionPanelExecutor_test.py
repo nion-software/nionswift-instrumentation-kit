@@ -472,6 +472,28 @@ def find_control_values(acquisition_configuration: AcquisitionPanel.AcquisitionC
     return next(control_values for control_values in method_component_entity._get_array_items(control_values_list_key) if control_values.control_id == control_id)
 
 
+# an acquisition panel, as the workspace makes it, with a configuration and preferences of its own, which replace the
+# global ones until the panel closes. the preferences offer defocus as a 1D control.
+@contextlib.contextmanager
+def acquisition_panel(document_controller: DocumentController.DocumentController) -> typing.Iterator[AcquisitionPanel.AcquisitionPanel]:
+    old_acquisition_configuration = AcquisitionPanel.acquisition_configuration
+    old_acquisition_preferences = AcquisitionPreferences.acquisition_preferences
+    acquisition_configuration = AcquisitionPanel.AcquisitionConfiguration(ApplicationData.ApplicationData())
+    acquisition_preferences = AcquisitionPreferences.AcquisitionPreferences(ApplicationData.ApplicationData())
+    control_customization = AcquisitionPreferences.ControlCustomizationSchema.create(None, {"control_id": "defocus", "device_control_id": "C10", "delay": 0.0})
+    acquisition_preferences._append_item("control_customizations", control_customization)
+    AcquisitionPanel.acquisition_configuration = acquisition_configuration
+    AcquisitionPreferences.acquisition_preferences = acquisition_preferences
+    try:
+        panel = AcquisitionPanel.AcquisitionPanel(document_controller, "acquisition-panel", dict())
+        with contextlib.closing(panel):
+            yield panel
+    finally:
+        AcquisitionPanel.acquisition_configuration = old_acquisition_configuration
+        AcquisitionPreferences.acquisition_preferences = old_acquisition_preferences
+        acquisition_configuration.close()
+
+
 class TestAcquisitionPanelExecutorClass(unittest.TestCase):
 
     def setUp(self) -> None:
@@ -1287,3 +1309,24 @@ class TestAcquisitionPanelExecutorClass(unittest.TestCase):
                 sequence_snapshot = scan_snapshot(ScanScenario("sequence-acquire", scan_area=scan_area), is_executor_backend=True)
                 sequence_calibrations = typing.cast(list[Calibration.Calibration], sequence_snapshot["data item Sequence HAADF 1 dimensional calibrations"])
                 self.assertEqual(sequence_calibrations[1:], snapshot["data item Acquire HAADF 1 dimensional calibrations"])
+
+    def test_panel_reports_why_the_checked_backend_refuses(self) -> None:
+        test_context, _ = self.__frame_index_test_context()
+        with test_context, backend_choice_feature_enabled():
+            with acquisition_panel(test_context.document_controller) as panel:
+                panel._activate_camera_acquire(test_context.camera_hardware_source.hardware_source_id, "ronchigram", 0.005)
+                panel._activate_series_acquire("defocus", AcquisitionPanel.ControlValues(3, 0.0, 1e-9))
+                panel._use_executor_backend = True
+                self.assertTrue(panel._get_unsupported_reason(), "the script runs a series with the executor backend")
+                panel._activate_sequence_acquire(4)
+                self.assertIsNone(panel._get_unsupported_reason(), "the script skips a camera sequence with the executor backend")
+                panel._activate_series_acquire("defocus", AcquisitionPanel.ControlValues(3, 0.0, 1e-9))
+                panel._use_executor_backend = False
+                self.assertIsNone(panel._get_unsupported_reason(), "the script skips a series with the data stream backend")
+
+    def test_panel_reads_the_checkbox(self) -> None:
+        test_context, _ = self.__frame_index_test_context()
+        with test_context, backend_choice_feature_enabled():
+            with acquisition_panel(test_context.document_controller) as panel:
+                panel._acquisition_controller.use_executor_backend_model.value = True
+                self.assertTrue(panel._use_executor_backend, "the script doesn't see the checked box, so it can't restore it")
