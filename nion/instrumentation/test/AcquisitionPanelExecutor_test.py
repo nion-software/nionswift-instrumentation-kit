@@ -110,6 +110,20 @@ class ProcessingRecordingFrameIndexCamera(AcquisitionTestContextConfiguration.Fr
         return super().acquire_sequence_begin(camera_frame_parameters, count, **kwargs)
 
 
+# a frame index camera whose sequence continue returns only the frames which have arrived, until the sequence is
+# complete, as a released driver does.
+class ArrivedFramesFrameIndexCamera(AcquisitionTestContextConfiguration.FrameIndexCamera):
+
+    # runs on the thread which calls the camera's continue method.
+    def acquire_sequence_continue(self, *, update_period: float = 1.0, **kwargs: typing.Any) -> camera_base.PartialData:
+        partial_data = super().acquire_sequence_continue(update_period=update_period, **kwargs)
+        xdata = partial_data.xdata
+        valid_count = partial_data.valid_count or 0
+        if 0 < valid_count and not partial_data.is_complete:
+            xdata = DataAndMetadata.new_data_and_metadata(xdata._data_ex[:valid_count], metadata=xdata.metadata, data_descriptor=xdata.data_descriptor)
+        return camera_base.PartialData(xdata, partial_data.is_complete, partial_data.is_canceled, None, partial_data.valid_count)
+
+
 # a camera simulator whose frame holds the index of each pixel of its binned readout area, plus 1000 times the index of
 # the frame, counting from 0, if it counts its frames. a camera whose view plays before a sequence doesn't count them, so
 # that its sequence doesn't depend on how many frames the view showed.
@@ -657,6 +671,35 @@ class TestAcquisitionPanelExecutorClass(unittest.TestCase):
                 finally:
                     simulator.resume_event.set()
                     run_periodic_until(document_controller, lambda: not acquisition_controller.is_acquiring_model.value)
+
+    def test_camera_sequence_shows_frames_from_a_partial_buffer(self) -> None:
+        test_context, camera = self.__frame_index_test_context(camera_class=ArrivedFramesFrameIndexCamera)
+        with test_context, backend_choice_feature_enabled():
+            document_controller = test_context.document_controller
+            simulator = camera.frame_index_simulator
+            # the camera delivers each frame separately, and pauses before the third of four frames, while its data
+            # holds only the first two.
+            test_context.camera_hardware_source._update_period_for_testing = 0.001
+            simulator.pause_frame_index = 2
+            with contextlib.closing(make_camera_sequence_controller(document_controller, test_context.camera_hardware_source, "ronchigram", is_executor_backend=True)) as acquisition_controller:
+                acquisition_controller.handle_button(typing.cast(typing.Any, None))
+                try:
+                    self.assertTrue(run_periodic_until(document_controller, simulator.paused_event.is_set, 10.0), "the camera didn't reach its pause")
+                    data_item = test_context.document_model.data_items[0]
+
+                    # the first frame holds 0, as an empty result does, so the test waits for the second frame.
+                    def is_second_frame_shown() -> bool:
+                        data = data_item.data
+                        return data is not None and bool(numpy.all(data[1] == 1))
+
+                    self.assertTrue(run_periodic_until(document_controller, is_second_frame_shown, 5.0), "the result doesn't show the frames which have arrived")
+                finally:
+                    simulator.resume_event.set()
+                    run_periodic_until(document_controller, lambda: not acquisition_controller.is_acquiring_model.value)
+            xdata = data_item.xdata
+            assert xdata
+            expected_data = numpy.broadcast_to(numpy.arange(4)[:, numpy.newaxis, numpy.newaxis], (4, 3, 11))
+            self.assertTrue(numpy.array_equal(expected_data, xdata._data_ex), "a frame of the sequence is wrong or missing")
 
     def test_acquire_for_test_dialog_returns_data_item(self) -> None:
         # the result's channel is the camera's for an EELS spectrum too, and the test dialog script depends on that.

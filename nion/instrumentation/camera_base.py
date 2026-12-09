@@ -2530,7 +2530,12 @@ class CameraAcquisitionExecutor(AcquisitionExecutor.AcquisitionExecutor):
             data = xdata.data
             assert data is not None
             data_slice = (slice(self.__completed_count, valid_count),) + (slice(None),) * (data.ndim - 1)
-            channel_update = AcquisitionExecutor.ChannelUpdate(data, data_slice, None, xdata.data_metadata)
+            # the camera may return only the frames which have arrived, so the metadata has the shape of the whole sequence.
+            data_metadata = DataAndMetadata.DataMetadata(data_shape=(self.__count,) + xdata.data_shape[1:], data_dtype=xdata.data_dtype,
+                                                         intensity_calibration=xdata.intensity_calibration, dimensional_calibrations=xdata.dimensional_calibrations,
+                                                         metadata=xdata.metadata, timestamp=xdata.timestamp, data_descriptor=xdata.data_descriptor,
+                                                         timezone=xdata.timezone, timezone_offset=xdata.timezone_offset)
+            channel_update = AcquisitionExecutor.ChannelUpdate(data, data_slice, None, data_metadata)
             self._send_update(AcquisitionExecutor.AcquisitionUpdate({self.__channel: channel_update}, True))
             self.__completed_count = valid_count
         if polling_error is not None:
