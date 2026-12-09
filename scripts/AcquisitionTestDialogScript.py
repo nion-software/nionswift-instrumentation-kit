@@ -710,6 +710,9 @@ def get_detector(detector_record: DetectorRecord, stem_controller: STEMControlle
                 frame_parameters_d["subscan_fractional_center"] = scan.subscan_fractional_center
             if scan and scan.subscan_fractional_size:
                 frame_parameters_d["subscan_fractional_size"] = scan.subscan_fractional_size
+            # a scan with an external clock doesn't give a pixel time, but a playing scan view needs one, so the frame
+            # parameters keep the device's.
+            frame_parameters_d["pixel_time_us"] = device.get_current_frame_parameters().pixel_time_us
             if scan and scan.clock and scan.clock.pixel_time_us:
                 frame_parameters_d["pixel_time_us"] = scan.clock.pixel_time_us
             scan_frame_parameters = typing.cast(ScanBase.ScanFrameParameters, device.get_frame_parameters_from_dict(frame_parameters_d))
