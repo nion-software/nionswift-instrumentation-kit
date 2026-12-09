@@ -1354,3 +1354,22 @@ class TestCameraControlClass(unittest.TestCase):
                 panel._restore_configuration(configuration)
                 camera_settings = camera_handler._camera_settings_model
                 self.assertEqual(camera_ids[0], camera_settings.camera_hardware_source.hardware_source_id, "the panel shows the camera of the test in place of the first camera")
+                acquisition_configuration = AcquisitionPanel.acquisition_configuration
+                assert acquisition_configuration
+                camera_component = AcquisitionPanel.find_component(acquisition_configuration, "acquisition_device_components", "acquisition_device_component_camera")
+                self.assertEqual("removed_camera", camera_component.camera_device_id, "the restore forgets the camera of the earlier session")
+
+    def test_panel_shows_a_change_to_its_configuration(self) -> None:
+        # a script, such as the acquisition test dialog, may change the configuration while the panel shows it.
+        with self.__test_context(is_both_cameras=True) as test_context:
+            with acquisition_panel(test_context.document_controller) as panel:
+                configuration = AcquisitionPanel.acquisition_configuration
+                assert configuration
+                camera_handler = typing.cast(AcquisitionPanel.CameraAcquisitionDeviceComponentHandler, panel._acquisition_controller._get_device_component_handler("camera"))
+                # the panel shows the first camera when it is made, so the change sets the last.
+                camera_id = camera_handler._get_camera_hardware_source_id_list()[-1]
+                camera_component = AcquisitionPanel.find_component(configuration, "acquisition_device_components", "acquisition_device_component_camera")
+                configuration.acquisition_method_component_id = "sequence-acquire"
+                camera_component.camera_device_id = camera_id
+                self.assertEqual("sequence-acquire", panel._method_component_id, "the panel shows another method")
+                self.assertEqual(camera_id, camera_handler._camera_settings_model.camera_hardware_source.hardware_source_id, "the panel shows another camera")

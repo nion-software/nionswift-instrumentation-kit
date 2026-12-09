@@ -24,9 +24,10 @@ class PersistentStorageInterface(typing.Protocol):
 class HardwareSourceChoice:
     def __init__(self, choice_model: Model.PropertyModel[str],
                  filter: typing.Optional[typing.Callable[[HardwareSource.HardwareSource], bool]] = None,
-                 *, allow_none: bool = False) -> None:
+                 *, allow_none: bool = False, follows_choice_model: bool = False) -> None:
         self.__choice_model = choice_model
         self.__allow_none = allow_none
+        self.__is_selecting_from_choice_model = False
         self.hardware_sources_model = Model.PropertyModel[typing.List[typing.Optional[HardwareSource.HardwareSource]]](list())
         self.hardware_source_index_model = Model.PropertyModel[int](0)
         self.hardware_source_changed_event = Event.Event()
@@ -47,6 +48,12 @@ class HardwareSourceChoice:
         self.hardware_source_changed_event.fire(self.hardware_source)
 
         self.__property_changed_event_listener = self.hardware_source_index_model.property_changed_event.listen(weak_partial(HardwareSourceChoice.__update_current_hardware_source, self))
+
+        # a choice which follows its choice model selects the hardware source which corresponds to each change of the
+        # model's id, such as a restore of a configuration.
+        self.__choice_model_changed_event_listener: Event.EventListener | None = None
+        if follows_choice_model:
+            self.__choice_model_changed_event_listener = choice_model.property_changed_event.listen(weak_partial(HardwareSourceChoice.__handle_choice_model_changed, self))
 
     @property
     def hardware_source_count(self) -> int:
@@ -97,10 +104,26 @@ class HardwareSourceChoice:
     def __update_current_hardware_source(self, key: str) -> None:
         if key == "value":
             hardware_source = self.hardware_source
-            # keep the saved choice while there are no hardware sources.
-            if self.hardware_sources:
+            # keep the saved choice while there are no hardware sources, and while the choice model selects the hardware source.
+            if self.hardware_sources and not self.__is_selecting_from_choice_model:
                 self.__choice_model.value = hardware_source.hardware_source_id if hardware_source else None
             self.hardware_source_changed_event.fire(hardware_source)
+
+    def __handle_choice_model_changed(self, key: str) -> None:
+        if key == "value":
+            hardware_source_id = self.__choice_model.value
+            hardware_sources = self.hardware_sources
+            current_hardware_source = self.hardware_source
+            if not hardware_sources or (current_hardware_source and current_hardware_source.hardware_source_id == hardware_source_id):
+                return
+            # as when the choice is made, an id which doesn't correspond to a registered hardware source selects the first
+            # one, and the choice model keeps the id.
+            new_index = next((index for index, hardware_source in enumerate(hardware_sources) if hardware_source and hardware_source.hardware_source_id == hardware_source_id), 0)
+            self.__is_selecting_from_choice_model = True
+            try:
+                self.hardware_source_index_model.value = new_index
+            finally:
+                self.__is_selecting_from_choice_model = False
 
 
 class HardwareSourceChoiceStream(Stream.AbstractStream[HardwareSource.HardwareSource]):
