@@ -1011,6 +1011,22 @@ class TestAcquisitionExecutorClass(unittest.TestCase):
                         self.assertEqual(list(scan_metadata.dimensional_calibrations[1:]), list(camera_metadata.dimensional_calibrations[1:3]),
                                          "the camera's result doesn't have the calibrations of the scan's frame")
 
+    def test_synchronized_camera_result_has_scan_metadata(self) -> None:
+        with AcquisitionTestContext.test_context(SynchronizedConfiguration(), is_eels=True) as test_context:
+            scan_hardware_source = test_context.scan_hardware_source
+            camera_hardware_source = test_context.camera_hardware_source
+            executor = make_synchronized_executor(scan_hardware_source, camera_hardware_source)
+            updates = run_to_completion(executor)
+            camera_channel = AcquisitionExecutor.ExecutorChannel(camera_hardware_source.hardware_source_id)
+            scan_channel = AcquisitionExecutor.ExecutorChannel(scan_hardware_source.hardware_source_id)
+            camera_metadata = [update.channel_updates[camera_channel].metadata.metadata for update in updates if camera_channel in update.channel_updates][-1]
+            scan_metadata = [update.channel_updates[scan_channel].metadata.metadata for update in updates if scan_channel in update.channel_updates][-1]
+            self.assertEqual(scan_metadata["scan"]["scan_id"], camera_metadata["scan"]["scan_id"], "the camera's result names another scan")
+            # the scan waits at each pixel for the camera, at a pixel time which the scan device sets.
+            self.assertEqual(scan_metadata["scan"]["scan_device_parameters"]["pixel_time_us"], camera_metadata["scan"]["scan_device_parameters"]["pixel_time_us"],
+                             "the camera's result doesn't have the pixel time of the scan")
+            self.assertEqual(scan_metadata["instrument"], camera_metadata["instrument"], "the camera's result doesn't have the instrument's metadata of the scan")
+
     def test_synchronized_scan_sends_one_update_per_advance(self) -> None:
         with AcquisitionTestContext.test_context(SynchronizedConfiguration(), is_eels=True) as test_context:
             scan_hardware_source = test_context.scan_hardware_source

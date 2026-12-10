@@ -2645,6 +2645,11 @@ class _ScanAcquisitionExecutor(AcquisitionExecutor.AcquisitionExecutor):
         return self.__timeout
 
     @property
+    def scan_id(self) -> uuid.UUID:
+        """Return the id of the scan, which the metadata of the executor's data records."""
+        return self._scan_id
+
+    @property
     def frame_parameters(self) -> ScanFrameParameters:
         """Return a copy of the frame parameters which the executor scans, with their size limited as for a scan through a data stream.
 
@@ -3134,11 +3139,14 @@ def _get_frame_calibrations(scan_frame_parameters: ScanFrameParameters) -> tuple
 
 
 # return the executor of a camera which takes a frame at each pixel of a frame of the scan frame parameters, with the
-# flyback pixels at the start of each row.
+# flyback pixels at the start of each row, and the metadata, if given.
 def _make_synchronized_camera_executor(camera_hardware_source: camera_base.CameraHardwareSource, camera_frame_parameters: camera_base.CameraFrameParameters,
-                                       processing: str | None, scan_frame_parameters: ScanFrameParameters, flyback_pixels: int) -> camera_base.CameraAcquisitionExecutor:
+                                       processing: str | None, scan_frame_parameters: ScanFrameParameters, flyback_pixels: int, *,
+                                       instrument_metadata: typing.Mapping[str, typing.Any] | None = None,
+                                       scan_metadata: typing.Mapping[str, typing.Any] | None = None) -> camera_base.CameraAcquisitionExecutor:
     scan_layout = camera_base.ScanLayout(scan_frame_parameters.scan_size, flyback_pixels, _get_frame_calibrations(scan_frame_parameters))
-    return camera_base.make_camera_scan_executor(camera_hardware_source, camera_frame_parameters, scan_layout, processing=processing)
+    return camera_base.make_camera_scan_executor(camera_hardware_source, camera_frame_parameters, scan_layout, processing=processing,
+                                                 instrument_metadata=instrument_metadata, scan_metadata=scan_metadata)
 
 
 class _CameraClockSynchronizedExecutor(SynchronizedAcquisitionExecutor.SynchronizedAcquisitionExecutor):
@@ -3147,6 +3155,10 @@ class _CameraClockSynchronizedExecutor(SynchronizedAcquisitionExecutor.Synchroni
     The scan prepares before the camera's executor is built, so that the camera's scan layout takes the flyback of the
     frame parameters which the scan device prepares. Until then, a camera executor with the flyback of the scan's
     estimate gives the estimate and the footprints.
+
+    The camera's result has the scan's metadata and the instrument's, as the camera's result of a synchronized scan through
+    a data stream does, except that the scan's metadata has the pixel time of the prepared frame parameters, as the scan's
+    results do.
 
     Prepare puts the instrument in its synchronized state with the camera, and fires the scan's acquisition state changed
     event, before the scan and the camera prepare, and finish and abort undo both after the scan and the camera, as a
@@ -3158,12 +3170,13 @@ class _CameraClockSynchronizedExecutor(SynchronizedAcquisitionExecutor.Synchroni
     fail the scan.
     """
 
-    def __init__(self, scan_hardware_source: ScanHardwareSource, scan_executor: ScanFrameAcquisitionExecutor,
+    def __init__(self, scan_hardware_source: ScanHardwareSource, scan_frame_parameters: ScanFrameParameters, scan_executor: ScanFrameAcquisitionExecutor,
                  camera_hardware_source: camera_base.CameraHardwareSource, camera_frame_parameters: camera_base.CameraFrameParameters,
                  processing: str | None, scan_data_wait: float | None) -> None:
         camera_executor = _make_synchronized_camera_executor(camera_hardware_source, camera_frame_parameters, processing, scan_executor.frame_parameters, scan_executor.estimated_flyback_pixels)
         super().__init__((scan_executor,), camera_executor)
         self.__scan_hardware_source = scan_hardware_source
+        self.__scan_frame_parameters = copy.deepcopy(scan_frame_parameters)
         self.__scan_executor = scan_executor
         self.__camera_hardware_source = camera_hardware_source
         self.__camera_frame_parameters = copy.deepcopy(camera_frame_parameters)
@@ -3186,8 +3199,18 @@ class _CameraClockSynchronizedExecutor(SynchronizedAcquisitionExecutor.Synchroni
         self.__scan_data_listener = scan_executor.update_ready_event.listen(self.__handle_scan_update)
 
     def _build_clock(self) -> AcquisitionExecutor.AcquisitionExecutor:
+        scan_hardware_source = self.__scan_hardware_source
         scan_executor = self.__scan_executor
-        return _make_synchronized_camera_executor(self.__camera_hardware_source, self.__camera_frame_parameters, self.__processing, scan_executor.frame_parameters, scan_executor.flyback_pixels)
+        prepared_frame_parameters = scan_executor.frame_parameters
+        # the scan's metadata describes the frame parameters as given, with the pixel time which the scan device prepares.
+        metadata_frame_parameters = copy.deepcopy(self.__scan_frame_parameters)
+        metadata_frame_parameters.pixel_time_us = prepared_frame_parameters.pixel_time_us
+        scan_metadata = dict[str, typing.Any]()
+        update_scan_metadata(scan_metadata, scan_hardware_source.hardware_source_id, scan_hardware_source.display_name, metadata_frame_parameters, scan_executor.scan_id, dict())
+        instrument_metadata = dict[str, typing.Any]()
+        STEMController.update_instrument_properties(instrument_metadata, scan_hardware_source.stem_controller, scan_hardware_source.scan_device)
+        return _make_synchronized_camera_executor(self.__camera_hardware_source, self.__camera_frame_parameters, self.__processing, prepared_frame_parameters, scan_executor.flyback_pixels,
+                                                  instrument_metadata=instrument_metadata, scan_metadata=scan_metadata)
 
     # runs on a worker thread.
     def _prepare(self) -> None:
@@ -3252,7 +3275,7 @@ def make_camera_clock_synchronized_executor(scan_hardware_source: ScanHardwareSo
     The scan follows the camera's clock, and waits at each pixel, flyback included, for a frame of the camera. The scan
     acquires the channels with the scan frame parameters, as for make_scan_executor, and the camera acquires with the
     camera frame parameters and the processing, as for make_camera_scan_executor. The camera's result has the calibrations
-    which the scan gives the frames of a sequence.
+    which the scan gives the frames of a sequence, and the scan's metadata and the instrument's.
 
     Advance raises AcquisitionError when no data of the scan arrives for the scan data wait, if given, or otherwise for
     the wait of a synchronized scan through a data stream: the scan's partial timeout, or 20 s if that is longer.
@@ -3263,7 +3286,7 @@ def make_camera_clock_synchronized_executor(scan_hardware_source: ScanHardwareSo
         raise ValueError("A synchronized scan needs a channel of the scan, since the scan doesn't scan without a channel enabled.")
     camera_clock = CameraClock(camera_hardware_source.hardware_source_id, camera_frame_parameters.exposure_ms)
     scan_executor = ScanFrameAcquisitionExecutor(scan_hardware_source, scan_frame_parameters, channel_indexes, camera_clock=camera_clock)
-    return _CameraClockSynchronizedExecutor(scan_hardware_source, scan_executor, camera_hardware_source, camera_frame_parameters, processing, scan_data_wait)
+    return _CameraClockSynchronizedExecutor(scan_hardware_source, scan_frame_parameters, scan_executor, camera_hardware_source, camera_frame_parameters, processing, scan_data_wait)
 
 
 class ScanFrameSequenceDataStream(Acquisition.DataStream):
