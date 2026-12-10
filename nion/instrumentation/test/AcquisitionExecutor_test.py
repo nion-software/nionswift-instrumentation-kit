@@ -888,6 +888,37 @@ class TestAcquisitionExecutorClass(unittest.TestCase):
             self.assertGreater(timeout, line_time, "the watchdog would fail a scan which waits for a slow camera")
             self.assertGreater(executor._abort_wait, line_time, "an abort would give up on the scan before it ends its line")
 
+    def test_scan_frame_with_a_camera_clock_restores_record_parameters(self) -> None:
+        for is_aborted in (False, True):
+            with self.subTest(is_aborted=is_aborted):
+                with AcquisitionTestContext.test_context(is_eels=True) as test_context:
+                    scan_hardware_source = test_context.scan_hardware_source
+                    camera_hardware_source = test_context.camera_hardware_source
+                    camera_frame_parameters = camera_hardware_source.get_current_frame_parameters()
+                    camera_frame_parameters.exposure_ms = 2
+                    record_frame_parameters = scan_hardware_source.get_record_frame_parameters()
+                    scan_frame_parameters = make_scan_frame_parameters(scan_hardware_source, Geometry.IntSize(3, 6), 10.0)
+                    camera_clock = scan_base.CameraClock(camera_hardware_source.hardware_source_id, camera_frame_parameters.exposure_ms)
+                    scan_executor = scan_base.ScanFrameAcquisitionExecutor(scan_hardware_source, scan_frame_parameters, (0,), camera_clock=camera_clock)
+                    scan_executor.prepare()
+                    scan_executor.start()
+                    if is_aborted:
+                        scan_executor.abort()
+                    else:
+                        camera_executor = camera_base.make_camera_sequence_executor(camera_hardware_source, camera_frame_parameters, 3 * (6 + scan_executor.flyback_pixels), processing="sum_project")
+                        camera_executor.prepare()
+                        camera_executor.start()
+                        try:
+                            self.assertTrue(advance_until_finished((scan_executor, camera_executor), 10.0), "the scan didn't follow its camera to the end of its frame")
+                            scan_executor.finish()
+                            camera_executor.finish()
+                        except BaseException:
+                            scan_executor.abort()
+                            camera_executor.abort()
+                            raise
+                    self.assertEqual(record_frame_parameters.as_dict(), scan_hardware_source.get_record_frame_parameters().as_dict(),
+                                     "the scan kept the record frame parameters of a scan which followed a camera")
+
 
 if __name__ == "__main__":
     unittest.main()

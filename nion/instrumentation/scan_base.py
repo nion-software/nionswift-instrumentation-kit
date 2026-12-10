@@ -2912,7 +2912,8 @@ class ScanFrameAcquisitionExecutor(_ScanAcquisitionExecutor):
     The abort wait, if given, replaces the time which the executor waits for the scan to stop.
 
     With a camera clock, prepare has the scan device prepare the frame parameters for the camera, and the scan then waits
-    at each pixel, flyback included, for a frame of the camera, which the caller acquires.
+    at each pixel, flyback included, for a frame of the camera, which the caller acquires. Finish and abort restore the
+    scan's record frame parameters, which the record replaces, as a synchronized scan through a data stream does.
     """
 
     def __init__(self, scan_hardware_source: ScanHardwareSource, scan_frame_parameters: ScanFrameParameters, channel_indexes: typing.Sequence[int], *, abort_wait: float | None = None,
@@ -2949,6 +2950,10 @@ class ScanFrameAcquisitionExecutor(_ScanAcquisitionExecutor):
         self.__received_rows = {channel: 0 for channel in self._channels.values()}
         self.__frame_data_metadata = dict[AcquisitionExecutor.ExecutorChannel, DataAndMetadata.DataMetadata]()
 
+        # the scan's record frame parameters before a scan which follows a camera's clock, which prepare keeps, and which
+        # finish and abort restore.
+        self.__record_frame_parameters: HardwareSource.FrameParameters | None = None
+
     @property
     def completed_count(self) -> int:
         return min(self.__sent_rows.values(), default=0) * self._scan_size.width
@@ -2969,6 +2974,8 @@ class ScanFrameAcquisitionExecutor(_ScanAcquisitionExecutor):
         if not self._channels:
             return
         self._check_enabled_channels()
+        if self._camera_clock:
+            self.__record_frame_parameters = self._scan_hardware_source.get_record_frame_parameters()
         # a record suspends a playing view and resumes it afterwards, and a single frame through a data stream stops the
         # view instead.
         self._scan_hardware_source.abort_playing(sync_timeout=self._abort_wait)
@@ -3053,23 +3060,34 @@ class ScanFrameAcquisitionExecutor(_ScanAcquisitionExecutor):
     def _finish(self) -> None:
         self.__data_channel_listener = None
         self.__record_task = None
+        self.__restore_record_frame_parameters()
 
     # runs on a worker thread.
     def _abort(self) -> None:
         self.__data_channel_listener = None
         record_task = self.__record_task
         self.__record_task = None
-        if record_task is not None:
-            self._scan_hardware_source.abort_recording()
-            # the record's thread ends once the scan stops. a released record joins its thread without a bound, and the
-            # executor may be released on the event loop thread, so a record whose thread outlives the wait goes to a
-            # daemon thread, which releases it once its thread has ended.
-            deadline = time.monotonic() + self._abort_wait
-            while not record_task.is_finished and time.monotonic() < deadline:
-                time.sleep(0.01)
-            if not record_task.is_finished:
-                logging.debug(f"{self._scan_hardware_source.hardware_source_id}: the scan's record didn't end within {self._abort_wait:.1f} s of the abort.")
-                threading.Thread(target=_release_record_when_finished, args=(record_task,), name="scan record release", daemon=True).start()
+        try:
+            if record_task is not None:
+                self._scan_hardware_source.abort_recording()
+                # the record's thread ends once the scan stops. a released record joins its thread without a bound, and the
+                # executor may be released on the event loop thread, so a record whose thread outlives the wait goes to a
+                # daemon thread, which releases it once its thread has ended.
+                deadline = time.monotonic() + self._abort_wait
+                while not record_task.is_finished and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                if not record_task.is_finished:
+                    logging.debug(f"{self._scan_hardware_source.hardware_source_id}: the scan's record didn't end within {self._abort_wait:.1f} s of the abort.")
+                    threading.Thread(target=_release_record_when_finished, args=(record_task,), name="scan record release", daemon=True).start()
+        finally:
+            # the record frame parameters are restored even when the scan's cancel fails, so that the scan's Record
+            # doesn't wait for the camera.
+            self.__restore_record_frame_parameters()
+
+    # restore the record frame parameters which prepare kept. runs on a worker thread.
+    def __restore_record_frame_parameters(self) -> None:
+        if self.__record_frame_parameters is not None:
+            self._scan_hardware_source.set_record_frame_parameters(self.__record_frame_parameters)
 
 
 def make_scan_executor(scan_hardware_source: ScanHardwareSource, scan_frame_parameters: ScanFrameParameters, count: int,
