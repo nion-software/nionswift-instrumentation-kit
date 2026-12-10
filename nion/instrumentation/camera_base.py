@@ -2444,20 +2444,24 @@ class CameraAcquisitionExecutor(AcquisitionExecutor.AcquisitionExecutor):
 
     The executor's frame parameters are the camera's current frame parameters while it runs, and it restores the
     camera's earlier frame parameters when it finishes or aborts. The metadata of each update holds the camera's
-    properties and the instrument's properties, as the metadata of a camera sequence through a data stream does.
+    properties and the instrument's properties, as the metadata of a camera sequence through a data stream does. The
+    instrument metadata, if given, replaces the instrument's properties which prepare gathers.
 
     The collection is the frames which the executor acquires, as a camera sequence or a scan layout.
 
     With a scan layout, the executor acquires one frame of a scan, which is a camera frame at each pixel of the layout.
     Its result has a leading axis of the scan's frame, then the scan's rows and columns, with the layout's calibrations
     on the scan's axes. Each update holds the camera's data as the camera delivers it, with its source layout, and its
-    data slice selects one rectangle of the pixels which have arrived. The executor counts its units in pixels.
+    data slice selects one rectangle of the pixels which have arrived. The executor counts its units in pixels. The scan
+    metadata, if given, becomes the metadata's scan group, with the number of rows which have arrived as its valid rows,
+    as in the camera's metadata of a synchronized scan through a data stream.
 
     A thread of its own calls the camera's continue method, so that advance, which runs on the event loop, doesn't wait
     for the camera. The next advance raises an exception which a camera call raised on that thread.
     """
 
-    def __init__(self, camera_hardware_source: CameraHardwareSource, camera_frame_parameters: CameraFrameParameters, collection: CameraSequence | ScanLayout) -> None:
+    def __init__(self, camera_hardware_source: CameraHardwareSource, camera_frame_parameters: CameraFrameParameters, collection: CameraSequence | ScanLayout, *,
+                 instrument_metadata: typing.Mapping[str, typing.Any] | None = None, scan_metadata: typing.Mapping[str, typing.Any] | None = None) -> None:
         super().__init__()
         self.__camera_hardware_source = camera_hardware_source
         self.__camera_frame_parameters = copy.deepcopy(camera_frame_parameters)
@@ -2480,10 +2484,11 @@ class CameraAcquisitionExecutor(AcquisitionExecutor.AcquisitionExecutor):
             self.__source_layout = None
         self.__frame_count = math.prod(self.__collection_shape)
 
-        # the camera's current frame parameters, kept in prepare and restored in finish or abort, and the instrument's
-        # properties, gathered in prepare.
+        # the camera's current frame parameters, kept in prepare and restored in finish or abort, the instrument's
+        # properties, which prepare gathers unless they are given, and the scan's metadata, if given.
         self.__original_camera_frame_parameters: CameraFrameParameters | None = None
-        self.__instrument_metadata: dict[str, typing.Any] = dict()
+        self.__instrument_metadata = copy.deepcopy(dict(instrument_metadata)) if instrument_metadata is not None else None
+        self.__scan_metadata = copy.deepcopy(dict(scan_metadata)) if scan_metadata is not None else None
 
         # the polling thread and the state which it shares with the event loop thread. the lock protects the latest data
         # and the metadata of the whole result, the number of valid units and whether the data is complete, and an
@@ -2544,8 +2549,10 @@ class CameraAcquisitionExecutor(AcquisitionExecutor.AcquisitionExecutor):
 
     # runs on a worker thread.
     def _prepare(self) -> None:
-        instrument_controller = typing.cast(InstrumentController, Registry.get_component("stem_controller"))
-        STEMController.update_instrument_properties(self.__instrument_metadata, instrument_controller, self.__camera_hardware_source.camera)
+        if self.__instrument_metadata is None:
+            instrument_controller = typing.cast(InstrumentController, Registry.get_component("stem_controller"))
+            self.__instrument_metadata = dict()
+            STEMController.update_instrument_properties(self.__instrument_metadata, instrument_controller, self.__camera_hardware_source.camera)
         self.__original_camera_frame_parameters = self.__camera_hardware_source.get_current_frame_parameters()
         self.__camera_hardware_source.set_current_frame_parameters(self.__camera_frame_parameters)
         self.__camera_hardware_source.acquire_sequence_prepare(self.__frame_count, collection_shape=self.__collection_shape)
@@ -2589,6 +2596,11 @@ class CameraAcquisitionExecutor(AcquisitionExecutor.AcquisitionExecutor):
         data_intensity_calibration = self.__camera_hardware_source.get_camera_intensity_calibration(self.__camera_frame_parameters)
         collection = self.__collection
         if isinstance(collection, ScanLayout):
+            row_length = self.__collection_shape[1]
+            if self.__scan_metadata is not None:
+                scan_metadata = copy.deepcopy(self.__scan_metadata)
+                scan_metadata["valid_rows"] = valid_count // row_length
+                metadata["scan"] = scan_metadata
             # the camera may return only the rows which have arrived, so the metadata has the shape of the whole scan.
             data = uncropped_xdata.data
             frame_shape = tuple(uncropped_xdata.datum_dimension_shape)
@@ -2597,7 +2609,6 @@ class CameraAcquisitionExecutor(AcquisitionExecutor.AcquisitionExecutor):
                                                          dimensional_calibrations=[Calibration.Calibration()] + list(collection.calibrations) + list(data_calibrations),
                                                          metadata=metadata, data_descriptor=DataAndMetadata.DataDescriptor(True, 2, len(frame_shape)))
             # the camera's valid count includes the flyback frames, and the executor counts the scan's pixels.
-            row_length = self.__collection_shape[1]
             valid_count = valid_count // row_length * collection.shape.width + max(0, valid_count % row_length - collection.flyback_pixels)
         else:
             xdata = crop_and_calibrate(uncropped_xdata, 0, None, data_calibrations, data_intensity_calibration, metadata)
@@ -2692,15 +2703,17 @@ def make_camera_sequence_executor(camera_hardware_source: CameraHardwareSource, 
     return CameraAcquisitionExecutor(camera_hardware_source, camera_frame_parameters, CameraSequence(count))
 
 
-def make_camera_scan_executor(camera_hardware_source: CameraHardwareSource, camera_frame_parameters: CameraFrameParameters,
-                              scan_layout: ScanLayout, *, processing: str | None = None) -> CameraAcquisitionExecutor:
+def make_camera_scan_executor(camera_hardware_source: CameraHardwareSource, camera_frame_parameters: CameraFrameParameters, scan_layout: ScanLayout, *,
+                              processing: str | None = None, instrument_metadata: typing.Mapping[str, typing.Any] | None = None,
+                              scan_metadata: typing.Mapping[str, typing.Any] | None = None) -> CameraAcquisitionExecutor:
     """Return an executor which acquires a frame at each pixel of the scan layout with the frame parameters.
 
-    The processing replaces that of the frame parameters, as for make_camera_sequence_executor.
+    The processing replaces that of the frame parameters, as for make_camera_sequence_executor. The instrument metadata and
+    the scan metadata are as for CameraAcquisitionExecutor.
     """
     camera_frame_parameters = copy.deepcopy(camera_frame_parameters)
     camera_frame_parameters.processing = processing
-    return CameraAcquisitionExecutor(camera_hardware_source, camera_frame_parameters, scan_layout)
+    return CameraAcquisitionExecutor(camera_hardware_source, camera_frame_parameters, scan_layout, instrument_metadata=instrument_metadata, scan_metadata=scan_metadata)
 
 
 class CameraDataStream(Acquisition.DataStream):
