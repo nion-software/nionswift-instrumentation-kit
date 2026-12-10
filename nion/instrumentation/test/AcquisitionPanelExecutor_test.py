@@ -881,6 +881,35 @@ class TestAcquisitionPanelExecutorClass(unittest.TestCase):
                 sink.finish()
             self.assertTrue(numpy.array_equal(data, data_item.data), "the result doesn't have the camera's data")
 
+    def test_camera_scan_data_is_written_as_float32(self) -> None:
+        # a camera which delivers the spectra of a scan of 2 rows of 3 pixels in rows, with 1 flyback frame at the start of
+        # each row. each spectrum of 4 channels holds the index of its frame. the result is float32 whatever the camera's
+        # data type.
+        for data_dtype in (numpy.float32, numpy.uint16):
+            with self.subTest(data_dtype=data_dtype.__name__):
+                with TestContext.create_memory_context() as test_context:
+                    document_model = test_context.create_document_model()
+                    data_item = DataItem.DataItem()
+                    document_model.append_data_item(data_item)
+                    data_item.reserve_data(data_shape=(2, 3, 4), data_dtype=numpy.dtype(numpy.float32), data_descriptor=DataAndMetadata.DataDescriptor(False, 2, 1))
+                    sink = ProcessingNetwork.DataItemAssembledDataSink(document_model)
+                    transform_node = ProcessingNetwork.TransformNode(functools.partial(AcquisitionPanel._make_result_update, True))
+                    transform_node.connect(ProcessingNetwork.ExitNode(sink))
+                    channel = AcquisitionExecutor.ExecutorChannel("camera")
+                    data = numpy.zeros((2, 4, 4), data_dtype) + numpy.arange(8, dtype=data_dtype).reshape(2, 4, 1)
+                    data_metadata = DataAndMetadata.DataMetadata(data_shape=(1, 2, 3, 4), data_dtype=data.dtype, data_descriptor=DataAndMetadata.DataDescriptor(True, 2, 1))
+                    data_slice = (slice(0, 2), slice(0, 3), slice(None))
+                    sink.begin(data_item)
+                    try:
+                        channel_update = AcquisitionExecutor.ChannelUpdate(data, data_slice, (slice(0, 1),) + data_slice, data_metadata, AcquisitionExecutor.SourceLayout(4, 1))
+                        transform_node.receive(channel, channel_update, True)
+                        document_model.perform_data_item_updates()
+                    finally:
+                        sink.finish()
+                    expected_data = numpy.broadcast_to(numpy.array([[1, 2, 3], [5, 6, 7]], numpy.float32)[:, :, numpy.newaxis], (2, 3, 4))
+                    self.assertTrue(numpy.array_equal(expected_data, data_item.data), "the result doesn't have the camera's pixels")
+                    self.assertEqual(DataAndMetadata.DataDescriptor(False, 2, 1), data_item.data_metadata.data_descriptor, "the result isn't a spectrum image")
+
     def test_camera_sequence_estimate_counts_frames(self) -> None:
         # each frame is 3 x 11 float32 pixels, and each spectrum has the size of one row of its frame. the camera, its exposure
         # and the count change after the panel selects the components, so the estimate has to follow each change.

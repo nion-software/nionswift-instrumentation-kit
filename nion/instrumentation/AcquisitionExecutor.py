@@ -38,24 +38,84 @@ class ExecutorChannel:
     channel_index: int = 0
 
 
+@dataclasses.dataclass(frozen=True)
+class SourceLayout:
+    """The layout of a device's data which holds a frame at each pixel of a scan, with flyback frames at the start of each row.
+
+    The data holds its frames in rows, with an axis of the rows and an axis of the frames in each row, or flat, with one
+    axis of the frames. It may hold only the rows which have arrived.
+
+    row_length: the number of frames in each row, flyback frames included.
+    flyback_pixels: the number of flyback frames at the start of each row, which aren't pixels of the scan.
+    """
+
+    row_length: int
+    flyback_pixels: int
+
+
 @dataclasses.dataclass(frozen=True, eq=False, repr=False)
 class ChannelUpdate:
     """The new data of one channel in an update.
 
     data: the array of the channel's data, which may hold only the part which has arrived, and which the device may go on
-    writing outside of the data slice.
-    data_slice: the part of the data which is new in this update.
+    writing outside of the new data.
+    data_slice: the part of the data which is new in this update. with a source layout, it is the rows and columns of the
+    new pixels of the scan, followed by the axes of their frames.
     dest_slice: the place of the new data in the channel's result, or None when it has the place of the data slice.
     metadata: the shape, data type, calibrations, and metadata of the channel's whole result.
+    source_layout: the layout of the data as the device delivers it, or None when the data slice selects the new data
+    directly.
     """
 
     data: _NDArray
     data_slice: SliceType
     dest_slice: SliceType | None
     metadata: DataAndMetadata.DataMetadata
+    source_layout: SourceLayout | None = None
 
     def __repr__(self) -> str:
-        return f"ChannelUpdate({self.data.shape}, {self.data_slice}, {self.dest_slice})"
+        return f"ChannelUpdate({self.data.shape}, {self.data_slice}, {self.dest_slice}, {self.source_layout})"
+
+    def get_new_data(self) -> _NDArray:
+        """Return the new data of the update, with the shape of its place in the channel's result.
+
+        Without a source layout, the new data is the data slice of the data. With one, it is the frames of the pixels which
+        the data slice selects, without the flyback frames, with an axis of length 1 for each axis of the destination
+        slice before the rows.
+
+        The new data of a NumPy array is a view.
+
+        Raises ValueError for a data slice of several rows of flat data which ends within the last of them.
+        """
+        data = self.data
+        data_slice = self.data_slice
+        source_layout = self.source_layout
+        if source_layout is None:
+            return data[data_slice]
+        rows, columns = data_slice[:2]
+        frame_slice = data_slice[2:]
+        row_length = source_layout.row_length
+        flyback_pixels = source_layout.flyback_pixels
+        column_start, column_stop, _ = columns.indices(row_length - flyback_pixels)
+        row_columns = slice(flyback_pixels + column_start, flyback_pixels + column_stop)
+        if data.ndim == len(data_slice):
+            # the data holds its frames in rows.
+            new_data = data[(rows, row_columns) + frame_slice]
+        else:
+            # the data holds its frames flat. the reshape only splits the leading axis of the sliced frames, so that it doesn't
+            # copy them. a single row takes only the frames of its new pixels, since the data may end within it. several rows
+            # take whole rows, so that the reshape can divide them.
+            row_start, row_stop, _ = rows.indices(-(-data.shape[0] // row_length))
+            if row_stop - row_start == 1:
+                frame_start = row_start * row_length
+                frames = data[(slice(frame_start + row_columns.start, frame_start + row_columns.stop),) + frame_slice]
+                new_data = frames.reshape((1,) + frames.shape)
+            else:
+                frames = data[(slice(row_start * row_length, row_stop * row_length),) + frame_slice]
+                new_data = frames.reshape((row_stop - row_start, row_length) + frames.shape[1:])[:, row_columns]
+        dest_slice = self.dest_slice
+        leading_axis_count = len(dest_slice) - len(data_slice) if dest_slice is not None else 0
+        return new_data.reshape((1,) * leading_axis_count + new_data.shape)
 
 
 @dataclasses.dataclass(frozen=True, eq=False, repr=False)
