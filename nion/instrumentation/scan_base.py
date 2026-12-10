@@ -34,6 +34,7 @@ from nion.instrumentation import DriftTracker
 from nion.instrumentation import HardwareSource
 from nion.instrumentation import ScanProfiles
 from nion.instrumentation import stem_controller as STEMController
+from nion.instrumentation import SynchronizedAcquisitionExecutor
 from nion.swift.model import ImportExportManager
 from nion.swift.model import Utility
 from nion.utils import DateTime
@@ -2631,6 +2632,7 @@ class _ScanAcquisitionExecutor(AcquisitionExecutor.AcquisitionExecutor):
             flyback_pixels = scan_hardware_source.calculate_flyback_pixels(self._scan_frame_parameters)
             line_time = (self._scan_size.width + flyback_pixels) * pixel_time_us / 1E6
             self.__frame_time = self._scan_size.height * (self._scan_size.width + flyback_pixels) * pixel_time_us / 1E6
+        self.__estimated_flyback_pixels = flyback_pixels
 
         # the time which the watchdog allows between updates.
         self.__timeout = max(60.0, 3.0 * (self.__frame_time + self._scan_size.height * AC_LINE_PERIOD))
@@ -2641,6 +2643,24 @@ class _ScanAcquisitionExecutor(AcquisitionExecutor.AcquisitionExecutor):
     @property
     def timeout(self) -> float | None:
         return self.__timeout
+
+    @property
+    def frame_parameters(self) -> ScanFrameParameters:
+        """Return a copy of the frame parameters which the executor scans, with their size limited as for a scan through a data stream.
+
+        Prepare changes them on a worker thread, so read them before prepare or after it returns. The frame executor's
+        prepare moves the center by the predicted drift, and with a camera clock, the scan device prepares them for the camera.
+        """
+        return copy.deepcopy(self._scan_frame_parameters)
+
+    @property
+    def estimated_flyback_pixels(self) -> int:
+        """Return the number of flyback pixels in each line which the estimate, the watchdog and the abort wait take.
+
+        With a camera clock, it is the flyback at a pixel time of the camera's exposure, which can differ from the frame
+        executor's flyback_pixels.
+        """
+        return self.__estimated_flyback_pixels
 
     @property
     def expected_count(self) -> int | None:
@@ -3101,6 +3121,149 @@ def make_scan_executor(scan_hardware_source: ScanHardwareSource, scan_frame_para
     if count == 1:
         return ScanFrameAcquisitionExecutor(scan_hardware_source, scan_frame_parameters, channel_indexes)
     return ScanSequenceAcquisitionExecutor(scan_hardware_source, scan_frame_parameters, count, channel_indexes)
+
+
+# return the calibrations which the scan gives the rows and columns of a frame of the frame parameters, when the scan
+# device doesn't give its own, as for each frame of a scan sequence.
+def _get_frame_calibrations(scan_frame_parameters: ScanFrameParameters) -> tuple[Calibration.Calibration, Calibration.Calibration]:
+    scan_size = scan_frame_parameters.scan_size
+    data_element = dict[str, typing.Any]()
+    update_scan_data_element_spatial_calibrations(data_element, scan_frame_parameters, (scan_size.height, scan_size.width), {"pixel_time_us": scan_frame_parameters.pixel_time_us})
+    y_calibration, x_calibration = data_element["spatial_calibrations"]
+    return Calibration.Calibration(**y_calibration), Calibration.Calibration(**x_calibration)
+
+
+# return the executor of a camera which takes a frame at each pixel of a frame of the scan frame parameters, with the
+# flyback pixels at the start of each row.
+def _make_synchronized_camera_executor(camera_hardware_source: camera_base.CameraHardwareSource, camera_frame_parameters: camera_base.CameraFrameParameters,
+                                       processing: str | None, scan_frame_parameters: ScanFrameParameters, flyback_pixels: int) -> camera_base.CameraAcquisitionExecutor:
+    scan_layout = camera_base.ScanLayout(scan_frame_parameters.scan_size, flyback_pixels, _get_frame_calibrations(scan_frame_parameters))
+    return camera_base.make_camera_scan_executor(camera_hardware_source, camera_frame_parameters, scan_layout, processing=processing)
+
+
+class _CameraClockSynchronizedExecutor(SynchronizedAcquisitionExecutor.SynchronizedAcquisitionExecutor):
+    """Acquires a frame of a camera at each pixel of a frame of a scan, which follows the camera's clock.
+
+    The scan prepares before the camera's executor is built, so that the camera's scan layout takes the flyback of the
+    frame parameters which the scan device prepares. Until then, a camera executor with the flyback of the scan's
+    estimate gives the estimate and the footprints.
+
+    Prepare puts the instrument in its synchronized state with the camera, and fires the scan's acquisition state changed
+    event, before the scan and the camera prepare, and finish and abort undo both after the scan and the camera, as a
+    synchronized scan through a data stream does.
+
+    Advance raises the error of a synchronized scan through a data stream when the scan sends no data for the scan data
+    wait. The wait counts from the end of start, once the camera has begun, or from the scan's latest data, and it ends
+    once the scan's frame is complete, so that a camera which is slow to begin or slow to deliver its last frames doesn't
+    fail the scan.
+    """
+
+    def __init__(self, scan_hardware_source: ScanHardwareSource, scan_executor: ScanFrameAcquisitionExecutor,
+                 camera_hardware_source: camera_base.CameraHardwareSource, camera_frame_parameters: camera_base.CameraFrameParameters,
+                 processing: str | None, scan_data_wait: float | None) -> None:
+        camera_executor = _make_synchronized_camera_executor(camera_hardware_source, camera_frame_parameters, processing, scan_executor.frame_parameters, scan_executor.estimated_flyback_pixels)
+        super().__init__((scan_executor,), camera_executor)
+        self.__scan_hardware_source = scan_hardware_source
+        self.__scan_executor = scan_executor
+        self.__camera_hardware_source = camera_hardware_source
+        self.__camera_frame_parameters = copy.deepcopy(camera_frame_parameters)
+        self.__processing = processing
+
+        # the time for which advance waits for data of the scan. prepare calculates it on a worker thread when it isn't
+        # given.
+        self.__scan_data_wait = scan_data_wait
+
+        # whether the instrument is in its synchronized state. prepare enters it, and finish or abort, whichever comes first,
+        # leaves it. each runs on a worker thread, one at a time.
+        self.__is_synchronized = False
+
+        # the time of the scan's latest data, or of the camera's start, whether the scan has sent data, and whether it has
+        # completed its frame. start sets the time on a worker thread before the first advance, and the listener updates
+        # them on the event loop thread during an advance.
+        self.__scan_data_time = 0.0
+        self.__has_scan_data = False
+        self.__is_scan_frame_complete = False
+        self.__scan_data_listener = scan_executor.update_ready_event.listen(self.__handle_scan_update)
+
+    def _build_clock(self) -> AcquisitionExecutor.AcquisitionExecutor:
+        scan_executor = self.__scan_executor
+        return _make_synchronized_camera_executor(self.__camera_hardware_source, self.__camera_frame_parameters, self.__processing, scan_executor.frame_parameters, scan_executor.flyback_pixels)
+
+    # runs on a worker thread.
+    def _prepare(self) -> None:
+        if self.__scan_data_wait is None:
+            camera_exposure_ms = self.__camera_frame_parameters.exposure_ms
+            partial_timeout = self.__scan_hardware_source.calculate_synchronized_scan_partial_timeout(self.__scan_executor.frame_parameters, camera_exposure_ms=camera_exposure_ms)
+            self.__scan_data_wait = max(partial_timeout, SYNCHRONIZED_SCAN_TIMEOUT)
+        self.__scan_hardware_source.stem_controller._enter_synchronized_state(self.__scan_hardware_source, camera=self.__camera_hardware_source)
+        self.__is_synchronized = True
+        self.__scan_hardware_source.acquisition_state_changed_event.fire(True)
+        super()._prepare()
+
+    # runs on a worker thread. the scan's data arrives only once the camera has begun, so the wait counts from then.
+    def _start(self) -> None:
+        super()._start()
+        self.__scan_data_time = time.monotonic()
+
+    # runs on the event loop thread.
+    def _advance(self) -> bool:
+        is_finished = super()._advance()
+        scan_data_wait = self.__scan_data_wait
+        assert scan_data_wait is not None
+        if not is_finished and not self.__is_scan_frame_complete and time.monotonic() - self.__scan_data_time > scan_data_wait:
+            if self.__has_scan_data:
+                raise AcquisitionExecutor.AcquisitionError(_("Scan data is arriving intermittently. Check the synchronization configuration (cables, routing, signal quality)."))
+            raise AcquisitionExecutor.AcquisitionError(_("Scan data is not arriving. Check the synchronization configuration (cables, routing)."))
+        return is_finished
+
+    # runs on a worker thread.
+    def _finish(self) -> None:
+        try:
+            super()._finish()
+        finally:
+            self.__leave_synchronized_state()
+
+    # runs on a worker thread.
+    def _abort(self) -> None:
+        try:
+            super()._abort()
+        finally:
+            self.__leave_synchronized_state()
+
+    # runs on the event loop thread, during the scan's advance.
+    def __handle_scan_update(self, update: AcquisitionExecutor.AcquisitionUpdate) -> None:
+        self.__scan_data_time = time.monotonic()
+        self.__has_scan_data = True
+        self.__is_scan_frame_complete = update.is_frame_complete
+
+    # runs on a worker thread.
+    def __leave_synchronized_state(self) -> None:
+        if self.__is_synchronized:
+            self.__is_synchronized = False
+            self.__scan_hardware_source.stem_controller._exit_synchronized_state(self.__scan_hardware_source, camera=self.__camera_hardware_source)
+            self.__scan_hardware_source.acquisition_state_changed_event.fire(False)
+
+
+def make_camera_clock_synchronized_executor(scan_hardware_source: ScanHardwareSource, scan_frame_parameters: ScanFrameParameters, channel_indexes: typing.Sequence[int],
+                                            camera_hardware_source: camera_base.CameraHardwareSource, camera_frame_parameters: camera_base.CameraFrameParameters, *,
+                                            processing: str | None = None, scan_data_wait: float | None = None) -> SynchronizedAcquisitionExecutor.SynchronizedAcquisitionExecutor:
+    """Return an executor which acquires a frame of the camera at each pixel of a frame of the scan, as a synchronized scan through a data stream does.
+
+    The scan follows the camera's clock, and waits at each pixel, flyback included, for a frame of the camera. The scan
+    acquires the channels with the scan frame parameters, as for make_scan_executor, and the camera acquires with the
+    camera frame parameters and the processing, as for make_camera_scan_executor. The camera's result has the calibrations
+    which the scan gives the frames of a sequence.
+
+    Advance raises AcquisitionError when no data of the scan arrives for the scan data wait, if given, or otherwise for
+    the wait of a synchronized scan through a data stream: the scan's partial timeout, or 20 s if that is longer.
+
+    Raises ValueError for no channels, since the scan doesn't scan without a channel enabled.
+    """
+    if not channel_indexes:
+        raise ValueError("A synchronized scan needs a channel of the scan, since the scan doesn't scan without a channel enabled.")
+    camera_clock = CameraClock(camera_hardware_source.hardware_source_id, camera_frame_parameters.exposure_ms)
+    scan_executor = ScanFrameAcquisitionExecutor(scan_hardware_source, scan_frame_parameters, channel_indexes, camera_clock=camera_clock)
+    return _CameraClockSynchronizedExecutor(scan_hardware_source, scan_executor, camera_hardware_source, camera_frame_parameters, processing, scan_data_wait)
 
 
 class ScanFrameSequenceDataStream(Acquisition.DataStream):

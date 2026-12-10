@@ -1,3 +1,4 @@
+import asyncio
 import copy
 import datetime
 import threading
@@ -14,6 +15,8 @@ from nion.device_kit import CameraDevice
 from nion.device_kit import InstrumentDevice
 from nion.device_kit import ScanDevice
 from nion.instrumentation import AcquisitionExecutor
+from nion.instrumentation import AcquisitionOrchestrator
+from nion.instrumentation import AcquisitionTrack
 from nion.instrumentation import HardwareSource
 from nion.instrumentation import ProcessingNetwork
 from nion.instrumentation import camera_base
@@ -183,6 +186,47 @@ class ScanDataGeneratorConfiguration(AcquisitionTestContextConfiguration.Acquisi
         self.scan_module = AcquisitionTestContextConfiguration.ScanModule(self.instrument, "test_scan_device", scan_data_generator)
 
 
+# a frame index camera whose synchronized begin fails, as a camera which fails to arm for a scan does.
+class FailingSynchronizedBeginFrameIndexCamera(AcquisitionTestContextConfiguration.FrameIndexCamera):
+
+    def acquire_synchronized_begin(self, camera_frame_parameters: camera_base.CameraFrameParameters, collection_shape: DataAndMetadata.ShapeType, **kwargs: typing.Any) -> camera_base.PartialData:
+        raise RuntimeError("The camera failed to begin.")
+
+
+# a frame index camera whose synchronized begin takes 1 s, as a camera which is slow to arm for a scan does.
+class SlowSynchronizedBeginFrameIndexCamera(AcquisitionTestContextConfiguration.FrameIndexCamera):
+
+    def acquire_synchronized_begin(self, camera_frame_parameters: camera_base.CameraFrameParameters, collection_shape: DataAndMetadata.ShapeType, **kwargs: typing.Any) -> camera_base.PartialData:
+        time.sleep(1.0)
+        return super().acquire_synchronized_begin(camera_frame_parameters, collection_shape, **kwargs)
+
+
+# a frame index camera whose synchronized acquisition delivers its last frames 1 s after it takes them, as a camera which
+# buffers its frames and transfers them later does.
+class SlowSynchronizedDeliveryFrameIndexCamera(AcquisitionTestContextConfiguration.FrameIndexCamera):
+
+    def acquire_synchronized_continue(self, *, update_period: float = 1.0, **kwargs: typing.Any) -> camera_base.PartialData:
+        partial_data = super().acquire_synchronized_continue(update_period=update_period, **kwargs)
+        if partial_data.is_complete:
+            time.sleep(1.0)
+        return partial_data
+
+
+# the test configuration, with a scan whose images hold their pixel indexes, and a frame index camera of the camera class
+# as its EELS camera. the advance pixel filter, if given, decides whether each frame of a camera which clocks the scan
+# advances it.
+class SynchronizedConfiguration(AcquisitionTestContextConfiguration.AcquisitionTestContextConfiguration):
+
+    def __init__(self, camera_class: type[AcquisitionTestContextConfiguration.FrameIndexCamera] = AcquisitionTestContextConfiguration.FrameIndexCamera, *,
+                 advance_pixel_filter: typing.Callable[[int], bool] | None = None) -> None:
+        super().__init__()
+        self.scan_module.device.close()
+        self.scan_module = AcquisitionTestContextConfiguration.ScanModule(self.instrument, "test_scan_device", PixelIndexScanDataGenerator(), advance_pixel_filter=advance_pixel_filter)
+        self.eels_camera_device.close()
+        self.frame_index_camera = camera_class(self.eels_camera_device_id, self.instrument, camera_type="eels")
+        self.eels_camera_device = self.frame_index_camera
+
+
 # return the scan's frame parameters with a frame of the size and pixel time, which become its current frame parameters,
 # so that its scan context follows them.
 def make_scan_frame_parameters(scan_hardware_source: scan_base.ScanHardwareSource, size: Geometry.IntSize, pixel_time_us: float) -> scan_base.ScanFrameParameters:
@@ -191,6 +235,22 @@ def make_scan_frame_parameters(scan_hardware_source: scan_base.ScanHardwareSourc
     scan_frame_parameters.pixel_time_us = pixel_time_us
     scan_hardware_source.set_current_frame_parameters(scan_frame_parameters)
     return scan_hardware_source.get_current_frame_parameters()
+
+
+# return an executor of a synchronized scan of the scan's channels, clocked by the camera with whole frames at 2 ms, or at
+# the exposure. the scan's context is 3 rows of 6 pixels, and the scan is the context, or its subscan or line scan, of the
+# scan size. the camera's current frame parameters have another exposure and binning, so that a test can tell whether
+# the executor restores them.
+def make_synchronized_executor(scan_hardware_source: scan_base.ScanHardwareSource, camera_hardware_source: camera_base.CameraHardwareSource,
+                               channel_indexes: typing.Sequence[int] = (0,), *, scan_size: Geometry.IntSize = Geometry.IntSize(3, 6), exposure_ms: float = 2.0,
+                               scan_data_wait: float | None = None) -> AcquisitionExecutor.AcquisitionExecutor:
+    camera_frame_parameters = camera_hardware_source.get_current_frame_parameters()
+    camera_frame_parameters.binning = 1
+    camera_frame_parameters.exposure_ms = exposure_ms
+    context_frame_parameters = make_scan_frame_parameters(scan_hardware_source, Geometry.IntSize(3, 6), 10.0)
+    scan_frame_parameters = scan_hardware_source.apply_scan_context_subscan(context_frame_parameters, (scan_size.height, scan_size.width))
+    return scan_base.make_camera_clock_synchronized_executor(scan_hardware_source, scan_frame_parameters, channel_indexes, camera_hardware_source, camera_frame_parameters,
+                                                             scan_data_wait=scan_data_wait)
 
 
 # advance the started executors together, as the tracks of an acquisition do, until each has finished, and return whether
@@ -918,6 +978,193 @@ class TestAcquisitionExecutorClass(unittest.TestCase):
                             raise
                     self.assertEqual(record_frame_parameters.as_dict(), scan_hardware_source.get_record_frame_parameters().as_dict(),
                                      "the scan kept the record frame parameters of a scan which followed a camera")
+
+    def test_synchronized_scan_puts_each_frame_at_its_pixel(self) -> None:
+        # the context of 3 rows of 6 pixels with two scan channels, and a diagonal line of 6 pixels, whose calibrations
+        # differ between a single frame and a sequence of frames through a data stream.
+        for scan_size, channel_indexes, is_line_scan in ((Geometry.IntSize(3, 6), (0, 1), False), (Geometry.IntSize(1, 6), (0,), True)):
+            with self.subTest(is_line_scan=is_line_scan):
+                with AcquisitionTestContext.test_context(SynchronizedConfiguration(), is_eels=True) as test_context:
+                    scan_hardware_source = test_context.scan_hardware_source
+                    camera_hardware_source = test_context.camera_hardware_source
+                    for channel_index in channel_indexes:
+                        scan_hardware_source.set_channel_enabled(channel_index, True)
+                    if is_line_scan:
+                        scan_hardware_source.line_scan_vector = ((0.25, 0.25), (0.75, 0.75))
+                        scan_hardware_source.line_scan_enabled = True
+                    executor = make_synchronized_executor(scan_hardware_source, camera_hardware_source, channel_indexes, scan_size=scan_size)
+                    camera_channel = AcquisitionExecutor.ExecutorChannel(camera_hardware_source.hardware_source_id)
+                    updates = run_to_completion(executor)
+                    # the simulated scan has 2 flyback pixels at the start of each row.
+                    frame_indexes = get_scan_frame_indexes(camera_base.ScanLayout(scan_size, 2, (Calibration.Calibration(), Calibration.Calibration())))
+                    camera_result = assemble_result(updates, camera_channel, (1, scan_size.height, scan_size.width, 3, 11))
+                    self.assertTrue(numpy.array_equal(numpy.broadcast_to(frame_indexes[:, :, numpy.newaxis, numpy.newaxis], camera_result.shape[1:]), camera_result[0]),
+                                    f"the camera's frames aren't at their pixels: {camera_result[0, :, :, 0, 0].tolist()}")
+                    camera_metadata = [update.channel_updates[camera_channel].metadata for update in updates if camera_channel in update.channel_updates][-1]
+                    for channel_index in channel_indexes:
+                        scan_channel = AcquisitionExecutor.ExecutorChannel(scan_hardware_source.hardware_source_id, channel_index)
+                        scan_result = assemble_result(updates, scan_channel, (1, scan_size.height, scan_size.width))
+                        # the scan generates the image of the first channel before the second's.
+                        pixel_indexes = numpy.arange(scan_size.height * scan_size.width, dtype=numpy.float32).reshape(scan_result.shape)
+                        self.assertTrue(numpy.array_equal(pixel_indexes + 1000 * channel_index, scan_result), "a channel of the scan is wrong or missing")
+                        scan_metadata = [update.channel_updates[scan_channel].metadata for update in updates if scan_channel in update.channel_updates][-1]
+                        self.assertEqual(list(scan_metadata.dimensional_calibrations[1:]), list(camera_metadata.dimensional_calibrations[1:3]),
+                                         "the camera's result doesn't have the calibrations of the scan's frame")
+
+    def test_synchronized_scan_sends_one_update_per_advance(self) -> None:
+        with AcquisitionTestContext.test_context(SynchronizedConfiguration(), is_eels=True) as test_context:
+            scan_hardware_source = test_context.scan_hardware_source
+            camera_hardware_source = test_context.camera_hardware_source
+            executor = make_synchronized_executor(scan_hardware_source, camera_hardware_source)
+            updates = list[AcquisitionExecutor.AcquisitionUpdate]()
+            # the listener delivers the updates until the test ends.
+            listener = executor.update_ready_event.listen(updates.append)
+            executor.prepare()
+            executor.start()
+            try:
+                # the camera takes its 24 frames in about 50 ms, so both devices have delivered their data by the first advance.
+                time.sleep(0.5)
+                deadline = time.monotonic() + 10.0
+                is_finished = False
+                while not is_finished:
+                    self.assertLess(time.monotonic(), deadline, "the scan didn't finish")
+                    update_count = len(updates)
+                    is_finished = executor.advance()
+                    self.assertLessEqual(len(updates) - update_count, 1, "an advance sent more than one update")
+                executor.finish()
+            except BaseException:
+                executor.abort()
+                raise
+            camera_channel = AcquisitionExecutor.ExecutorChannel(camera_hardware_source.hardware_source_id)
+            scan_channel = AcquisitionExecutor.ExecutorChannel(scan_hardware_source.hardware_source_id)
+            self.assertEqual({camera_channel, scan_channel}, set(updates[0].channel_updates), "the first update doesn't hold the data of both devices")
+
+    def test_instrument_is_synchronized_only_during_the_scan(self) -> None:
+        configuration = SynchronizedConfiguration()
+        with AcquisitionTestContext.test_context(configuration, is_eels=True) as test_context:
+            camera_hardware_source = test_context.camera_hardware_source
+            instrument = test_context.instrument
+            # the camera pauses during the second row of the scan.
+            frame_index_simulator = configuration.frame_index_camera.frame_index_simulator
+            frame_index_simulator.pause_frame_index = 10
+            executor = make_synchronized_executor(test_context.scan_hardware_source, camera_hardware_source)
+            executor.prepare()
+            executor.start()
+            try:
+                self.assertTrue(frame_index_simulator.paused_event.wait(10.0), "the camera didn't reach its pause")
+                self.assertTrue(instrument._is_synchronized, "the instrument isn't in its synchronized state during the scan")
+                self.assertIs(camera_hardware_source, instrument._synchronized_camera, "the instrument's synchronized state doesn't name the camera")
+                frame_index_simulator.resume_event.set()
+                deadline = time.monotonic() + 10.0
+                while not executor.advance():
+                    self.assertLess(time.monotonic(), deadline, "the scan didn't finish")
+                executor.finish()
+            except BaseException:
+                frame_index_simulator.resume_event.set()
+                executor.abort()
+                raise
+            self.assertFalse(instrument._is_synchronized, "the instrument is still in its synchronized state after the scan")
+            self.assertIsNone(instrument._synchronized_camera, "the instrument still names the camera after the scan")
+
+    def test_synchronized_scan_abort_restores_both_devices(self) -> None:
+        configuration = SynchronizedConfiguration()
+        with AcquisitionTestContext.test_context(configuration, is_eels=True) as test_context:
+            scan_hardware_source = test_context.scan_hardware_source
+            camera_hardware_source = test_context.camera_hardware_source
+            instrument = test_context.instrument
+            # the camera pauses during the second row of the scan, and its other frames take 50 ms each.
+            frame_index_simulator = configuration.frame_index_camera.frame_index_simulator
+            frame_index_simulator.pause_frame_index = 10
+            record_frame_parameters = scan_hardware_source.get_record_frame_parameters()
+            camera_frame_parameters = camera_hardware_source.get_current_frame_parameters()
+            executor = make_synchronized_executor(scan_hardware_source, camera_hardware_source, exposure_ms=50.0)
+            executor.prepare()
+            try:
+                executor.start()
+                self.assertTrue(frame_index_simulator.paused_event.wait(10.0), "the camera didn't reach its pause")
+                executor.advance()
+                # the camera's other 14 frames take 0.7 s, so the abort comes while it acquires.
+                frame_index_simulator.resume_event.set()
+            finally:
+                executor.abort()
+                frame_index_simulator.resume_event.set()
+            self.assertFalse(scan_hardware_source.is_recording, "the aborted scan left the scan recording")
+            self.assertFalse(configuration.frame_index_camera._is_acquire_synchronized_running, "the aborted scan left the camera acquiring")
+            self.assertFalse(instrument._is_synchronized, "the aborted scan left the instrument in its synchronized state")
+            self.assertIsNone(instrument._synchronized_camera, "the aborted scan left the instrument naming the camera")
+            self.assertEqual(record_frame_parameters.as_dict(), scan_hardware_source.get_record_frame_parameters().as_dict(), "the aborted scan changed the scan's record settings")
+            self.assertEqual(camera_frame_parameters.as_dict(), camera_hardware_source.get_current_frame_parameters().as_dict(), "the aborted scan changed the camera's settings")
+
+    def test_synchronized_scan_failure_restores_both_devices(self) -> None:
+        configuration = SynchronizedConfiguration(FailingSynchronizedBeginFrameIndexCamera)
+        with AcquisitionTestContext.test_context(configuration, is_eels=True) as test_context:
+            scan_hardware_source = test_context.scan_hardware_source
+            camera_hardware_source = test_context.camera_hardware_source
+            instrument = test_context.instrument
+            record_frame_parameters = scan_hardware_source.get_record_frame_parameters()
+            camera_frame_parameters = camera_hardware_source.get_current_frame_parameters()
+
+            def build_step() -> AcquisitionExecutor.AcquisitionExecutor:
+                return make_synchronized_executor(scan_hardware_source, camera_hardware_source)
+
+            # the track aborts the executor of a step which fails, as in the acquisition panel.
+            track = AcquisitionTrack.AcquisitionTrack("synchronized", [AcquisitionTrack.TrackEntry("0", build_step)])
+            orchestrator = AcquisitionOrchestrator.AcquisitionOrchestrator([track], tick_interval=0.001)
+            with self.assertRaisesRegex(RuntimeError, "The camera failed to begin."):
+                asyncio.run(asyncio.wait_for(orchestrator.run(), 10.0))
+            self.assertFalse(scan_hardware_source.is_recording, "the failed scan left the scan recording")
+            self.assertFalse(instrument._is_synchronized, "the failed scan left the instrument in its synchronized state")
+            self.assertEqual(record_frame_parameters.as_dict(), scan_hardware_source.get_record_frame_parameters().as_dict(), "the failed scan changed the scan's record settings")
+            self.assertEqual(camera_frame_parameters.as_dict(), camera_hardware_source.get_current_frame_parameters().as_dict(), "the failed scan changed the camera's settings")
+
+    def test_synchronized_scan_reports_a_scan_without_a_clock(self) -> None:
+        # a scan whose clock from the camera doesn't arrive, as when its cable is missing, doesn't advance.
+        configuration = SynchronizedConfiguration(advance_pixel_filter=lambda pixel_count: False)
+        with AcquisitionTestContext.test_context(configuration, is_eels=True) as test_context:
+            executor = make_synchronized_executor(test_context.scan_hardware_source, test_context.camera_hardware_source, scan_data_wait=0.5)
+            executor.prepare()
+            executor.start()
+            try:
+                with self.assertRaisesRegex(AcquisitionExecutor.AcquisitionError, "Scan data is not arriving."):
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline:
+                        executor.advance()
+                        time.sleep(0.01)
+            finally:
+                executor.abort()
+
+    def test_synchronized_scan_waits_for_a_slow_camera_to_begin(self) -> None:
+        # the camera takes 1 s to begin, longer than the wait for the scan's data, and the scan's data arrives only after it.
+        with AcquisitionTestContext.test_context(SynchronizedConfiguration(SlowSynchronizedBeginFrameIndexCamera), is_eels=True) as test_context:
+            scan_hardware_source = test_context.scan_hardware_source
+            executor = make_synchronized_executor(scan_hardware_source, test_context.camera_hardware_source, scan_data_wait=0.9)
+            updates = run_to_completion(executor)
+            scan_result = assemble_result(updates, AcquisitionExecutor.ExecutorChannel(scan_hardware_source.hardware_source_id), (1, 3, 6))
+            self.assertTrue(numpy.array_equal(numpy.arange(18, dtype=numpy.float32).reshape((1, 3, 6)), scan_result), "the rows of the scan are wrong or missing")
+
+    def test_synchronized_scan_waits_for_a_camera_slow_to_deliver(self) -> None:
+        # the camera's last frames arrive 1 s after the scan's last row, longer than the wait for the scan's data.
+        with AcquisitionTestContext.test_context(SynchronizedConfiguration(SlowSynchronizedDeliveryFrameIndexCamera), is_eels=True) as test_context:
+            camera_hardware_source = test_context.camera_hardware_source
+            executor = make_synchronized_executor(test_context.scan_hardware_source, camera_hardware_source, scan_data_wait=0.5)
+            updates = run_to_completion(executor)
+            camera_result = assemble_result(updates, AcquisitionExecutor.ExecutorChannel(camera_hardware_source.hardware_source_id), (1, 3, 6, 3, 11))
+            self.assertTrue(numpy.array_equal(get_scan_frame_indexes(make_scan_layout()), camera_result[0, :, :, 0, 0]), "the camera's frames aren't at their pixels")
+
+    def test_synchronized_scan_estimate_counts_each_frame_once(self) -> None:
+        with AcquisitionTestContext.test_context(SynchronizedConfiguration(), is_eels=True) as test_context:
+            scan_hardware_source = test_context.scan_hardware_source
+            camera_hardware_source = test_context.camera_hardware_source
+            executor = make_synchronized_executor(scan_hardware_source, camera_hardware_source, exposure_ms=5.0)
+            camera_frame_parameters = camera_hardware_source.get_current_frame_parameters()
+            camera_frame_parameters.binning = 1
+            camera_frame_parameters.exposure_ms = 5.0
+            camera_executor = camera_base.make_camera_scan_executor(camera_hardware_source, camera_frame_parameters, make_scan_layout())
+            # the scan and the camera acquire together, so the synchronized scan takes as long as the camera's frames.
+            self.assertEqual(camera_executor.estimated_duration, executor.estimated_duration, "the synchronized scan's estimate isn't that of its camera")
+            channel_footprints = executor.channel_footprints
+            self.assertEqual((1, 3, 6, 3, 11), channel_footprints[AcquisitionExecutor.ExecutorChannel(camera_hardware_source.hardware_source_id)].data_shape)
+            self.assertEqual((1, 3, 6), channel_footprints[AcquisitionExecutor.ExecutorChannel(scan_hardware_source.hardware_source_id)].data_shape)
 
 
 if __name__ == "__main__":
