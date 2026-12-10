@@ -193,6 +193,17 @@ def make_scan_frame_parameters(scan_hardware_source: scan_base.ScanHardwareSourc
     return scan_hardware_source.get_current_frame_parameters()
 
 
+# advance the started executors together, as the tracks of an acquisition do, until each has finished, and return whether
+# they finished within the duration.
+def advance_until_finished(executors: typing.Sequence[AcquisitionExecutor.AcquisitionExecutor], duration: float) -> bool:
+    running_executors = list(executors)
+    deadline = time.monotonic() + duration
+    while running_executors and time.monotonic() < deadline:
+        running_executors = [executor for executor in running_executors if not executor.advance()]
+        time.sleep(0.01)
+    return not running_executors
+
+
 class TestAcquisitionExecutorClass(unittest.TestCase):
 
     def setUp(self) -> None:
@@ -788,6 +799,94 @@ class TestAcquisitionExecutorClass(unittest.TestCase):
                     updates = run_to_completion(executor)
                     metadata = updates[-1].channel_updates[AcquisitionExecutor.ExecutorChannel(scan_hardware_source.hardware_source_id)].metadata.metadata
                     self.assertAlmostEqual(expected_center_x_nm, metadata["scan"]["center_x_nm"], delta=0.1)
+
+    def test_scan_frame_waits_for_its_camera(self) -> None:
+        with AcquisitionTestContext.test_context(ScanDataGeneratorConfiguration(PixelIndexScanDataGenerator()), is_eels=True) as test_context:
+            scan_hardware_source = test_context.scan_hardware_source
+            camera_hardware_source = test_context.camera_hardware_source
+            camera_frame_parameters = camera_hardware_source.get_current_frame_parameters()
+            camera_frame_parameters.exposure_ms = 2
+            # at its own pixel time, the scan would scan its frame within a few milliseconds.
+            scan_frame_parameters = make_scan_frame_parameters(scan_hardware_source, Geometry.IntSize(3, 6), 10.0)
+            camera_clock = scan_base.CameraClock(camera_hardware_source.hardware_source_id, camera_frame_parameters.exposure_ms)
+            scan_executor = scan_base.ScanFrameAcquisitionExecutor(scan_hardware_source, scan_frame_parameters, (0,), camera_clock=camera_clock)
+            scan_channel = AcquisitionExecutor.ExecutorChannel(scan_hardware_source.hardware_source_id)
+            updates = list[AcquisitionExecutor.AcquisitionUpdate]()
+            # the listener delivers the updates until the test ends.
+            listener = scan_executor.update_ready_event.listen(updates.append)
+            scan_executor.prepare()
+            # the camera takes a frame at each pixel of the scan, flyback included.
+            camera_executor = camera_base.make_camera_sequence_executor(camera_hardware_source, camera_frame_parameters, 3 * (6 + scan_executor.flyback_pixels), processing="sum_project")
+            scan_executor.start()
+            try:
+                time.sleep(0.2)
+                scan_executor.advance()
+                self.assertEqual(0, scan_executor.completed_count, "the scan went on without its camera")
+                camera_executor.prepare()
+                camera_executor.start()
+                self.assertTrue(advance_until_finished((scan_executor, camera_executor), 10.0), "the scan didn't follow its camera to the end of its frame")
+                scan_executor.finish()
+                camera_executor.finish()
+            except BaseException:
+                scan_executor.abort()
+                if camera_executor.is_prepared:
+                    camera_executor.abort()
+                raise
+            scan_data = assemble_result(updates, scan_channel, (1, 3, 6))
+            self.assertTrue(numpy.array_equal(numpy.arange(18, dtype=numpy.float32).reshape((1, 3, 6)), scan_data), "the rows of the frame are wrong or missing")
+
+    def test_scan_frame_ignores_another_camera(self) -> None:
+        with AcquisitionTestContext.test_context(ScanDataGeneratorConfiguration(PixelIndexScanDataGenerator()), is_both_cameras=True) as test_context:
+            scan_hardware_source = test_context.scan_hardware_source
+            camera_hardware_source = test_context.camera_hardware_source
+            eels_hardware_source = test_context.eels_hardware_source
+            assert eels_hardware_source
+            camera_frame_parameters = camera_hardware_source.get_current_frame_parameters()
+            camera_frame_parameters.exposure_ms = 2
+            scan_frame_parameters = make_scan_frame_parameters(scan_hardware_source, Geometry.IntSize(3, 6), 10.0)
+            camera_clock = scan_base.CameraClock(eels_hardware_source.hardware_source_id, camera_frame_parameters.exposure_ms)
+            scan_executor = scan_base.ScanFrameAcquisitionExecutor(scan_hardware_source, scan_frame_parameters, (0,), camera_clock=camera_clock)
+            scan_executor.prepare()
+            scan_executor.start()
+            try:
+                # the other camera takes a frame at each pixel of the scan, flyback included.
+                camera_executor = camera_base.make_camera_sequence_executor(camera_hardware_source, camera_frame_parameters, 3 * (6 + scan_executor.flyback_pixels), processing="sum_project")
+                run_to_completion(camera_executor)
+                time.sleep(0.2)
+                scan_executor.advance()
+                self.assertEqual(0, scan_executor.completed_count, "a camera which doesn't clock the scan advanced it")
+            finally:
+                scan_executor.abort()
+
+    def test_scan_frame_estimate_follows_its_camera(self) -> None:
+        with AcquisitionTestContext.test_context(is_eels=True) as test_context:
+            scan_hardware_source = test_context.scan_hardware_source
+            camera_hardware_source = test_context.camera_hardware_source
+            camera_frame_parameters = camera_hardware_source.get_current_frame_parameters()
+            camera_frame_parameters.exposure_ms = 5
+            # AC line sync doesn't add a wait to the estimate of a scan which follows a camera's clock.
+            scan_frame_parameters = make_scan_frame_parameters(scan_hardware_source, Geometry.IntSize(3, 6), 10.0)
+            scan_frame_parameters.ac_line_sync = True
+            camera_clock = scan_base.CameraClock(camera_hardware_source.hardware_source_id, camera_frame_parameters.exposure_ms)
+            scan_executor = scan_base.ScanFrameAcquisitionExecutor(scan_hardware_source, scan_frame_parameters, (0,), camera_clock=camera_clock)
+            camera_executor = camera_base.make_camera_scan_executor(camera_hardware_source, camera_frame_parameters, make_scan_layout(), processing="sum_project")
+            # the layout has the scan's pixels and flyback, and the scan waits at each of them for a frame of the camera which
+            # clocks it, so the two take the same time.
+            self.assertEqual(camera_executor.estimated_duration, scan_executor.estimated_duration, "the scan's estimate isn't that of the camera which clocks it")
+
+    def test_scan_frame_waits_allow_a_slow_camera(self) -> None:
+        with AcquisitionTestContext.test_context(is_eels=True) as test_context:
+            scan_hardware_source = test_context.scan_hardware_source
+            camera_hardware_source = test_context.camera_hardware_source
+            scan_frame_parameters = make_scan_frame_parameters(scan_hardware_source, Geometry.IntSize(4, 512), 10.0)
+            camera_clock = scan_base.CameraClock(camera_hardware_source.hardware_source_id, 250)
+            executor = scan_base.ScanFrameAcquisitionExecutor(scan_hardware_source, scan_frame_parameters, (0,), camera_clock=camera_clock)
+            # a line of 512 pixels and two flyback pixels at a camera frame each.
+            line_time = (512 + 2) * 0.25
+            timeout = executor.timeout
+            assert timeout is not None
+            self.assertGreater(timeout, line_time, "the watchdog would fail a scan which waits for a slow camera")
+            self.assertGreater(executor._abort_wait, line_time, "an abort would give up on the scan before it ends its line")
 
 
 if __name__ == "__main__":
