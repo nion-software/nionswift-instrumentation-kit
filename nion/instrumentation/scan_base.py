@@ -2572,19 +2572,35 @@ def _make_scan_sequence_data_metadata(count: int, frame_xdata: DataAndMetadata.D
                                         timezone=frame_xdata.timezone, timezone_offset=frame_xdata.timezone_offset)
 
 
+@dataclasses.dataclass(frozen=True)
+class CameraClock:
+    """The camera whose frames clock a scan, one frame at each pixel of the scan, flyback included.
+
+    camera_id: the hardware source id of the camera, which the scan device uses to identify the camera which clocks it.
+    exposure_ms: the camera's exposure in milliseconds.
+    """
+
+    camera_id: str
+    exposure_ms: float
+
+
 class _ScanAcquisitionExecutor(AcquisitionExecutor.AcquisitionExecutor):
     """Acquires frames of a scan, as the base of each scan executor.
 
     The executor limits the size of the scan, and estimates its duration, as a scan through a data stream does. The data
     of an update has a leading frame axis, and the executor counts its units in pixels of one channel. With no channel,
     the executor acquires nothing, as a scan through a data stream does.
+
+    With a camera clock, the estimate and the waits take the camera's exposure as the pixel time.
     """
 
-    def __init__(self, scan_hardware_source: ScanHardwareSource, scan_frame_parameters: ScanFrameParameters, count: int, channel_indexes: typing.Sequence[int]) -> None:
+    def __init__(self, scan_hardware_source: ScanHardwareSource, scan_frame_parameters: ScanFrameParameters, count: int, channel_indexes: typing.Sequence[int], *,
+                 camera_clock: CameraClock | None = None) -> None:
         super().__init__()
         self._scan_hardware_source = scan_hardware_source
         self._scan_frame_parameters = copy.deepcopy(scan_frame_parameters)
         self._count = count
+        self._camera_clock = camera_clock
         self._scan_id = uuid.uuid4()
         self.__channel_indexes = tuple(channel_indexes)
         self._channels = {Acquisition.Channel(scan_hardware_source.hardware_source_id, str(channel_index)): AcquisitionExecutor.ExecutorChannel(scan_hardware_source.hardware_source_id, channel_index)
@@ -2598,11 +2614,23 @@ class _ScanAcquisitionExecutor(AcquisitionExecutor.AcquisitionExecutor):
             self._scan_frame_parameters.pixel_size = get_limited_scan_shape(self._scan_frame_parameters.pixel_size)
         self._scan_size = self._scan_frame_parameters.scan_size
 
-        # the frame time is that of the estimate of a scan through a data stream, calculated in the same order.
-        pixel_time_us = self._scan_frame_parameters.pixel_time_us
-        flyback_pixels = scan_hardware_source.calculate_flyback_pixels(self._scan_frame_parameters)
-        line_time = (self._scan_size.width + flyback_pixels) * pixel_time_us / 1E6
-        self.__frame_time = self._scan_size.height * (self._scan_size.width + flyback_pixels) * pixel_time_us / 1E6
+        # the frame time is that of the estimate of a scan through a data stream, or of a synchronized scan through a data
+        # stream for a scan which follows a camera's clock, calculated in the same order. the scan device prepares the frame
+        # parameters for the camera only in prepare, so the times of a scan which follows a camera's clock take the flyback
+        # at a pixel time of the camera's exposure, as the estimate of a synchronized scan does. the flyback of the prepared
+        # frame parameters, which the frame executor's flyback_pixels property returns, can differ from it.
+        if camera_clock:
+            camera_exposure = camera_clock.exposure_ms / 1000
+            flyback_frame_parameters = copy.deepcopy(self._scan_frame_parameters)
+            flyback_frame_parameters.pixel_time_us = camera_exposure * 1E6
+            flyback_pixels = scan_hardware_source.calculate_flyback_pixels(flyback_frame_parameters)
+            line_time = (self._scan_size.width + flyback_pixels) * camera_exposure
+            self.__frame_time = self._scan_size.height * (self._scan_size.width + flyback_pixels) * camera_exposure
+        else:
+            pixel_time_us = self._scan_frame_parameters.pixel_time_us
+            flyback_pixels = scan_hardware_source.calculate_flyback_pixels(self._scan_frame_parameters)
+            line_time = (self._scan_size.width + flyback_pixels) * pixel_time_us / 1E6
+            self.__frame_time = self._scan_size.height * (self._scan_size.width + flyback_pixels) * pixel_time_us / 1E6
 
         # the time which the watchdog allows between updates.
         self.__timeout = max(60.0, 3.0 * (self.__frame_time + self._scan_size.height * AC_LINE_PERIOD))
@@ -2620,8 +2648,9 @@ class _ScanAcquisitionExecutor(AcquisitionExecutor.AcquisitionExecutor):
 
     @property
     def estimated_duration(self) -> float | None:
-        # a line which is synchronized with the AC mains waits half a period on average.
-        ac_line_wait = self._scan_size.height * AC_LINE_PERIOD / 2 if self._scan_frame_parameters.ac_line_sync else 0.0
+        # a line which is synchronized with the AC mains waits half a period on average. the estimate of a synchronized scan
+        # through a data stream leaves that wait out, and so does that of a scan which follows a camera's clock.
+        ac_line_wait = self._scan_size.height * AC_LINE_PERIOD / 2 if self._scan_frame_parameters.ac_line_sync and not self._camera_clock else 0.0
         return (self.__frame_time + ac_line_wait) * self._count
 
     @property
@@ -2881,10 +2910,14 @@ class ScanFrameAcquisitionExecutor(_ScanAcquisitionExecutor):
     record has finished raises the record's failure, or an error if a channel has fewer rows than the frame.
 
     The abort wait, if given, replaces the time which the executor waits for the scan to stop.
+
+    With a camera clock, prepare has the scan device prepare the frame parameters for the camera, and the scan then waits
+    at each pixel, flyback included, for a frame of the camera, which the caller acquires.
     """
 
-    def __init__(self, scan_hardware_source: ScanHardwareSource, scan_frame_parameters: ScanFrameParameters, channel_indexes: typing.Sequence[int], *, abort_wait: float | None = None) -> None:
-        super().__init__(scan_hardware_source, scan_frame_parameters, 1, channel_indexes)
+    def __init__(self, scan_hardware_source: ScanHardwareSource, scan_frame_parameters: ScanFrameParameters, channel_indexes: typing.Sequence[int], *, abort_wait: float | None = None,
+                 camera_clock: CameraClock | None = None) -> None:
+        super().__init__(scan_hardware_source, scan_frame_parameters, 1, channel_indexes, camera_clock=camera_clock)
         if abort_wait is not None:
             self._abort_wait = abort_wait
 
@@ -2901,6 +2934,10 @@ class ScanFrameAcquisitionExecutor(_ScanAcquisitionExecutor):
         self.__data_channel_listener: Event.EventListener | None = None
         self.__record_task: HardwareSource.RecordTask | None = None
 
+        # the number of flyback pixels of the frame parameters which the scan device prepares for a camera clock. prepare sets
+        # it on a worker thread, and a caller reads it after prepare returns.
+        self.__flyback_pixels: int | None = None
+
         # the rows which the executor has sent of each channel. they are confined to the event loop thread, which sends the
         # updates and reads the completed count.
         self.__sent_rows = {channel: 0 for channel in self._channels.values()}
@@ -2916,6 +2953,17 @@ class ScanFrameAcquisitionExecutor(_ScanAcquisitionExecutor):
     def completed_count(self) -> int:
         return min(self.__sent_rows.values(), default=0) * self._scan_size.width
 
+    @property
+    def flyback_pixels(self) -> int:
+        """Return the number of flyback pixels in each line of the frame parameters which the scan device prepares for the camera.
+
+        The camera which clocks the scan takes a frame at each of them. Raises AcquisitionExecutorStateError before prepare,
+        and for an executor without a camera clock or without channels, whose prepare doesn't prepare the scan for a camera.
+        """
+        if self.__flyback_pixels is None:
+            raise AcquisitionExecutor.AcquisitionExecutorStateError(f"{type(self).__name__} has flyback pixels only once it has prepared a scan which follows a camera's clock.")
+        return self.__flyback_pixels
+
     # runs on a worker thread.
     def _prepare(self) -> None:
         if not self._channels:
@@ -2929,6 +2977,11 @@ class ScanFrameAcquisitionExecutor(_ScanAcquisitionExecutor):
         if drift_tracker:
             delta_nm = drift_tracker.predict_drift(DateTime.utcnow())
             self._scan_frame_parameters.center_nm = Geometry.FloatPoint.make(self._scan_frame_parameters.center_nm) - delta_nm
+        # the camera_id tells the scan device which camera clocks the scan. the flyback can depend on the pixel time which
+        # the scan device sets.
+        if self._camera_clock:
+            self._scan_hardware_source.scan_device.prepare_synchronized_scan(self._scan_frame_parameters, camera_exposure_ms=self._camera_clock.exposure_ms, camera_id=self._camera_clock.camera_id)
+            self.__flyback_pixels = self._scan_hardware_source.calculate_flyback_pixels(self._scan_frame_parameters)
 
     # runs on a worker thread. the record waits until it starts, or until it fails to start within its timeout, which is
     # that of a single frame through a data stream.
