@@ -151,6 +151,27 @@ class TestAcquisitionExecutorClass(unittest.TestCase):
         self._test_setup = typing.cast(typing.Any, None)
         AcquisitionTestContext.end_leaks(self)
 
+    def test_new_data_of_a_scan_is_a_view_of_its_pixels(self) -> None:
+        # a device which delivers the frames of a scan of 3 rows of 4 pixels, with 2 flyback frames at the start of each
+        # row. each frame of 2 x 5 pixels holds its index.
+        source_layout = AcquisitionExecutor.SourceLayout(6, 2)
+        frames = numpy.zeros((18, 2, 5), numpy.float32) + numpy.arange(18, dtype=numpy.float32)[:, numpy.newaxis, numpy.newaxis]
+        frame_indexes = numpy.arange(18, dtype=numpy.float32).reshape(3, 6)[:, 2:]
+        data_metadata = DataAndMetadata.DataMetadata(data_shape=(1, 3, 4, 2, 5), data_dtype=numpy.float32, data_descriptor=DataAndMetadata.DataDescriptor(True, 2, 2))
+        # the start of a row, the rest of that row, and two whole rows.
+        for rows, columns in ((slice(1, 2), slice(0, 3)), (slice(1, 2), slice(3, 4)), (slice(0, 2), slice(0, 4))):
+            # the data holds the frames flat, only up to the last new pixel, or in rows.
+            frame_count = (rows.stop - 1) * 6 + 2 + columns.stop
+            for data_name, data in (("flat, arrived", frames[:frame_count]), ("rows", frames.reshape(3, 6, 2, 5))):
+                with self.subTest(data=data_name, rows=rows, columns=columns):
+                    data_slice = (rows, columns, slice(None), slice(None))
+                    channel_update = AcquisitionExecutor.ChannelUpdate(data, data_slice, (slice(0, 1),) + data_slice, data_metadata, source_layout)
+                    new_data = channel_update.get_new_data()
+                    expected_data = numpy.broadcast_to(frame_indexes[rows, columns][numpy.newaxis, :, :, numpy.newaxis, numpy.newaxis], new_data.shape)
+                    self.assertEqual((1, rows.stop - rows.start, columns.stop - columns.start, 2, 5), new_data.shape)
+                    self.assertTrue(numpy.array_equal(expected_data, new_data), f"the new data isn't the frames of the new pixels: {new_data[0, :, :, 0, 0].tolist()}")
+                    self.assertTrue(numpy.shares_memory(frames, new_data), "the new data is a copy")
+
     def test_camera_sequence_full_frame(self) -> None:
         with AcquisitionTestContext.test_context() as test_context:
             camera_hardware_source = test_context.camera_hardware_source

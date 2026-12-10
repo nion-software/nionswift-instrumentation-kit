@@ -130,8 +130,10 @@ class ExitNode(ProcessingNode):
         self.__sink = sink
 
     def _receive(self, channel: AcquisitionExecutor.ExecutorChannel, channel_update: AcquisitionExecutor.ChannelUpdate, is_frame_complete: bool) -> None:
+        # a sink doesn't read a source layout, so it receives only the new data.
+        new_data = channel_update.get_new_data()
         dest_slice = channel_update.dest_slice if channel_update.dest_slice is not None else channel_update.data_slice
-        self.__sink.update(channel_update.data, channel_update.data_slice, dest_slice, channel_update.metadata, is_frame_complete)
+        self.__sink.update(new_data, (slice(None),) * new_data.ndim, dest_slice, channel_update.metadata, is_frame_complete)
         self._forward(channel, channel_update, is_frame_complete)
 
     def _track_finished(self, track_id: str) -> None:

@@ -32,6 +32,7 @@ class NumpyAssembledDataSink(ProcessingNetwork.AssembledDataSink):
 
     def __init__(self) -> None:
         self.data: numpy.typing.NDArray[typing.Any] | None = None
+        self.updated_data = list[numpy.typing.NDArray[typing.Any]]()
         self.is_finished = False
 
     def update(self, data: numpy.typing.NDArray[typing.Any], src_slice: AcquisitionExecutor.SliceType, dest_slice: AcquisitionExecutor.SliceType,
@@ -39,6 +40,7 @@ class NumpyAssembledDataSink(ProcessingNetwork.AssembledDataSink):
         if self.data is None:
             self.data = numpy.zeros(data_metadata.data_shape, data_metadata.data_dtype)
         self.data[dest_slice] = data[src_slice]
+        self.updated_data.append(data)
 
     def finish(self) -> None:
         self.is_finished = True
@@ -117,6 +119,23 @@ class TestProcessingNetworkClass(unittest.TestCase):
         network.detach()
         self.assertTrue(good_track.is_aborted)
         self.assertTrue(scan_track.is_aborted)
+
+    def test_exit_node_writes_the_new_pixels_of_a_scan(self) -> None:
+        # a device which delivers the frames of a scan of 3 rows of 3 pixels flat, with 1 flyback frame at the start of each
+        # row. each spectrum of 4 channels holds the index of its frame. the device has delivered two rows and two pixels of
+        # the third.
+        frames = numpy.zeros((11, 4), numpy.float32) + numpy.arange(11, dtype=numpy.float32)[:, numpy.newaxis]
+        data_metadata = DataAndMetadata.DataMetadata(data_shape=(1, 3, 3, 4), data_dtype=numpy.float32, data_descriptor=DataAndMetadata.DataDescriptor(True, 2, 1))
+        sink = NumpyAssembledDataSink()
+        exit_node = ProcessingNetwork.ExitNode(sink)
+        for rows, columns in ((slice(0, 2), slice(0, 3)), (slice(2, 3), slice(0, 2))):
+            data_slice = (rows, columns, slice(None))
+            channel_update = AcquisitionExecutor.ChannelUpdate(frames, data_slice, (slice(0, 1),) + data_slice, data_metadata, AcquisitionExecutor.SourceLayout(4, 1))
+            exit_node.receive(CHANNEL, channel_update, False)
+        expected_data = numpy.broadcast_to(numpy.array([[1, 2, 3], [5, 6, 7], [9, 10, 0]], numpy.float32)[numpy.newaxis, :, :, numpy.newaxis], (1, 3, 3, 4))
+        assert sink.data is not None
+        self.assertTrue(numpy.array_equal(expected_data, sink.data), f"the result doesn't hold the new pixels: {sink.data[0, :, :, 0].tolist()}")
+        self.assertTrue(all(numpy.shares_memory(frames, data) for data in sink.updated_data), "the sink receives a copy of the new data")
 
     def test_data_item_sink_is_live_until_its_track_ends(self) -> None:
         with TestContext.create_memory_context() as test_context:

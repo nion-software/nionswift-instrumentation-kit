@@ -2502,13 +2502,15 @@ class DataStreamAcquisitionBackend(AcquisitionBackend):
 
 # return the metadata of the result of an acquisition from that of the executor's frames, which have a leading frame axis.
 # the result makes that axis a sequence axis with an empty calibration, or drops it for a single frame, and is float32,
-# as the result of a camera or a scan through a data stream is.
+# as the result of a camera or a scan through a data stream is. the result of a single frame keeps the collection axes
+# of data whose frame axis is a sequence axis, such as a camera's frames at the pixels of a scan.
 def _make_result_data_metadata(is_single_frame: bool, data_metadata: DataAndMetadata.DataMetadata) -> DataAndMetadata.DataMetadata:
     dimensional_calibrations = list(data_metadata.dimensional_calibrations)
     if is_single_frame:
+        collection_dimension_count = data_metadata.collection_dimension_count if data_metadata.is_sequence else 0
         data_shape = tuple(data_metadata.data_shape[1:])
         dimensional_calibrations = dimensional_calibrations[1:]
-        data_descriptor = DataAndMetadata.DataDescriptor(False, 0, len(data_shape))
+        data_descriptor = DataAndMetadata.DataDescriptor(False, collection_dimension_count, len(data_shape) - collection_dimension_count)
     else:
         data_shape = tuple(data_metadata.data_shape)
         dimensional_calibrations[0] = Calibration.Calibration()
@@ -2527,17 +2529,21 @@ def _make_result_update(is_single_frame: bool, channel_update: AcquisitionExecut
     data = channel_update.data
     data_slice = channel_update.data_slice
     dest_slice = channel_update.dest_slice
+    source_layout = channel_update.source_layout
     if is_single_frame:
-        data = data[0]
-        data_slice = data_slice[1:]
         dest_slice = dest_slice[1:] if dest_slice is not None else None
+        # the data slice of an update with a source layout has no frame axis.
+        if source_layout is None:
+            data = data[0]
+            data_slice = data_slice[1:]
+    result_update = AcquisitionExecutor.ChannelUpdate(data, data_slice, dest_slice, data_metadata, source_layout)
     # the result is float32, so the new data of a device of another data type is converted. the rest of the data isn't,
     # since the device may go on writing it.
     if data.dtype != numpy.float32:
+        new_data = result_update.get_new_data().astype(numpy.float32)
         dest_slice = dest_slice if dest_slice is not None else data_slice
-        data = data[data_slice].astype(numpy.float32)
-        data_slice = (slice(None),) * data.ndim
-    return AcquisitionExecutor.ChannelUpdate(data, data_slice, dest_slice, data_metadata)
+        result_update = AcquisitionExecutor.ChannelUpdate(new_data, (slice(None),) * new_data.ndim, dest_slice, data_metadata)
+    return result_update
 
 
 class ExecutorPanelAcquisition(PanelAcquisition):
