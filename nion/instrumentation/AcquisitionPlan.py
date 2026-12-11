@@ -39,7 +39,7 @@ def estimate_plan(step: AcquisitionDescription.UnitStep) -> PlanEstimate:
 
     The estimate builds the executor of each track entry, which doesn't call the devices.
 
-    Raises ValueError if the builder refuses the unit step.
+    Raises ValueError if the builder refuses the unit step, or if building one of its executors raises ValueError.
     """
     duration: float | None = 0.0
     storage_bytes = 0
