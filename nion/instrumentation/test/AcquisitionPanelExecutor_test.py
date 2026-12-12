@@ -495,6 +495,98 @@ def scan_snapshot(scenario: ScanScenario, *, is_executor_backend: bool) -> dict[
             scan_hardware_source.stop_playing(sync_timeout=3.0)
 
 
+# a synchronized scan of the Basic method, which a comparison runs on each backend. the camera's exposure is 5 ms.
+@dataclasses.dataclass(frozen=True)
+class SynchronizedScenario:
+    # the camera channel of the panel: ronchigram, or eels_spectrum or eels_image of the EELS camera.
+    camera_channel_id: str
+    # the indexes of the scan's enabled channels, of which 0 is HAADF and 1 is MAADF.
+    channel_indexes: tuple[int, ...] = (0,)
+    # the area of the scan: frame, subscan for the middle quarter of the frame, or line scan for a diagonal line.
+    scan_area: str = "frame"
+
+
+def synchronized_snapshot(scenario: SynchronizedScenario, *, is_executor_backend: bool) -> dict[str, object]:
+    """Run the scenario's synchronized scan on a backend, as a script does, and return what a user or a script sees afterwards.
+
+    The acquisition runs in a fresh test context with a frame index camera and a pixel index scan. The camera bins by 1, has
+    a current exposure of 20 ms, and delivers 5 frames of the panel's 5 ms exposure in each update. The panel scans 3 lines
+    of 6 pixels in the scan context of 50 x 100 pixels and 100 nm, or the scenario's subscan or line scan.
+
+    Returns a dict from the name of each field to its value: each key of the scan's record frame parameters and of the
+    camera's current frame parameters before the acquisition; the time and size which the panel estimates before the
+    acquisition; whether the acquisition succeeded; the title of the camera's result and of each scan channel's result, as
+    the acquisition's data item map keys them; the number of data items, and for each data item, named by its title,
+    whether it is live, its data as nested lists, its data type, descriptor and calibrations, and each key of its metadata
+    and session metadata; each key of the scan's current and record frame parameters and of the camera's current frame
+    parameters; whether the scan is recording; whether the scan's and the camera's views are playing; and whether the
+    instrument is in its synchronized state.
+    """
+    is_eels = scenario.camera_channel_id != "ronchigram"
+    configuration = FrameIndexPixelIndexScanAcquisitionTestContextConfiguration(is_eels=is_eels, camera_class=AcquisitionTestContextConfiguration.FrameIndexCamera)
+    with AcquisitionTestContext.test_context(configuration, is_eels=is_eels) as test_context, backend_choice_feature_enabled():
+        document_controller = test_context.document_controller
+        document_model = test_context.document_model
+        scan_hardware_source = test_context.scan_hardware_source
+        camera_hardware_source = test_context.camera_hardware_source
+        camera_frame_parameters = camera_hardware_source.get_current_frame_parameters()
+        camera_frame_parameters.binning = 1
+        camera_frame_parameters.exposure_ms = 20
+        camera_hardware_source.set_current_frame_parameters(camera_frame_parameters)
+        camera_hardware_source._update_period_for_testing = 0.0275
+        scan_context = scan_hardware_source.scan_context
+        scan_context.fov_nm = 100.0
+        scan_context.size = Geometry.IntSize(50, 100)
+        scan_context.rotation_rad = 0.0
+        scan_context.center_nm = Geometry.FloatPoint(0, 0)
+        for channel_index in range(scan_hardware_source.channel_count):
+            scan_hardware_source.set_channel_enabled(channel_index, channel_index in scenario.channel_indexes)
+        if scenario.scan_area == "subscan":
+            scan_hardware_source.subscan_region = Geometry.FloatRect.from_tlhw(0.25, 0.25, 0.5, 0.5)
+            scan_hardware_source.subscan_enabled = True
+        elif scenario.scan_area == "line scan":
+            scan_hardware_source.line_scan_vector = ((0.25, 0.25), (0.75, 0.75))
+            scan_hardware_source.line_scan_enabled = True
+        with contextlib.closing(make_synchronized_scan_controller(document_controller, scan_hardware_source, camera_hardware_source, scenario.camera_channel_id,
+                                                                  is_executor_backend=is_executor_backend)) as acquisition_controller:
+            snapshot = flatten_fields("scan record frame parameters before ", scan_hardware_source.get_record_frame_parameters().as_dict())
+            snapshot.update(flatten_fields("camera frame parameters before ", camera_hardware_source.get_current_frame_parameters().as_dict()))
+            snapshot["estimated time"] = acquisition_controller.time_usage_model.value
+            snapshot["estimated size"] = acquisition_controller.space_usage_model.value
+            acquire_task = document_controller.event_loop.create_task(acquisition_controller._acquire())
+            if not run_periodic_until(document_controller, acquire_task.done):
+                raise TimeoutError("The acquisition didn't finish.")
+            # the acquisition's tasks end during the next periodic.
+            document_controller.periodic()
+            acquire_result = acquire_task.result()
+            snapshot["acquisition succeeded"] = acquire_result.success
+            camera_result = acquire_result.data_item_map.get(Acquisition.Channel(camera_hardware_source.hardware_source_id))
+            snapshot["camera result title"] = camera_result.title if camera_result else None
+            scan_results = [acquire_result.data_item_map.get(Acquisition.Channel(scan_hardware_source.hardware_source_id, str(channel_index))) for channel_index in scenario.channel_indexes]
+            snapshot["scan result titles"] = [scan_result.title if scan_result else None for scan_result in scan_results]
+            snapshot["data item count"] = len(document_model.data_items)
+            for data_item in document_model.data_items:
+                xdata = data_item.xdata
+                assert xdata
+                prefix = f"data item {data_item.title} "
+                snapshot[prefix + "is live"] = data_item.is_live
+                snapshot[prefix + "data"] = xdata.data.tolist()
+                snapshot[prefix + "data type"] = str(xdata.data_dtype)
+                snapshot[prefix + "data descriptor"] = xdata.data_descriptor
+                snapshot[prefix + "intensity calibration"] = xdata.intensity_calibration
+                snapshot[prefix + "dimensional calibrations"] = list(xdata.dimensional_calibrations)
+                snapshot.update(flatten_fields(prefix + "metadata ", data_item.metadata))
+                snapshot.update(flatten_fields(prefix + "session metadata ", data_item.session_metadata))
+            snapshot.update(flatten_fields("scan frame parameters ", scan_hardware_source.get_current_frame_parameters().as_dict()))
+            snapshot.update(flatten_fields("scan record frame parameters ", scan_hardware_source.get_record_frame_parameters().as_dict()))
+            snapshot.update(flatten_fields("camera frame parameters ", camera_hardware_source.get_current_frame_parameters().as_dict()))
+            snapshot["scan is recording"] = scan_hardware_source.is_recording
+            snapshot["scan view is playing"] = scan_hardware_source.is_playing
+            snapshot["camera view is playing"] = camera_hardware_source.is_playing
+            snapshot["instrument is synchronized"] = test_context.instrument._is_synchronized
+            return snapshot
+
+
 # an acquisition controller in a widget, as the panel makes it, with the given device and method components selected the
 # way the test dialog selects them, together with its configuration. the widget makes the handlers of the series and
 # tableau controls, through which a change of a control's values reaches the estimate. the preferences offer defocus as
@@ -1873,6 +1965,61 @@ class TestAcquisitionPanelExecutorClass(unittest.TestCase):
                 sequence_snapshot = scan_snapshot(ScanScenario("sequence-acquire", scan_area=scan_area), is_executor_backend=True)
                 sequence_calibrations = typing.cast(list[Calibration.Calibration], sequence_snapshot["data item Sequence HAADF 1 dimensional calibrations"])
                 self.assertEqual(sequence_calibrations[1:], snapshot["data item Acquire HAADF 1 dimensional calibrations"])
+
+    # run the synchronized scenario on each backend, and check each field of the executor backend's snapshot against the
+    # data stream backend's, in a subtest which names the field.
+    def __assert_synchronized_backends_agree(self, scenario: SynchronizedScenario) -> None:
+        expected_snapshot = synchronized_snapshot(scenario, is_executor_backend=False)
+        snapshot = synchronized_snapshot(scenario, is_executor_backend=True)
+        camera_result_title = typing.cast(str, expected_snapshot["camera result title"])
+        scan_result_titles = typing.cast(list[str], expected_snapshot["scan result titles"])
+        result_titles = [camera_result_title] + scan_result_titles
+        # the camera's result names the scan of the scan's results.
+        scan_ids = {snapshot[f"data item {title} metadata scan.scan_id"] for title in result_titles}
+        self.assertEqual(1, len(scan_ids), "the camera result and the scan results name different scans")
+        for title in scan_result_titles:
+            # the data stream backend records the valid rows of the frame's first update, which are fewer than the
+            # frame's rows when the frame arrives in several updates.
+            for valid_rows_key in ("hardware_source.valid_rows", "scan.valid_rows"):
+                expected_snapshot[f"data item {title} metadata {valid_rows_key}"] = len(typing.cast(list[object], expected_snapshot[f"data item {title} data"]))
+        # the camera result's scan metadata has the pixel time which the scan prepares for the camera, as the scan
+        # results' metadata has, where the data stream backend records the scan's own pixel time.
+        pixel_time_key = "metadata scan.scan_device_parameters.pixel_time_us"
+        expected_snapshot[f"data item {camera_result_title} {pixel_time_key}"] = expected_snapshot[f"data item {scan_result_titles[0]} {pixel_time_key}"]
+        if scenario.scan_area == "line scan":
+            # the results of a line scan have the scan's calibrations of a frame in a sequence, which the scan's own data
+            # item has, where the data stream backend gives them the calibrations of a single frame.
+            scan_calibrations = typing.cast(list[Calibration.Calibration], expected_snapshot["data item Scan (HAADF Subscan) dimensional calibrations"])
+            for title in result_titles:
+                calibrations = typing.cast(list[Calibration.Calibration], expected_snapshot[f"data item {title} dimensional calibrations"])
+                expected_snapshot[f"data item {title} dimensional calibrations"] = scan_calibrations + calibrations[2:]
+        # the scan's id and the id of the record which scans the frame are new for each acquisition.
+        for field in list(expected_snapshot.keys() | snapshot.keys()):
+            if field.endswith((" metadata scan.scan_id", " metadata hardware_source.view_id")):
+                for compared_snapshot in (expected_snapshot, snapshot):
+                    if field in compared_snapshot:
+                        compared_snapshot[field] = "(an id)"
+        for field in sorted(expected_snapshot.keys() | snapshot.keys()):
+            with self.subTest(field=field):
+                self.assertEqual(expected_snapshot.get(field, "(missing)"), snapshot.get(field, "(missing)"), f"the executor backend's {field} differs from the data stream backend's")
+
+    def test_backends_agree_on_each_synchronized_camera_channel(self) -> None:
+        for camera_channel_id in ("ronchigram", "eels_spectrum", "eels_image"):
+            scenario = SynchronizedScenario(camera_channel_id)
+            with self.subTest(scenario=scenario):
+                self.__assert_synchronized_backends_agree(scenario)
+
+    def test_backends_agree_on_synchronized_scan_channels(self) -> None:
+        for channel_indexes in ((0, 1), (1,)):
+            scenario = SynchronizedScenario("eels_spectrum", channel_indexes=channel_indexes)
+            with self.subTest(scenario=scenario):
+                self.__assert_synchronized_backends_agree(scenario)
+
+    def test_backends_agree_on_a_synchronized_subscan_and_line_scan(self) -> None:
+        for scan_area in ("subscan", "line scan"):
+            scenario = SynchronizedScenario("eels_spectrum", scan_area=scan_area)
+            with self.subTest(scenario=scenario):
+                self.__assert_synchronized_backends_agree(scenario)
 
     def test_panel_reports_why_the_checked_backend_refuses(self) -> None:
         test_context, _ = self.__frame_index_test_context()
