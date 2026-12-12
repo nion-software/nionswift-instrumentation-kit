@@ -75,7 +75,10 @@ class Instrument(stem_controller.STEMController):
         self.__edxs_shape = Geometry.IntSize(1, 2048)  # a silicon drift detector, whose spectrum is a single row of channels
         self.__probe_position: typing.Optional[Geometry.FloatPoint] = None
         self.__live_probe_position: typing.Optional[Geometry.FloatPoint] = None
+
+        # whether the instrument is in its synchronized state, and the camera which the synchronized state names.
         self._is_synchronized = False
+        self._synchronized_camera: HardwareSource.HardwareSource | None = None
 
         # the scan context of the last scan. a thread which sets the scan device's frame parameters or starts a frame
         # writes it, and a camera thread reads it. replacing the reference is atomic, so a reader gets either the
@@ -127,9 +130,11 @@ class Instrument(stem_controller.STEMController):
 
     def _enter_synchronized_state(self, scan_controller: HardwareSource.HardwareSource, *, camera: typing.Optional[HardwareSource.HardwareSource] = None) -> None:
         self._is_synchronized = True
+        self._synchronized_camera = camera
 
     def _exit_synchronized_state(self, scan_controller: HardwareSource.HardwareSource, *, camera: typing.Optional[HardwareSource.HardwareSource] = None) -> None:
         self._is_synchronized = False
+        self._synchronized_camera = None
 
     def camera_sensor_dimensions(self, camera_type: str) -> typing.Tuple[int, int]:
         if camera_type == "ronchigram":

@@ -1,5 +1,6 @@
 import asyncio
 import threading
+import time
 import typing
 import unittest
 
@@ -9,6 +10,7 @@ from nion.data import DataAndMetadata
 from nion.instrumentation import AcquisitionExecutor
 from nion.instrumentation import AcquisitionOrchestrator
 from nion.instrumentation import AcquisitionTrack
+from nion.instrumentation import SynchronizedAcquisitionExecutor
 from nion.instrumentation import camera_base
 from nion.instrumentation.test import AcquisitionTestContext
 from nion.instrumentation.test import AcquisitionTestContextConfiguration
@@ -123,6 +125,20 @@ class TestAcquisitionTrackClass(unittest.TestCase):
         with self.assertRaisesRegex(AcquisitionExecutor.AcquisitionTimeoutError, "stalled"):
             run_with_timeout(orchestrator.run())
         self.assertTrue(stalled_track.is_aborted)
+
+    def test_synchronized_watchdog_ignores_finished_participants(self) -> None:
+        # a clock which stalls after its follower has finished fails the run within the clock's timeout, which is shorter
+        # than the follower's.
+        def build_step() -> AcquisitionExecutor.AcquisitionExecutor:
+            return SynchronizedAcquisitionExecutor.SynchronizedAcquisitionExecutor([FakeExecutor("scan", 1, timeout=3.0)], FakeExecutor("camera", 10, stall_after=2, timeout=0.05))
+
+        track = AcquisitionTrack.AcquisitionTrack("synchronized", [AcquisitionTrack.TrackEntry("0", build_step)])
+        orchestrator = AcquisitionOrchestrator.AcquisitionOrchestrator([track], tick_interval=0.001)
+        start_time = time.monotonic()
+        with self.assertRaises(AcquisitionExecutor.AcquisitionTimeoutError):
+            run_with_timeout(orchestrator.run())
+        elapsed_time = time.monotonic() - start_time
+        self.assertLess(elapsed_time, 1.0, f"the stalled clock failed the run after {elapsed_time:.2f} s, the timeout of its finished follower")
 
     def test_incomplete_executor_fails_its_track(self) -> None:
         # a device which reports that it is finished with fewer frames than it expected, as when it misses a trigger,

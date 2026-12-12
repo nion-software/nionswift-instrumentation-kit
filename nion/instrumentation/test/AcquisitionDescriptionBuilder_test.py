@@ -84,6 +84,44 @@ class TestAcquisitionDescriptionBuilderClass(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "a camera and a scan"):
             AcquisitionDescriptionBuilder.build_track_entries(AcquisitionDescription.UnitStep((camera_spec,), scan=scan_spec))
 
+    def test_builder_runs_a_scan_which_its_camera_clocks(self) -> None:
+        with AcquisitionTestContext.test_context(is_eels=True) as test_context:
+            scan_hardware_source = test_context.scan_hardware_source
+            camera_hardware_source = test_context.camera_hardware_source
+            scan_hardware_source.set_channel_enabled(1, True)
+            scan_frame_parameters = scan_hardware_source.get_current_frame_parameters()
+            scan_frame_parameters.size = Geometry.IntSize(3, 4)
+            scan_frame_parameters.pixel_time_us = 10.0
+            camera_frame_parameters = camera_hardware_source.get_current_frame_parameters()
+            camera_frame_parameters.binning = 1
+            camera_frame_parameters.exposure_ms = 2.0
+            spectrum_width = camera_hardware_source.get_expected_dimensions(camera_frame_parameters)[1]
+            camera_id = camera_hardware_source.hardware_source_id
+            camera_spec = AcquisitionDescription.CameraSpec(camera_id, camera_frame_parameters.as_dict(), (AcquisitionDescription.ChannelSpec("sum_project"),))
+            scan_spec = AcquisitionDescription.ScanSpec(scan_hardware_source.hardware_source_id, scan_frame_parameters.as_dict(), (0, 1))
+            unit_step = AcquisitionDescription.UnitStep((camera_spec,), scan=scan_spec, clock=AcquisitionDescription.ClockSpec(camera_id))
+            scan_channels = {AcquisitionExecutor.ExecutorChannel(scan_hardware_source.hardware_source_id, channel_index) for channel_index in (0, 1)}
+            expected_data_shapes = {channel: (1, 3, 4) for channel in scan_channels} | {AcquisitionExecutor.ExecutorChannel(camera_id): (1, 3, 4, spectrum_width)}
+            # the camera's current binning of 2 and the scan's current size of 256 x 256 differ from the spec's, so that the
+            # footprints tell the spec's frame parameters from the current ones.
+            footprints = AcquisitionDescriptionBuilder.build_track_entries(unit_step)[0].build().channel_footprints
+            self.assertEqual(expected_data_shapes, {channel: footprint.data_shape for channel, footprint in footprints.items()})
+            self.assertEqual(set(expected_data_shapes), set(run_unit_step(unit_step)))
+
+    def test_unsupported_synchronized_steps_are_refused(self) -> None:
+        channel_specs = (AcquisitionDescription.ChannelSpec(None),)
+        camera_spec = AcquisitionDescription.CameraSpec("eels", dict(), channel_specs)
+        scan_spec = AcquisitionDescription.ScanSpec("scan", dict(), (0,))
+        camera_clock = AcquisitionDescription.ClockSpec("eels")
+        unit_steps = (
+            ("burst count", AcquisitionDescription.UnitStep((camera_spec,), 2, scan=scan_spec, clock=camera_clock), "burst count of 2"),
+            ("two cameras", AcquisitionDescription.UnitStep((camera_spec, AcquisitionDescription.CameraSpec("ronchigram", dict(), channel_specs)), scan=scan_spec, clock=camera_clock), "2 cameras"),
+        )
+        for name, unit_step, message in unit_steps:
+            with self.subTest(name):
+                with self.assertRaisesRegex(ValueError, message):
+                    AcquisitionDescriptionBuilder.build_track_entries(unit_step)
+
 
 if __name__ == "__main__":
     unittest.main()

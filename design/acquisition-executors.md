@@ -9,7 +9,7 @@ The modules of the executors are experimental, and their interface may change fr
 An acquisition passes through these layers, from its description to its data items:
 
 ```
-AcquisitionDescription.py         UnitStep, CameraSpec, ChannelSpec, ScanSpec: what to acquire
+AcquisitionDescription.py         UnitStep, CameraSpec, ChannelSpec, ScanSpec, ClockSpec: what to acquire
         |  AcquisitionDescriptionBuilder.build_track_entries(step)
         v
 AcquisitionTrack.py               TrackEntry(step_id, build): the entries of a track, run one at a time
@@ -37,7 +37,7 @@ The track fails an executor which goes longer than its `timeout` without an upda
 
 `camera_base.CameraAcquisitionExecutor` acquires a sequence of frames through the hardware source's `acquire_sequence_*` methods.
 
-Its metadata is that of a camera sequence through a data stream: the camera's properties from `update_camera_properties`, without the frame number, integration count and valid rows, and the instrument's properties gathered in `prepare`.
+Its metadata is that of a camera sequence through a data stream: the camera's properties from `update_camera_properties`, without the frame number, integration count and valid rows, and the instrument's properties, which `prepare` gathers unless the executor is given them.
 
 `abort` cancels the camera, waits for the polling thread, and ends the sequence if it began. It doesn't end a sequence which failed to begin, since no caller of the camera's sequence methods does, and it doesn't call a camera which is still in `acquire_sequence_continue` once the wait is over.
 
@@ -60,6 +60,16 @@ The scan reports its rows on its acquisition thread. The record runs on a thread
 A line which is synchronized with the AC mains waits up to one period before it starts, and the executors take the period as 20 ms, that of 50 Hz mains. The watchdog allows 60 s between updates, as a scan through a data stream does, or three frames with that wait at each line if that is longer. The scan stops within a line of a cancel, so an abort waits for the record or the view for six lines with that wait, or for 10 s if that is longer. A record which outlives the wait goes to a daemon thread, which releases it once the record's thread has ended, so that a release of the executor on the event loop thread doesn't wait for the scan.
 
 With a `scan_base.CameraClock`, `ScanFrameAcquisitionExecutor` follows the clock of a camera: the scan waits at each pixel, flyback included, for a frame of the camera, as in a synchronized scan through a data stream. `prepare` has the scan device prepare the executor's frame parameters after the drift prediction, with the camera's id, so that only that camera's frames advance the scan. After `prepare`, `flyback_pixels` gives the flyback of the prepared frame parameters, so that a caller can give the camera's `camera_base.ScanLayout` the scan's flyback, as a synchronized scan through a data stream takes the flyback of a prepared copy. The executor doesn't acquire the camera's frames. `finish` and `abort` restore the scan's record frame parameters, which the record replaces. The estimate, watchdog and abort wait take the camera's exposure as the pixel time, with the flyback at that pixel time, and the estimate adds no AC wait, as the estimate of a synchronized scan through a data stream doesn't.
+
+### Synchronized scans
+
+`SynchronizedAcquisitionExecutor.SynchronizedAcquisitionExecutor` runs the executor of a clock device and the executors of the devices which follow it as one executor. It prepares and starts the followers before the clock, so that each follower is ready when the clock starts, and it finishes and aborts them in the same order. An abort aborts only the participants which prepared, and goes on to the next participant when one raises, so `prepare` and `start` don't undo a failure themselves. Each advance advances every participant which hasn't finished and sends at most one update, with the new data of all of them. The timeout is the largest of those of the participants which haven't finished, the estimated duration the largest of the participants', and the executor counts the units of the clock.
+
+`scan_base.make_camera_clock_synchronized_executor` returns such an executor of a single scan frame and a camera, which acquires what a synchronized scan through a data stream acquires. The scan is the follower and the camera the clock, so the scan prepares and starts first, and is waiting for the camera's first frame. Once the scan has prepared, the executor builds the camera's executor, with a `camera_base.ScanLayout` of the flyback of the frame parameters which the scan device prepared, and of the calibrations which the scan gives the frames of a sequence. Before `prepare`, a camera executor with the flyback of the scan's estimate gives the estimate and the footprints, so the estimate is that of a synchronized scan through a data stream. The camera's result has the scan's metadata and the instrument's, as through a data stream, except that the scan's metadata has the pixel time which the scan device prepared, as the scan's results do.
+
+`prepare` puts the instrument in its synchronized state with the camera and fires the scan's acquisition state changed event before the scan and the camera prepare, and `finish` and `abort` undo both after the scan and the camera finish or abort. After a camera which fails to begin, the track's abort leaves the synchronized state and restores both devices' frame parameters, which a synchronized scan through a data stream doesn't do. `advance` raises the error of a synchronized scan through a data stream, "Scan data is not arriving…", when the scan sends no data for the scan's partial timeout or 20 s, whichever is longer. The wait counts from the end of `start`, once the camera has begun, or from the scan's latest data, and it ends once the scan's frame is complete, so that a camera which is slow to begin or slow to deliver its last frames doesn't fail the scan. Through a data stream, the wait counts from prepare and goes on until the end. `make_camera_clock_synchronized_executor` raises `ValueError` for a scan with no channel, since the scan doesn't scan without a channel enabled.
+
+A `UnitStep` of a scan and a camera with an `AcquisitionDescription.ClockSpec` of the camera describes a scan which follows the camera's clock, and `build_track_entries` builds it as one track entry, whose executor is that of `make_camera_clock_synchronized_executor`. A `ClockSpec` can also name the scan, with the `ScanTrigger` which triggers the camera's frames, and the builder refuses that step and any other step of a scan and cameras.
 
 ## Tracks and the orchestrator
 
