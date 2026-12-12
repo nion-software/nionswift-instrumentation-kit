@@ -99,10 +99,35 @@ class ScanBoxSimulator(ScanDevice.ScanSimulatorLike):
         return self.__scan_data_generator.generate_scan_data(instrument, scan_frame_parameters)
 
 
+# a scan device whose flyback in each line is a function of the pixel time in microseconds, as a real scan's can be, and
+# whose simulator scans the flyback of each frame which the device starts.
+class PixelTimeFlybackScanDevice(ScanDevice.Device):
+
+    def __init__(self, device_id: str, device_name: str, instrument: InstrumentDevice.Instrument, scan_simulator: ScanBoxSimulator, flyback_pixels_fn: typing.Callable[[float], int]) -> None:
+        super().__init__(device_id, device_name, instrument, scan_simulator)
+        self.__scan_simulator = scan_simulator
+        self.__flyback_pixels_fn = flyback_pixels_fn
+
+    def calculate_flyback_pixels(self, frame_parameters: scan_base.ScanFrameParameters) -> int:
+        return self.__flyback_pixels_fn(frame_parameters.pixel_time_us)
+
+    # runs on the thread of the scan's acquisition.
+    def start_frame(self, is_continuous: bool) -> int:
+        self.__scan_simulator.flyback_pixels = self.calculate_flyback_pixels(self.current_frame_parameters)
+        return super().start_frame(is_continuous)
+
+
+# the scan module of a scan device whose scan box simulator takes the scan data generator and the advance pixel filter.
+# with a flyback pixels function, the device is a PixelTimeFlybackScanDevice, and otherwise its flyback is 2 pixels.
 class ScanModule(scan_base.ScanModule):
-    def __init__(self, instrument: InstrumentDevice.Instrument, device_id: str, scan_data_generator: ScanDevice.ScanDataGeneratorLike, *, advance_pixel_filter: typing.Callable[[int], bool] | None = None) -> None:
+    def __init__(self, instrument: InstrumentDevice.Instrument, device_id: str, scan_data_generator: ScanDevice.ScanDataGeneratorLike, *,
+                 advance_pixel_filter: typing.Callable[[int], bool] | None = None, flyback_pixels_fn: typing.Callable[[float], int] | None = None) -> None:
         self.stem_controller_id = instrument.instrument_id
-        self.device = ScanDevice.Device(device_id, "Scan", instrument, ScanBoxSimulator(scan_data_generator, advance_pixel_filter=advance_pixel_filter))
+        scan_simulator = ScanBoxSimulator(scan_data_generator, advance_pixel_filter=advance_pixel_filter)
+        if flyback_pixels_fn is not None:
+            self.device = PixelTimeFlybackScanDevice(device_id, "Scan", instrument, scan_simulator, flyback_pixels_fn)
+        else:
+            self.device = ScanDevice.Device(device_id, "Scan", instrument, scan_simulator)
         setattr(self.device, "priority", 20)
         scan_modes = (
             scan_base.ScanSettingsMode("Fast", "fast", ScanDevice.ScanFrameParameters(pixel_size=(256, 256), pixel_time_us=1, fov_nm=instrument.stage_size_nm * 0.1)),

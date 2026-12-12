@@ -459,6 +459,9 @@ class SequenceAcquisitionMethodComponentHandler(AcquisitionMethodComponentHandle
         return Acquisition.SequenceAcquisitionMethod(length)
 
     def get_executor_description(self, device_description: ExecutorAcquisitionDescription) -> ExecutorAcquisitionDescription | None:
+        # the executors don't run a sequence of synchronized scans.
+        if device_description.step.clock is not None:
+            return None
         count = max(1, self.configuration.count) if self.configuration.count else 1
         return dataclasses.replace(device_description, step=dataclasses.replace(device_description.step, burst_count=count), title_base=_("Sequence"))
 
@@ -1429,6 +1432,20 @@ class CameraSettingsModel(DeviceSettingsModel):
         return self.__camera_hardware_source_channel_model.value
 
 
+# return the camera spec of the camera settings, with their frame parameters and the processing of their channel, and the
+# name of the camera's signal, or None if the camera or its channel isn't available.
+def _make_camera_spec(camera_settings_model: CameraSettingsModel) -> tuple[AcquisitionDescription.CameraSpec, str] | None:
+    camera_hardware_source = camera_settings_model.camera_hardware_source
+    camera_frame_parameters = camera_settings_model.camera_frame_parameters
+    channel_description = Acquisition.hardware_source_channel_descriptions.get(camera_settings_model.camera_channel or str())
+    if not camera_hardware_source or not camera_frame_parameters or not channel_description:
+        return None
+    processing = channel_description.processing_id
+    camera_frame_parameters.processing = processing
+    camera_spec = AcquisitionDescription.CameraSpec(camera_hardware_source.hardware_source_id, camera_frame_parameters.as_dict(), (AcquisitionDescription.ChannelSpec(processing),))
+    return camera_spec, camera_hardware_source.get_signal_name(camera_frame_parameters)
+
+
 class CameraDetailsHandler(Declarative.Handler):
     """A declarative component handler for a row describing a camera device.
 
@@ -1575,7 +1592,8 @@ class SynchronizedScanAcquisitionDeviceComponentHandler(AcquisitionDeviceCompone
 
         self.__scan_width_listener = self.scan_width.property_changed_event.listen(scan_width_property_changed)
 
-        # the scan specifier changes with the subscan and the line scan, which change the estimate.
+        # the scan specifier changes with the subscan and the line scan, which change the estimate, and the drift settings, which
+        # decide whether the executor backend runs the scan.
         def scan_specifier_changed(scan_specifier: STEMController.ScanSpecifier | None) -> None:
             self.time_space_usage_changed_event.fire()
 
@@ -1707,6 +1725,32 @@ class SynchronizedScanAcquisitionDeviceComponentHandler(AcquisitionDeviceCompone
                                                            scan_hardware_source.drift_region,
                                                            scan_hardware_source.drift_rotation
                                                            )
+
+    def get_executor_description(self) -> ExecutorAcquisitionDescription | None:
+        camera_spec_and_name = _make_camera_spec(self._camera_settings_model)
+        scan_hardware_source = self.__scan_hardware_source_choice_model.hardware_source
+        scan_specifier = self.__scan_context_description_value_stream.value
+        # a scan width too small for a line of the scan context gives a scan of no pixels.
+        if not camera_spec_and_name or not isinstance(scan_hardware_source, scan_base.ScanHardwareSource) or not scan_specifier or not scan_specifier.size or not scan_specifier.scan_pixel_count:
+            return None
+        # the executors don't correct drift at intervals during a synchronized scan, and make_camera_clock_synchronized_executor
+        # raises ValueError for a scan with no channel, so the panel refuses both before Acquire.
+        channel_indexes = tuple(scan_hardware_source.get_enabled_channel_indexes())
+        if scan_specifier.drift_correction_enabled or not channel_indexes:
+            return None
+        camera_spec, camera_channel_name = camera_spec_and_name
+        camera_id = camera_spec.hardware_source_id
+        scan_id = scan_hardware_source.hardware_source_id
+        scan_frame_parameters = scan_hardware_source.apply_scan_context_subscan(scan_hardware_source.get_current_frame_parameters(), scan_specifier.size)
+        scan_spec = AcquisitionDescription.ScanSpec(scan_id, scan_frame_parameters.as_dict(), channel_indexes)
+        step = AcquisitionDescription.UnitStep((camera_spec,), scan=scan_spec, clock=AcquisitionDescription.ClockSpec(camera_id))
+        # the results are named and keyed as through a data stream.
+        operation_name = _("Synchronized")
+        scan_results = tuple(ExecutorResultDescription(AcquisitionExecutor.ExecutorChannel(scan_id, channel_index), f"{operation_name} {scan_hardware_source.get_channel_state(channel_index).name}",
+                                                       Acquisition.Channel(scan_id, str(channel_index)))
+                             for channel_index in channel_indexes)
+        camera_result = ExecutorResultDescription(AcquisitionExecutor.ExecutorChannel(camera_id), f"{operation_name} {camera_channel_name}", Acquisition.Channel(camera_id))
+        return ExecutorAcquisitionDescription(step, str(), scan_results + (camera_result,))
 
     def _set_scan_hardware_source(self, hardware_source_id: str, scan_width: int) -> None:
         hardware_sources = typing.cast(typing.Sequence[HardwareSource.HardwareSource], self.__scan_hardware_source_choice_model.hardware_source_choice.hardware_sources_model.value)
@@ -1869,16 +1913,11 @@ class CameraAcquisitionDeviceComponentHandler(AcquisitionDeviceComponentHandler)
         return camera_base.CameraAcquisitionDevice(camera_hardware_source, camera_frame_parameters, camera_channel)
 
     def get_executor_description(self) -> ExecutorAcquisitionDescription | None:
-        camera_hardware_source = self._camera_settings_model.camera_hardware_source
-        camera_frame_parameters = self._camera_settings_model.camera_frame_parameters
-        channel_description = Acquisition.hardware_source_channel_descriptions.get(self._camera_settings_model.camera_channel or str())
-        if not camera_hardware_source or not camera_frame_parameters or not channel_description:
+        camera_spec_and_name = _make_camera_spec(self._camera_settings_model)
+        if not camera_spec_and_name:
             return None
-        processing = channel_description.processing_id
-        camera_frame_parameters.processing = processing
-        hardware_source_id = camera_hardware_source.hardware_source_id
-        camera_spec = AcquisitionDescription.CameraSpec(hardware_source_id, camera_frame_parameters.as_dict(), (AcquisitionDescription.ChannelSpec(processing),))
-        channel_name = camera_hardware_source.get_signal_name(camera_frame_parameters)
+        camera_spec, channel_name = camera_spec_and_name
+        hardware_source_id = camera_spec.hardware_source_id
         result = ExecutorResultDescription(AcquisitionExecutor.ExecutorChannel(hardware_source_id), channel_name, Acquisition.Channel(hardware_source_id))
         return ExecutorAcquisitionDescription(AcquisitionDescription.UnitStep((camera_spec,)), str(), (result,))
 
