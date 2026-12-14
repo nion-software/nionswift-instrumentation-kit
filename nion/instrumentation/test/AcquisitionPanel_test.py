@@ -114,6 +114,35 @@ class SlowPrepareFrameIndexCamera(AcquisitionTestContextConfiguration.FrameIndex
         super().acquire_sequence_prepare(camera_frame_parameters, count, **kwargs)
 
 
+# a frame index simulator which records the instrument's value of the named control as each frame begins, before any
+# pause, so that a test can tell which value each frame had. its calibration units are those of a ronchigram. a test
+# reads the values only once the acquisition ends, when the camera's thread no longer appends to them.
+class ControlRecordingFrameIndexCameraSimulator(AcquisitionTestContextConfiguration.FrameIndexCameraSimulator):
+
+    def __init__(self, instrument: InstrumentDevice.Instrument, control_name: str) -> None:
+        super().__init__(("rad", "rad"), counts_per_electron=instrument.counts_per_electron)
+        self.__instrument = instrument
+        self.__control_name = control_name
+        self.control_values = list[float]()
+
+    # runs on the thread of the camera's acquisition.
+    def get_frame_data(self, readout_area: Geometry.IntRect, binning_shape: Geometry.IntSize, exposure_s: float,
+                       scan_context: stem_controller.ScanContext, probe_position: Geometry.FloatPoint | None) -> DataAndMetadata.DataAndMetadata:
+        self.control_values.append(self.__instrument.GetVal(self.__control_name))
+        return super().get_frame_data(readout_area, binning_shape, exposure_s, scan_context, probe_position)
+
+
+# a test configuration whose ronchigram camera is a frame index camera with a control recording simulator of the named
+# control.
+class ControlRecordingAcquisitionTestContextConfiguration(AcquisitionTestContextConfiguration.AcquisitionTestContextConfiguration):
+
+    def __init__(self, control_name: str) -> None:
+        super().__init__()
+        self.simulator = ControlRecordingFrameIndexCameraSimulator(self.instrument, control_name)
+        self.ronchigram_camera_device.close()
+        self.ronchigram_camera_device = AcquisitionTestContextConfiguration.FrameIndexCamera(self.ronchigram_camera_device_id, self.instrument, frame_index_simulator=self.simulator)
+
+
 # a scan data generator whose images hold the index of each pixel plus 1000 times the index of the image, counting from 0,
 # so that a test can tell where each image arrived. the scan generates an image for each enabled channel of each frame, in
 # the order of the channels.
@@ -233,8 +262,9 @@ def find_control_values(acquisition_configuration: AcquisitionPanel.AcquisitionC
 
 
 # an acquisition panel, as the workspace makes it, with a configuration and preferences of its own, which replace the
-# global ones until the panel closes. the preferences offer defocus and the energy offset as 1D controls. a camera device
-# id gives the configuration the camera of an earlier session.
+# global ones until the panel closes. the preferences offer defocus, the energy offset and the exposure as 1D controls,
+# each without a delay, and a Multiple looks up the last two. a camera device id gives the configuration the camera of
+# an earlier session.
 @contextlib.contextmanager
 def acquisition_panel(document_controller: DocumentController.DocumentController, *, camera_device_id: str | None = None) -> typing.Iterator[AcquisitionPanel.AcquisitionPanel]:
     old_acquisition_configuration = AcquisitionPanel.acquisition_configuration
@@ -247,7 +277,7 @@ def acquisition_panel(document_controller: DocumentController.DocumentController
         camera_component.camera_device_id = camera_device_id
         acquisition_configuration._append_item("acquisition_device_components", camera_component)
     acquisition_preferences = AcquisitionPreferences.AcquisitionPreferences(ApplicationData.ApplicationData())
-    for control_id, device_control_id in (("defocus", "C10"), ("energy_offset", "EELS_MagneticShift_Offset")):
+    for control_id, device_control_id in (("defocus", "C10"), ("energy_offset", "EELS_MagneticShift_Offset"), ("exposure", "exposure_ms")):
         control_customization = AcquisitionPreferences.ControlCustomizationSchema.create(None, {"control_id": control_id, "device_control_id": device_control_id, "delay": 0.0})
         acquisition_preferences._append_item("control_customizations", control_customization)
     AcquisitionPanel.acquisition_configuration = acquisition_configuration
@@ -784,6 +814,196 @@ class TestCameraControlClass(unittest.TestCase):
                 # five frames of 3 x 11 float32 pixels, and the sum of the second section.
                 self.assertAlmostEqual(0.025, acquisition_controller.time_usage_model.value, msg="the panel shows the wrong time for the sections")
                 self.assertEqual(792, acquisition_controller.space_usage_model.value, "the panel shows the wrong size for the sections")
+
+    def test_camera_series_puts_each_frame_at_its_index(self) -> None:
+        # the frame at each index of the result is the index times the frame of the case.
+        cases = (
+            ("ronchigram", False, "Ronchigram", numpy.ones((3, 11)), [Calibration.Calibration(scale=1.0, units="rad"), Calibration.Calibration(scale=1.0, units="rad")]),
+            # each spectrum is the sum of the three rows of its frame.
+            ("eels_spectrum", True, "EELS", numpy.full((11,), 3), [Calibration.Calibration(scale=1.0, units="eV")]),
+            ("eels_image", True, "EELS Image", numpy.ones((3, 11)), [Calibration.Calibration(), Calibration.Calibration(scale=1.0, units="eV")]),
+        )
+        for count in (3, 1):
+            for camera_channel_id, is_eels, signal_name, frame, frame_calibrations in cases:
+                with self.subTest(camera_channel_id=camera_channel_id, count=count):
+                    test_context, _ = self.__frame_index_test_context(is_eels=is_eels)
+                    with test_context:
+                        document_controller = test_context.document_controller
+                        camera_hardware_source = test_context.camera_hardware_source
+                        with acquisition_panel(document_controller) as panel:
+                            panel._activate_camera_acquire(camera_hardware_source.hardware_source_id, camera_channel_id, 0.005)
+                            panel._activate_series_acquire("defocus", AcquisitionPanel.ControlValues(count, 1e-9, 2e-9))
+                            acquire_task = document_controller.event_loop.create_task(panel._acquire())
+                            self.assertTrue(run_periodic_until(document_controller, acquire_task.done), "the series didn't finish")
+                            acquire_result = acquire_task.result()
+                            self.assertTrue(acquire_result.success, "the series failed")
+                            # the camera also records each frame into data items of its own, so the result comes from the map.
+                            self.assertEqual([Acquisition.Channel(camera_hardware_source.hardware_source_id)], list(acquire_result.data_item_map.keys()))
+                            data_item = acquire_result.data_item_map[Acquisition.Channel(camera_hardware_source.hardware_source_id)]
+                            self.assertEqual(f"1D Ramp {signal_name} 1", data_item.title)
+                            xdata = data_item.xdata
+                            assert xdata
+                            # a series of one frame gives a sequence of one frame, where a Sequence of one frame gives a
+                            # single frame.
+                            self.assertEqual(DataAndMetadata.DataDescriptor(True, 0, frame.ndim), xdata.data_descriptor, "the result isn't a sequence of frames")
+                            self.assertEqual(numpy.float32, xdata.data_dtype)
+                            expected_data = numpy.stack([frame_index * frame for frame_index in range(count)])
+                            self.assertTrue(numpy.array_equal(expected_data, xdata._data_ex), "a frame of the series is wrong or missing")
+                            self.assertEqual(Calibration.Calibration(units="counts"), xdata.intensity_calibration)
+                            self.assertEqual([Calibration.Calibration()] + frame_calibrations, list(xdata.dimensional_calibrations))
+                            self.assertFalse(data_item.is_live, "the result is still live after the series")
+
+    def test_camera_series_sets_the_control_for_each_frame(self) -> None:
+        configuration = ControlRecordingAcquisitionTestContextConfiguration("C10")
+        with AcquisitionTestContext.test_context(configuration) as test_context:
+            document_controller = test_context.document_controller
+            with acquisition_panel(document_controller) as panel:
+                panel._activate_camera_acquire(test_context.camera_hardware_source.hardware_source_id, "ronchigram", 0.005)
+                panel._activate_series_acquire("defocus", AcquisitionPanel.ControlValues(3, 1e-9, 2e-9))
+                acquisition_controller = panel._acquisition_controller
+                acquisition_controller.handle_button(typing.cast(typing.Any, None))
+                self.assertTrue(run_periodic_until(document_controller, lambda: not acquisition_controller.is_acquiring_model.value), "the series didn't finish")
+            # the series offsets the defocus of 500 nm which the instrument has when the series starts.
+            self.assertEqual([501.0, 503.0, 505.0], [round(defocus * 1e9, 6) for defocus in configuration.simulator.control_values], "a frame didn't have its defocus")
+            self.assertEqual(500.0, round(test_context.instrument.GetVal("C10") * 1e9, 6), "the series didn't restore the defocus")
+
+    def test_cancelled_camera_series_restores_the_control(self) -> None:
+        configuration = ControlRecordingAcquisitionTestContextConfiguration("C10")
+        simulator = configuration.simulator
+        # the camera pauses during the second of three frames, and the test presses the button again there.
+        simulator.pause_frame_index = 1
+        with AcquisitionTestContext.test_context(configuration) as test_context:
+            document_controller = test_context.document_controller
+            with acquisition_panel(document_controller) as panel:
+                panel._activate_camera_acquire(test_context.camera_hardware_source.hardware_source_id, "ronchigram", 0.005)
+                panel._activate_series_acquire("defocus", AcquisitionPanel.ControlValues(3, 1e-9, 2e-9))
+                acquisition_controller = panel._acquisition_controller
+                acquisition_controller.handle_button(typing.cast(typing.Any, None))
+                try:
+                    self.assertTrue(run_periodic_until(document_controller, simulator.paused_event.is_set, 10.0), "the camera didn't reach its pause")
+                    acquisition_controller.handle_button(typing.cast(typing.Any, None))
+                finally:
+                    simulator.resume_event.set()
+                self.assertTrue(run_periodic_until(document_controller, lambda: not acquisition_controller.is_acquiring_model.value), "the series didn't stop")
+            self.assertEqual(2, len(simulator.control_values), "the series went on after the button was pressed again")
+            self.assertEqual(500.0, round(test_context.instrument.GetVal("C10") * 1e9, 6), "the cancelled series didn't restore the defocus")
+
+    def test_camera_series_restarts_a_playing_camera_view(self) -> None:
+        test_context, _ = self.__frame_index_test_context()
+        with test_context:
+            document_controller = test_context.document_controller
+            camera_hardware_source = test_context.camera_hardware_source
+            camera_hardware_source.start_playing(sync_timeout=3.0)
+            try:
+                with acquisition_panel(document_controller) as panel:
+                    panel._activate_camera_acquire(camera_hardware_source.hardware_source_id, "ronchigram", 0.005)
+                    panel._activate_series_acquire("defocus", AcquisitionPanel.ControlValues(3, 1e-9, 2e-9))
+                    acquisition_controller = panel._acquisition_controller
+                    acquisition_controller.handle_button(typing.cast(typing.Any, None))
+                    try:
+                        self.assertFalse(camera_hardware_source.is_playing, "the camera view kept playing during the series")
+                    finally:
+                        self.assertTrue(run_periodic_until(document_controller, lambda: not acquisition_controller.is_acquiring_model.value), "the series didn't finish")
+                self.assertTrue(camera_hardware_source.is_playing, "the camera view didn't restart after the series")
+            finally:
+                camera_hardware_source.stop_playing(sync_timeout=3.0)
+
+    def test_camera_series_leaves_the_current_camera_frame_parameters(self) -> None:
+        test_context, _ = self.__frame_index_test_context()
+        with test_context:
+            document_controller = test_context.document_controller
+            camera_hardware_source = test_context.camera_hardware_source
+            camera_frame_parameters = camera_hardware_source.get_current_frame_parameters()
+            with acquisition_panel(document_controller) as panel:
+                panel._activate_camera_acquire(camera_hardware_source.hardware_source_id, "ronchigram", 0.005)
+                panel._activate_series_acquire("defocus", AcquisitionPanel.ControlValues(3, 1e-9, 2e-9))
+                acquisition_controller = panel._acquisition_controller
+                acquisition_controller.handle_button(typing.cast(typing.Any, None))
+                self.assertTrue(run_periodic_until(document_controller, lambda: not acquisition_controller.is_acquiring_model.value), "the series didn't finish")
+            self.assertEqual(camera_frame_parameters.as_dict(), camera_hardware_source.get_current_frame_parameters().as_dict(), "the series changed the camera's settings")
+
+    def test_camera_multiple_acquires_each_section(self) -> None:
+        # the camera numbers its frames across the sections, and frame k is k times the frame of the case.
+        cases = (
+            ("ronchigram", False, "Ronchigram", numpy.ones((3, 11)), [Calibration.Calibration(scale=1.0, units="rad"), Calibration.Calibration(scale=1.0, units="rad")]),
+            # each spectrum is the sum of the three rows of its frame.
+            ("eels_spectrum", True, "EELS", numpy.full((11,), 3), [Calibration.Calibration(scale=1.0, units="eV")]),
+        )
+        for camera_channel_id, is_eels, signal_name, frame, frame_calibrations in cases:
+            with self.subTest(camera_channel_id=camera_channel_id):
+                test_context, _ = self.__frame_index_test_context(is_eels=is_eels)
+                with test_context:
+                    document_controller = test_context.document_controller
+                    camera_id = test_context.camera_hardware_source.hardware_source_id
+                    with acquisition_panel(document_controller) as panel:
+                        panel._activate_camera_acquire(camera_id, camera_channel_id, 0.005)
+                        # each section has the panel's exposure. the first section has one frame, and the second has three
+                        # frames and a sum.
+                        panel._activate_multiple_acquire([AcquisitionPanel.MultipleAcquireEntry(5.0, 0.005, 1, False), AcquisitionPanel.MultipleAcquireEntry(10.0, 0.005, 3, True)])
+                        acquire_task = document_controller.event_loop.create_task(panel._acquire())
+                        self.assertTrue(run_periodic_until(document_controller, acquire_task.done), "the sections didn't finish")
+                        acquire_result = acquire_task.result()
+                        self.assertTrue(acquire_result.success, "the sections failed")
+                        sequence_data_descriptor = DataAndMetadata.DataDescriptor(True, 0, frame.ndim)
+                        sequence_calibrations = [Calibration.Calibration()] + frame_calibrations
+                        expected_results = {
+                            Acquisition.Channel("0", camera_id): (f"Multiple 1 / 2 {signal_name} 1", sequence_data_descriptor, numpy.stack([0 * frame]), sequence_calibrations),
+                            Acquisition.Channel("1", camera_id): (f"Multiple 2 / 2 {signal_name} 1", sequence_data_descriptor, numpy.stack([1 * frame, 2 * frame, 3 * frame]), sequence_calibrations),
+                            # the sum of frames 1, 2 and 3.
+                            Acquisition.Channel("1", camera_id, "sum"): ("Multiple 2 / 2 Sum 1", DataAndMetadata.DataDescriptor(False, 0, frame.ndim), 6 * frame, frame_calibrations),
+                        }
+                        self.assertEqual(set(expected_results), set(acquire_result.data_item_map))
+                        for channel, (expected_title, expected_data_descriptor, expected_data, expected_calibrations) in expected_results.items():
+                            data_item = acquire_result.data_item_map[channel]
+                            self.assertEqual(expected_title, data_item.title)
+                            xdata = data_item.xdata
+                            assert xdata
+                            self.assertEqual(expected_data_descriptor, xdata.data_descriptor, f"{expected_title} has the wrong shape")
+                            self.assertTrue(numpy.array_equal(expected_data, xdata._data_ex), f"{expected_title} has the wrong data")
+                            self.assertEqual(Calibration.Calibration(units="counts"), xdata.intensity_calibration, f"{expected_title} has the wrong intensity calibration")
+                            self.assertEqual(expected_calibrations, list(xdata.dimensional_calibrations), f"{expected_title} has the wrong calibrations")
+                            self.assertFalse(data_item.is_live, f"{expected_title} is still live after the sections")
+
+    def test_camera_multiple_sets_each_section_energy_offset(self) -> None:
+        configuration = ControlRecordingAcquisitionTestContextConfiguration("EELS_MagneticShift_Offset")
+        with AcquisitionTestContext.test_context(configuration) as test_context:
+            document_controller = test_context.document_controller
+            with acquisition_panel(document_controller) as panel:
+                # the Multiple sets the energy offset through the instrument whatever the camera, so the ronchigram camera,
+                # which the configuration replaces, can record it.
+                panel._activate_camera_acquire(test_context.camera_hardware_source.hardware_source_id, "ronchigram", 0.005)
+                panel._activate_multiple_acquire([AcquisitionPanel.MultipleAcquireEntry(5.0, 0.005, 2, False), AcquisitionPanel.MultipleAcquireEntry(10.0, 0.005, 1, False)])
+                acquisition_controller = panel._acquisition_controller
+                acquisition_controller.handle_button(typing.cast(typing.Any, None))
+                self.assertTrue(run_periodic_until(document_controller, lambda: not acquisition_controller.is_acquiring_model.value), "the sections didn't finish")
+            # each section adds its offset to the energy offset of -20 eV which the instrument has when the acquisition
+            # starts.
+            self.assertEqual([-15.0, -15.0, -10.0], configuration.simulator.control_values, "a frame didn't have the energy offset of its section")
+            self.assertEqual(-20.0, test_context.instrument.GetVal("EELS_MagneticShift_Offset"), "the sections didn't restore the energy offset")
+
+    def test_cancelled_camera_multiple_restores_the_energy_offset(self) -> None:
+        configuration = ControlRecordingAcquisitionTestContextConfiguration("EELS_MagneticShift_Offset")
+        simulator = configuration.simulator
+        # the camera pauses during the second of three frames, the last of the first section, and the test presses the
+        # button again there, before the second section begins.
+        simulator.pause_frame_index = 1
+        with AcquisitionTestContext.test_context(configuration) as test_context:
+            document_controller = test_context.document_controller
+            with acquisition_panel(document_controller) as panel:
+                # the Multiple sets the energy offset through the instrument whatever the camera, so the ronchigram camera,
+                # which the configuration replaces, can record it.
+                panel._activate_camera_acquire(test_context.camera_hardware_source.hardware_source_id, "ronchigram", 0.005)
+                panel._activate_multiple_acquire([AcquisitionPanel.MultipleAcquireEntry(5.0, 0.005, 2, False), AcquisitionPanel.MultipleAcquireEntry(10.0, 0.005, 1, False)])
+                acquisition_controller = panel._acquisition_controller
+                acquisition_controller.handle_button(typing.cast(typing.Any, None))
+                try:
+                    self.assertTrue(run_periodic_until(document_controller, simulator.paused_event.is_set, 10.0), "the camera didn't reach its pause")
+                    acquisition_controller.handle_button(typing.cast(typing.Any, None))
+                finally:
+                    simulator.resume_event.set()
+                self.assertTrue(run_periodic_until(document_controller, lambda: not acquisition_controller.is_acquiring_model.value), "the sections didn't stop")
+            self.assertEqual(2, len(simulator.control_values), "the sections went on after the button was pressed again")
+            self.assertEqual(-20.0, test_context.instrument.GetVal("EELS_MagneticShift_Offset"), "the cancelled sections didn't restore the energy offset")
 
     def test_scan_estimate_counts_flyback_and_channels(self) -> None:
         with self.__test_context() as test_context:
