@@ -836,6 +836,29 @@ class TestCameraControlClass(unittest.TestCase):
                 self.assertAlmostEqual(0.12, acquisition_controller.time_usage_model.value, msg="the panel shows the wrong time for the synchronized scan")
                 self.assertEqual(2448, acquisition_controller.space_usage_model.value, "the panel shows the wrong size for the synchronized scan")
 
+    def test_synchronized_scan_estimate_updates_with_the_subscan(self) -> None:
+        test_context, _ = self.__frame_index_test_context()
+        with test_context:
+            document_controller = test_context.document_controller
+            scan_hardware_source = test_context.scan_hardware_source
+            scan_hardware_source.scan_context.fov_nm = 100.0
+            scan_hardware_source.scan_context.size = Geometry.IntSize(50, 100)
+            scan_hardware_source.scan_context.rotation_rad = 0.0
+            scan_hardware_source.scan_context.center_nm = Geometry.IntPoint(0, 0)
+            with acquisition_controller_in_widget(document_controller, "synchronized-scan", "basic-acquire") as (acquisition_controller, _):
+                synchronized_scan_component = typing.cast(AcquisitionPanel.SynchronizedScanAcquisitionDeviceComponentHandler, acquisition_controller._get_device_component_handler("synchronized-scan"))
+                synchronized_scan_component._set_scan_hardware_source(scan_hardware_source.hardware_source_id, 6)
+                synchronized_scan_component._set_camera_hardware_source(test_context.camera_hardware_source.hardware_source_id, "ronchigram", 0.005)
+                # the panel shows the estimate of the scan context's 3 lines of 6 pixels before the subscan is turned on.
+                run_periodic_until(document_controller, lambda: acquisition_controller.space_usage_model.value == 2448, 5.0)
+                scan_hardware_source.subscan_region = Geometry.FloatRect.from_tlhw(0.25, 0.25, 0.5, 0.25)
+                scan_hardware_source.subscan_enabled = True
+                # the subscan has 12 lines of 6 pixels, with 2 flyback pixels in each line, each pixel taking the camera's
+                # exposure. each pixel has a frame of 3 x 11 float32 pixels and a float32 value of the enabled channel.
+                run_periodic_until(document_controller, lambda: acquisition_controller.space_usage_model.value == 9792, 5.0)
+                self.assertAlmostEqual(0.48, acquisition_controller.time_usage_model.value, msg="the panel's time doesn't update when the subscan changes")
+                self.assertEqual(9792, acquisition_controller.space_usage_model.value, "the panel's size doesn't update when the subscan changes")
+
     def test_synchronized_scan_estimate_counts_spectra_and_channels(self) -> None:
         test_context, _ = self.__synchronized_test_context(is_eels=True)
         with test_context:
