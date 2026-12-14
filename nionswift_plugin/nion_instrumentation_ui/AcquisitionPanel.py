@@ -1524,7 +1524,8 @@ class SynchronizedScanAcquisitionDeviceComponentHandler(AcquisitionDeviceCompone
         self.scan_width_converter = Converter.IntegerToStringConverter()
 
         # for this component, the time space usage changed event is fired when the extended camera frame parameters (
-        # includes readout area) or the extended scan frame parameters (includes enabled channels) change.
+        # includes readout area), the extended scan frame parameters (includes enabled channels) or the scan specifier
+        # change.
         self.time_space_usage_changed_event = Event.Event()
 
         # the acquire_valid_value_stream is a value stream of bool values extracted from the scan context description
@@ -1573,6 +1574,12 @@ class SynchronizedScanAcquisitionDeviceComponentHandler(AcquisitionDeviceCompone
                 self.time_space_usage_changed_event.fire()
 
         self.__scan_width_listener = self.scan_width.property_changed_event.listen(scan_width_property_changed)
+
+        # the scan specifier changes with the subscan and the line scan, which change the estimate.
+        def scan_specifier_changed(scan_specifier: STEMController.ScanSpecifier | None) -> None:
+            self.time_space_usage_changed_event.fire()
+
+        self.__scan_specifier_listener = self.__scan_context_description_value_stream.value_stream.listen(scan_specifier_changed)
 
         u = Declarative.DeclarativeUI()
 
