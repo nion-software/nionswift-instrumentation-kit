@@ -184,16 +184,17 @@ class FrameIndexCameraSimulator(CameraSimulator):
         return DataAndMetadata.new_data_and_metadata(data)
 
 
-# a simulated camera of the given camera type with 3 x 11 frames from a frame index simulator. its calibration units are
-# those of the test configuration's EELS camera for the type eels, and of its ronchigram camera for any other type, and
-# its counts per electron are the instrument's. the camera records the method families which begin its acquisitions, by
-# the prefix of their method names, such as acquire_sequence. it records only the family of the first cancel method which
-# a cancel reaches, since the simulated camera's synchronized cancel calls its sequence cancel.
+# a simulated camera of the given camera type with 3 x 11 frames from a frame index simulator. a test may give the
+# simulator, and otherwise the camera makes one whose calibration units are those of the test configuration's EELS
+# camera for the type eels, and of its ronchigram camera for any other type, and whose counts per electron are the
+# instrument's. the camera records the method families which begin its acquisitions, by the prefix of their method
+# names, such as acquire_sequence. it records only the family of the first cancel method which a cancel reaches, since
+# the simulated camera's synchronized cancel calls its sequence cancel.
 class FrameIndexCamera(CameraDevice.Camera):
 
-    def __init__(self, camera_id: str, instrument: InstrumentDevice.Instrument, *, camera_type: str = "ronchigram") -> None:
+    def __init__(self, camera_id: str, instrument: InstrumentDevice.Instrument, *, camera_type: str = "ronchigram", frame_index_simulator: FrameIndexCameraSimulator | None = None) -> None:
         dimensional_units = ("", "eV") if camera_type == "eels" else ("rad", "rad")
-        self.frame_index_simulator = FrameIndexCameraSimulator(dimensional_units, counts_per_electron=instrument.counts_per_electron)
+        self.frame_index_simulator = frame_index_simulator or FrameIndexCameraSimulator(dimensional_units, counts_per_electron=instrument.counts_per_electron)
         super().__init__(camera_id, camera_type, "Frame Index Camera", self.frame_index_simulator, instrument)
         self.readout_area = (0, 0, 3, 11)
         self.called_families: set[str] = set()
