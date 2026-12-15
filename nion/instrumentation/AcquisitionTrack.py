@@ -5,6 +5,8 @@ orchestrator drives a track by calling its tick method repeatedly on the event l
 operation, such as preparing an executor, and runs it on a worker thread, so that several tracks make progress side by
 side.
 
+A track may change controls of the instrument before a step, and restores those controls when the track ends.
+
 A track ends once, when its last step finishes, when it aborts, or when a step fails, and then fires its track finished
 event.
 
@@ -23,6 +25,43 @@ import typing
 from nion.instrumentation import AcquisitionExecutor
 from nion.utils import Event
 
+_T = typing.TypeVar("_T")
+
+
+class AcquisitionControl(typing.Protocol):
+    """A control of the instrument, which a track changes before a step and restores when the track ends.
+
+    The track calls its methods on worker threads, one at a time.
+    """
+
+    @property
+    def control_id(self) -> str:
+        """Return the id of the control. Each object which stands for the same control returns the same id."""
+        ...
+
+    def get_value(self) -> typing.Sequence[float]:
+        """Return the value of the control, as one number, or as two for a 2D control."""
+        ...
+
+    def set_value(self, value: typing.Sequence[float]) -> None:
+        """Set the value of the control, and return once the control has settled."""
+        ...
+
+
+@dataclasses.dataclass(frozen=True)
+class ControlChange:
+    """A change of a control which a track makes before a step.
+
+    The change holds the control, an object of the instrument, without copying it.
+
+    control: the control.
+    offset: the offset from the value of the control before the track first changed it, with as many numbers as the value.
+    """
+
+    control: AcquisitionControl
+    # a tuple, so that the change is immutable.
+    offset: tuple[float, ...]
+
 
 @dataclasses.dataclass(frozen=True)
 class TrackEntry:
@@ -30,10 +69,13 @@ class TrackEntry:
 
     step_id: the id of the step, unique within its track.
     build: a function which returns a new executor for the step each time it is called.
+    controls: the changes of controls which the track makes before it builds the step's executor.
     """
 
     step_id: str
     build: typing.Callable[[], AcquisitionExecutor.AcquisitionExecutor]
+    # a tuple, so that the entry is immutable.
+    controls: tuple[ControlChange, ...] = ()
 
 
 class AcquisitionTrack:
@@ -51,6 +93,12 @@ class AcquisitionTrack:
         self.__executor: AcquisitionExecutor.AcquisitionExecutor | None = None
         self.__executor_listener: Event.EventListener | None = None
         self.__progress_time = 0.0
+
+        # the value of each control before the track first changed it, keyed by the control's id, in the order of the
+        # first changes, and the offset of each control's latest change. only the track's task uses them, on the thread
+        # of the event loop or in one worker call at a time.
+        self.__start_values = dict[str, tuple[AcquisitionControl, typing.Sequence[float]]]()
+        self.__offsets = dict[str, tuple[float, ...]]()
 
         # fires (step_id, AcquisitionUpdate) for each update of the executor of a step.
         self.update_ready_event = Event.Event()
@@ -81,8 +129,8 @@ class AcquisitionTrack:
     def abort(self) -> None:
         """Abort the track. The track aborts its current executor and ends during its next tick.
 
-        A tick which is waiting for a slow operation, such as preparing an executor, aborts once the operation returns.
-        Call it on the thread of the event loop.
+        A tick which is waiting for a slow operation, such as preparing an executor or changing a control, aborts once
+        the operation returns. Call it on the thread of the event loop.
         """
         if not self.__is_finished:
             self.__is_abort_requested = True
@@ -90,32 +138,35 @@ class AcquisitionTrack:
     async def tick(self) -> None:
         """Do one slice of the track's work: start the next step, advance the current one, or abort.
 
-        Raises the exception of a step which fails, after aborting its executor and ending the track.
+        Raises the exception of a step which fails, after aborting its executor and ending the track. Raises the
+        exception of a control which the track fails to restore as it ends, unless a step failed.
         """
         if self.__is_finished:
             return
         try:
             await self.__tick()
         except Exception:
-            try:
-                await self.__abort_executor()
-            except Exception:
-                # the failure of the step is the one which the track raises.
-                traceback.print_exc()
-            self.__end(is_aborted=True)
+            # the track has already ended when it raises the failure of a restore.
+            if not self.__is_finished:
+                try:
+                    await self.__abort_executor()
+                except Exception:
+                    # the failure of the step is the one which the track raises.
+                    traceback.print_exc()
+                await self.__end(is_aborted=True, is_step_failed=True)
             raise
 
     async def __tick(self) -> None:
         if self.__is_abort_requested:
             await self.__abort_executor()
-            self.__end(is_aborted=True)
+            await self.__end(is_aborted=True)
             return
         executor = self.__executor
         if executor is None:
             if self.__step_index < len(self.__steps):
                 await self.__start_step(self.__steps[self.__step_index])
             else:
-                self.__end(is_aborted=False)
+                await self.__end(is_aborted=False)
             return
         # the track treats an executor which doesn't send an update or finish within its timeout as hung. the check runs
         # between calls to advance, which returns without waiting for the devices.
@@ -128,9 +179,20 @@ class AcquisitionTrack:
             self.__executor_listener = None
             self.__step_index += 1
             if self.__step_index == len(self.__steps):
-                self.__end(is_aborted=False)
+                await self.__end(is_aborted=False)
 
     async def __start_step(self, step: TrackEntry) -> None:
+        # before a step, the track returns each control which the step doesn't list to its start value with an offset of
+        # 0, in the reverse order of the first changes, and only if the control's latest offset isn't zero.
+        listed_control_ids = {control_change.control.control_id for control_change in step.controls}
+        control_changes = [ControlChange(control, (0.0,) * len(start_value)) for control_id, (control, start_value) in reversed(self.__start_values.items())
+                           if control_id not in listed_control_ids and any(self.__offsets.get(control_id, ()))]
+        control_changes.extend(step.controls)
+        if control_changes:
+            await self.__call_in_worker(functools.partial(self.__change_controls, control_changes))
+            # an abort during the change leaves the step unbuilt, and the next tick ends the track.
+            if self.__is_abort_requested:
+                return
         executor = step.build()
         self.__executor = executor
         self.__executor_listener = executor.update_ready_event.listen(functools.partial(self.__handle_update, step.step_id))
@@ -148,21 +210,53 @@ class AcquisitionTrack:
         if executor is not None and executor.is_prepared and not executor.is_aborted:
             await self.__call_in_worker(executor.abort)
 
-    # call the executor method on a worker thread. a cancel of the task, as when the application quits, doesn't stop
-    # the call, so the task waits for it to return before it raises the cancel, and the track doesn't call the executor
-    # while the call runs.
-    async def __call_in_worker(self, executor_method: typing.Callable[[], None]) -> None:
-        future = asyncio.get_running_loop().run_in_executor(None, executor_method)
+    # call the method of an executor or of the track's controls on a worker thread, and return its result. a cancel of
+    # the task, as when the application quits, doesn't stop the call, so the task waits for it to return before it raises
+    # the cancel, and the track doesn't call the executor or a control while the call runs.
+    async def __call_in_worker(self, method: typing.Callable[[], _T]) -> _T:
+        future = asyncio.get_running_loop().run_in_executor(None, method)
         try:
-            await asyncio.shield(future)
+            return await asyncio.shield(future)
         except asyncio.CancelledError:
             await asyncio.wait([future])
             raise
 
-    def __end(self, *, is_aborted: bool) -> None:
-        self.__is_aborted = is_aborted
+    # runs on a worker thread. the track reads the value of each control once, before its first change, so that every
+    # offset is from the same value.
+    def __change_controls(self, control_changes: typing.Sequence[ControlChange]) -> None:
+        for control_change in control_changes:
+            control = control_change.control
+            if control.control_id not in self.__start_values:
+                self.__start_values[control.control_id] = (control, control.get_value())
+            _, start_value = self.__start_values[control.control_id]
+            control.set_value([number + number_offset for number, number_offset in zip(start_value, control_change.offset, strict=True)])
+            self.__offsets[control.control_id] = control_change.offset
+
+    # runs on a worker thread. the track restores every control even when one fails, so this prints each failure and
+    # returns the first.
+    def __restore_controls(self) -> Exception | None:
+        first_error: Exception | None = None
+        start_values = self.__start_values
+        # a cancel which interrupts the end of the track ends it again, without a second restore.
+        self.__start_values = dict()
+        self.__offsets = dict()
+        for control, start_value in reversed(start_values.values()):
+            try:
+                control.set_value(start_value)
+            except Exception as exception:
+                traceback.print_exc()
+                first_error = first_error or exception
+        return first_error
+
+    # restore the controls and end the track. once the track has ended, it raises a failure of the restore, unless a
+    # step's failure ended the track.
+    async def __end(self, *, is_aborted: bool, is_step_failed: bool = False) -> None:
+        restore_error = await self.__call_in_worker(self.__restore_controls) if self.__start_values else None
+        self.__is_aborted = is_aborted or restore_error is not None
         self.__is_finished = True
         self.track_finished_event.fire(self.track_id)
+        if restore_error is not None and not is_step_failed:
+            raise restore_error
 
     def __handle_update(self, step_id: str, update: AcquisitionExecutor.AcquisitionUpdate) -> None:
         self.__progress_time = time.monotonic()
