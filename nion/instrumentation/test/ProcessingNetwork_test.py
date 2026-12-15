@@ -105,7 +105,7 @@ class TestProcessingNetworkClass(unittest.TestCase):
         # the events of the orchestrator catch the exceptions of their listeners, so a node which fails would otherwise
         # leave the run going.
         class FailingNode(ProcessingNetwork.ProcessingNode):
-            def _receive(self, channel: AcquisitionExecutor.ExecutorChannel, channel_update: AcquisitionExecutor.ChannelUpdate, is_frame_complete: bool) -> None:
+            def _receive(self, step_id: str, channel: AcquisitionExecutor.ExecutorChannel, channel_update: AcquisitionExecutor.ChannelUpdate, is_frame_complete: bool) -> None:
                 raise ValueError("The node failed to process.")
 
         processing_network = ProcessingNetwork.ProcessingNetwork()
@@ -131,11 +131,33 @@ class TestProcessingNetworkClass(unittest.TestCase):
         for rows, columns in ((slice(0, 2), slice(0, 3)), (slice(2, 3), slice(0, 2))):
             data_slice = (rows, columns, slice(None))
             channel_update = AcquisitionExecutor.ChannelUpdate(frames, data_slice, (slice(0, 1),) + data_slice, data_metadata, AcquisitionExecutor.SourceLayout(4, 1))
-            exit_node.receive(CHANNEL, channel_update, False)
+            exit_node.receive("0", CHANNEL, channel_update, False)
         expected_data = numpy.broadcast_to(numpy.array([[1, 2, 3], [5, 6, 7], [9, 10, 0]], numpy.float32)[numpy.newaxis, :, :, numpy.newaxis], (1, 3, 3, 4))
         assert sink.data is not None
         self.assertTrue(numpy.array_equal(expected_data, sink.data), f"the result doesn't hold the new pixels: {sink.data[0, :, :, 0].tolist()}")
         self.assertTrue(all(numpy.shares_memory(frames, data) for data in sink.updated_data), "the sink receives a copy of the new data")
+
+    def test_placement_node_places_sections_of_a_scan(self) -> None:
+        # a camera which delivers the spectra of a section of a scan, 2 rows of 3 pixels, flat, with 1 flyback frame at the
+        # start of each row, and reports each row in its own update. the result is a sequence of two scans, each in two
+        # sections, and the node places each section at the index of its scan, from the row at which the section begins.
+        # each spectrum of 4 channels holds 10 times the index of its step, plus the index of its frame.
+        offsets = {"0": (0, 0, 0), "1": (0, 2, 0), "2": (1, 0, 0), "3": (1, 2, 0)}
+        sink = NumpyAssembledDataSink()
+        placement_node = ProcessingNetwork.StepPlacementNode(offsets.__getitem__, (2, 4, 3, 4))
+        placement_node.connect(ProcessingNetwork.ExitNode(sink))
+        data_metadata = DataAndMetadata.DataMetadata(data_shape=(1, 2, 3, 4), data_dtype=numpy.float32, data_descriptor=DataAndMetadata.DataDescriptor(True, 2, 1))
+        step_frames = [numpy.zeros((8, 4), numpy.float32) + (10 * step_index + numpy.arange(8, dtype=numpy.float32))[:, numpy.newaxis] for step_index in range(4)]
+        for step_id, frames in zip(offsets, step_frames):
+            for rows in (slice(0, 1), slice(1, 2)):
+                data_slice = (rows, slice(0, 3), slice(None))
+                channel_update = AcquisitionExecutor.ChannelUpdate(frames, data_slice, (slice(0, 1),) + data_slice, data_metadata, AcquisitionExecutor.SourceLayout(4, 1))
+                placement_node.receive(step_id, CHANNEL, channel_update, rows.stop == 2)
+        pixels = [[[1, 2, 3], [5, 6, 7], [11, 12, 13], [15, 16, 17]], [[21, 22, 23], [25, 26, 27], [31, 32, 33], [35, 36, 37]]]
+        expected_data = numpy.broadcast_to(numpy.array(pixels, numpy.float32)[:, :, :, numpy.newaxis], (2, 4, 3, 4))
+        assert sink.data is not None
+        self.assertTrue(numpy.array_equal(expected_data, sink.data), f"a section isn't at its place in the result: {sink.data[:, :, :, 0].tolist()}")
+        self.assertTrue(all(any(numpy.shares_memory(frames, data) for frames in step_frames) for data in sink.updated_data), "the sink receives a copy of the new data")
 
     def test_data_item_sink_is_live_until_its_track_ends(self) -> None:
         with TestContext.create_memory_context() as test_context:
@@ -147,7 +169,7 @@ class TestProcessingNetworkClass(unittest.TestCase):
             sink.begin(data_item)
             try:
                 exit_node = ProcessingNetwork.ExitNode(sink)
-                exit_node.receive(CHANNEL, make_channel_update(numpy.ones((2, 2), numpy.float32)), True)
+                exit_node.receive("0", CHANNEL, make_channel_update(numpy.ones((2, 2), numpy.float32)), True)
                 document_model.perform_data_item_updates()
                 self.assertTrue(data_item.is_live)
                 self.assertTrue(document_model.is_in_transaction_state(data_item))

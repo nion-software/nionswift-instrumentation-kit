@@ -565,7 +565,7 @@ class TestAcquisitionExecutorClass(unittest.TestCase):
             exit_node = ProcessingNetwork.ExitNode(sink)
             # the listener writes each update into the data item as it arrives, as the panel's processing network does, until the test
             # ends.
-            listener = executor.update_ready_event.listen(lambda update: exit_node.receive(channel, update.channel_updates[channel], update.is_frame_complete))
+            listener = executor.update_ready_event.listen(lambda update: exit_node.receive("0", channel, update.channel_updates[channel], update.is_frame_complete))
             frame_indexes = get_scan_frame_indexes(scan_layout)
             sink.begin(data_item)
             executor.prepare()

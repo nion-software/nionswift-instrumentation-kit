@@ -38,20 +38,20 @@ class ProcessingNode(abc.ABC):
         """Connect the child node, so that it receives what this node forwards."""
         self.__children.append(child)
 
-    def receive(self, channel: AcquisitionExecutor.ExecutorChannel, channel_update: AcquisitionExecutor.ChannelUpdate, is_frame_complete: bool) -> None:
-        """Receive the update of the channel."""
-        self._receive(channel, channel_update, is_frame_complete)
+    def receive(self, step_id: str, channel: AcquisitionExecutor.ExecutorChannel, channel_update: AcquisitionExecutor.ChannelUpdate, is_frame_complete: bool) -> None:
+        """Receive the update of the channel from the step."""
+        self._receive(step_id, channel, channel_update, is_frame_complete)
 
     def track_finished(self, track_id: str) -> None:
         """Receive the end of the track, whether it completed, aborted, or failed."""
         self._track_finished(track_id)
 
-    def _forward(self, channel: AcquisitionExecutor.ExecutorChannel, channel_update: AcquisitionExecutor.ChannelUpdate, is_frame_complete: bool) -> None:
+    def _forward(self, step_id: str, channel: AcquisitionExecutor.ExecutorChannel, channel_update: AcquisitionExecutor.ChannelUpdate, is_frame_complete: bool) -> None:
         for child in self.__children:
-            child.receive(channel, channel_update, is_frame_complete)
+            child.receive(step_id, channel, channel_update, is_frame_complete)
 
     @abc.abstractmethod
-    def _receive(self, channel: AcquisitionExecutor.ExecutorChannel, channel_update: AcquisitionExecutor.ChannelUpdate, is_frame_complete: bool) -> None: ...
+    def _receive(self, step_id: str, channel: AcquisitionExecutor.ExecutorChannel, channel_update: AcquisitionExecutor.ChannelUpdate, is_frame_complete: bool) -> None: ...
 
     def _track_finished(self, track_id: str) -> None:
         for child in self.__children:
@@ -118,8 +118,8 @@ class TransformNode(ProcessingNode):
         super().__init__()
         self.__transform = transform
 
-    def _receive(self, channel: AcquisitionExecutor.ExecutorChannel, channel_update: AcquisitionExecutor.ChannelUpdate, is_frame_complete: bool) -> None:
-        self._forward(channel, self.__transform(channel_update), is_frame_complete)
+    def _receive(self, step_id: str, channel: AcquisitionExecutor.ExecutorChannel, channel_update: AcquisitionExecutor.ChannelUpdate, is_frame_complete: bool) -> None:
+        self._forward(step_id, channel, self.__transform(channel_update), is_frame_complete)
 
 
 class ExitNode(ProcessingNode):
@@ -129,16 +129,55 @@ class ExitNode(ProcessingNode):
         super().__init__()
         self.__sink = sink
 
-    def _receive(self, channel: AcquisitionExecutor.ExecutorChannel, channel_update: AcquisitionExecutor.ChannelUpdate, is_frame_complete: bool) -> None:
+    def _receive(self, step_id: str, channel: AcquisitionExecutor.ExecutorChannel, channel_update: AcquisitionExecutor.ChannelUpdate, is_frame_complete: bool) -> None:
         # a sink doesn't read a source layout, so it receives only the new data.
         new_data = channel_update.get_new_data()
         dest_slice = channel_update.dest_slice if channel_update.dest_slice is not None else channel_update.data_slice
         self.__sink.update(new_data, (slice(None),) * new_data.ndim, dest_slice, channel_update.metadata, is_frame_complete)
-        self._forward(channel, channel_update, is_frame_complete)
+        self._forward(step_id, channel, channel_update, is_frame_complete)
 
     def _track_finished(self, track_id: str) -> None:
         self.__sink.finish()
         super()._track_finished(track_id)
+
+
+class StepPlacementNode(ProcessingNode):
+    """A node which places the data of several steps in one result.
+
+    The node adds the offset of each update's step to the leading axes of the update's destination, and replaces the
+    step's shape in the update's metadata with the shape of the whole result. It doesn't change the data, the data slice
+    or the source layout of the update, or the rest of its metadata.
+
+    get_offset: return the offset of a step's data in the result from the step's id, with one value for each leading
+    axis.
+    data_shape: the shape of the whole result.
+
+    The node raises ValueError for an update whose shape differs from that of the whole result in an axis after the
+    leading ones.
+    """
+
+    def __init__(self, get_offset: typing.Callable[[str], typing.Sequence[int]], data_shape: DataAndMetadata.ShapeType) -> None:
+        super().__init__()
+        self.__get_offset = get_offset
+        self.__data_shape = tuple(data_shape)
+
+    def _receive(self, step_id: str, channel: AcquisitionExecutor.ExecutorChannel, channel_update: AcquisitionExecutor.ChannelUpdate, is_frame_complete: bool) -> None:
+        offset = tuple(self.__get_offset(step_id))
+        data_metadata = channel_update.metadata
+        # the node checks the shape here, since it gives the update the shape of the whole result, and a check further
+        # on can't see a step whose frames don't fit.
+        if tuple(data_metadata.data_shape[len(offset):]) != self.__data_shape[len(offset):]:
+            raise ValueError(f"The data of step {step_id} has the shape {data_metadata.data_shape}, which doesn't fit in a result of the shape {self.__data_shape}.")
+        dest_slice = list(channel_update.dest_slice if channel_update.dest_slice is not None else channel_update.data_slice)
+        for axis, axis_offset in enumerate(offset):
+            dest_slice[axis] = slice(dest_slice[axis].start + axis_offset, dest_slice[axis].stop + axis_offset, dest_slice[axis].step)
+        result_data_metadata = DataAndMetadata.DataMetadata(data_shape=self.__data_shape, data_dtype=data_metadata.data_dtype,
+                                                            intensity_calibration=data_metadata.intensity_calibration,
+                                                            dimensional_calibrations=data_metadata.dimensional_calibrations, metadata=data_metadata.metadata,
+                                                            timestamp=data_metadata.timestamp, data_descriptor=data_metadata.data_descriptor,
+                                                            timezone=data_metadata.timezone, timezone_offset=data_metadata.timezone_offset)
+        result_update = AcquisitionExecutor.ChannelUpdate(channel_update.data, channel_update.data_slice, tuple(dest_slice), result_data_metadata, channel_update.source_layout)
+        self._forward(step_id, channel, result_update, is_frame_complete)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -194,7 +233,7 @@ class ProcessingNetwork:
             for route in self.__routes:
                 if route.channel == channel and route.track_id in (None, track_id):
                     try:
-                        route.node.receive(channel, channel_update, update.is_frame_complete)
+                        route.node.receive(step_id, channel, channel_update, update.is_frame_complete)
                     except Exception as exception:
                         self.__report_error(exception)
                         return
