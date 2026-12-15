@@ -11,11 +11,15 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import math
+import types
+import typing
 
 import numpy
 
+from nion.data import DataAndMetadata
 from nion.instrumentation import AcquisitionDescription
 from nion.instrumentation import AcquisitionDescriptionBuilder
+from nion.instrumentation import AcquisitionExecutor
 from nion.instrumentation import AcquisitionOrchestrator
 from nion.instrumentation import AcquisitionTrack
 from nion.instrumentation import ProcessingNetwork
@@ -28,10 +32,17 @@ class PlanEstimate:
 
     duration: the expected duration in seconds, or None if an executor of the acquisition can't estimate its own.
     storage_bytes: the size in bytes of the results which the acquisition keeps.
+    channel_footprints: the shape and data type of each channel's data over the acquisition, whose leading axis holds the
+    frames at every value of a parameterized step.
     """
 
     duration: float | None
     storage_bytes: int
+    # a read-only mapping, so that the estimate is immutable.
+    channel_footprints: typing.Mapping[AcquisitionExecutor.ExecutorChannel, DataAndMetadata.DataMetadata]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "channel_footprints", types.MappingProxyType(dict(self.channel_footprints)))
 
 
 # the time in seconds which the estimate allows for the track to change the parameter of a parameterized step to a
@@ -55,7 +66,7 @@ def estimate_plan(step: AcquisitionDescription.AcquisitionStep) -> PlanEstimate:
     else:
         estimate = _estimate_unit_step(step, 1)
         change_duration = 0.0
-    return PlanEstimate(estimate.duration + change_duration if estimate.duration is not None else None, estimate.storage_bytes)
+    return PlanEstimate(estimate.duration + change_duration if estimate.duration is not None else None, estimate.storage_bytes, estimate.channel_footprints)
 
 
 # return the estimate of the unit step, acquired value_count times, without the time to set its controls. see
@@ -63,13 +74,16 @@ def estimate_plan(step: AcquisitionDescription.AcquisitionStep) -> PlanEstimate:
 def _estimate_unit_step(unit_step: AcquisitionDescription.UnitStep, value_count: int) -> PlanEstimate:
     duration: float | None = 0.0
     storage_bytes = 0
+    channel_footprints = dict[AcquisitionExecutor.ExecutorChannel, DataAndMetadata.DataMetadata]()
     for track_entry in AcquisitionDescriptionBuilder.build_track_entries(dataclasses.replace(unit_step, controls=())):
         executor = track_entry.build()
         executor_duration = executor.estimated_duration
         duration = duration + executor_duration * value_count if duration is not None and executor_duration is not None else None
-        for data_metadata in executor.channel_footprints.values():
-            storage_bytes += math.prod(data_metadata.data_shape) * numpy.dtype(data_metadata.data_dtype).itemsize * value_count
-    return PlanEstimate(duration, storage_bytes)
+        for channel, data_metadata in executor.channel_footprints.items():
+            data_shape = (data_metadata.data_shape[0] * value_count,) + tuple(data_metadata.data_shape[1:])
+            channel_footprints[channel] = DataAndMetadata.DataMetadata(data_shape=data_shape, data_dtype=data_metadata.data_dtype, data_descriptor=data_metadata.data_descriptor)
+            storage_bytes += math.prod(data_shape) * numpy.dtype(data_metadata.data_dtype).itemsize
+    return PlanEstimate(duration, storage_bytes, channel_footprints)
 
 
 class AcquisitionRunStateError(RuntimeError):

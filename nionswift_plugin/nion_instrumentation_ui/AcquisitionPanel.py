@@ -41,7 +41,6 @@ from nion.data import Calibration
 from nion.data import DataAndMetadata
 from nion.instrumentation import Acquisition
 from nion.instrumentation import AcquisitionDescription
-from nion.instrumentation import AcquisitionDescriptionBuilder
 from nion.instrumentation import AcquisitionExecutor
 from nion.instrumentation import AcquisitionPlan
 from nion.instrumentation import AcquisitionPreferences
@@ -1067,14 +1066,14 @@ class ExecutorDeviceDescription:
 class ExecutorAcquisitionDescription:
     """An acquisition which the executor backend runs, as the panel's method component describes it.
 
-    step: the unit step of the acquisition.
+    step: the step of the acquisition. Each result holds the frames at the values of a parameterized step one after another.
     title_base: the start of the title of each result, such as "Sequence".
     results: the result of each channel of the executors.
     frames_shape: the shape of the axes along which each result holds the frames: empty for a single frame, whose results
     have no such axis, or the number of frames for a sequence.
     """
 
-    step: AcquisitionDescription.UnitStep
+    step: AcquisitionDescription.AcquisitionStep
     title_base: str
     # tuples, so that the description is immutable.
     results: tuple[ExecutorResultDescription, ...]
@@ -2664,23 +2663,27 @@ class ExecutorAcquisitionBackend(AcquisitionBackend):
         document_model = document_controller.document_model
         event_loop = document_controller.event_loop
         step = description.step
+        unit_step = step.unit_step
         title = _("Acquisition") + f" ({description.title_base})"
         logger = logging.getLogger("acquisition")
         logger.debug(f"{title}: the executor backend runs the acquisition.")
 
-        # the data item of each channel takes its shape from the executor of the unit step's single track entry. the
-        # backend builds it here once, so that a failure to build raises from start_acquisition before the run starts.
-        channel_footprints = AcquisitionDescriptionBuilder.build_track_entries(step)[0].build().channel_footprints
+        # the data item of each channel takes its shape from the footprints of the estimate. the estimate builds the
+        # executors, so that a failure to build raises from start_acquisition before the run starts.
+        channel_footprints = AcquisitionPlan.estimate_plan(step).channel_footprints
 
-        # the processing network routes the updates of each channel through the conversion to the result of an acquisition and
-        # into the sink of its data item.
+        # the processing network places the frames at each value after those at the values before it, converts them to
+        # the result of an acquisition, and writes them into the sink of the channel's data item. every value has the
+        # burst count of the unit step, and the step id of a value is its index.
         processing_network = ProcessingNetwork.ProcessingNetwork()
         sinks = dict[AcquisitionExecutor.ExecutorChannel, ProcessingNetwork.DataItemAssembledDataSink]()
         for result in description.results:
             sink = ProcessingNetwork.DataItemAssembledDataSink(document_model)
             transform_node = ProcessingNetwork.TransformNode(functools.partial(_make_result_update, description.frames_shape))
             transform_node.connect(ProcessingNetwork.ExitNode(sink))
-            processing_network.add_route(transform_node, result.channel)
+            placement_node = ProcessingNetwork.StepPlacementNode(lambda step_id: (int(step_id) * unit_step.burst_count,), channel_footprints[result.channel].data_shape)
+            placement_node.connect(transform_node)
+            processing_network.add_route(placement_node, result.channel)
             sinks[result.channel] = sink
 
         run = AcquisitionPlan.AcquisitionRun(step, processing_network)
@@ -2689,7 +2692,7 @@ class ExecutorAcquisitionBackend(AcquisitionBackend):
         # stop a playing view of each camera, and restart it with the camera's current frame parameters once the
         # acquisition ends.
         restart_view_fns = list[typing.Callable[[], None]]()
-        for camera_spec in step.cameras:
+        for camera_spec in unit_step.cameras:
             camera_hardware_source = typing.cast(camera_base.CameraHardwareSource, HardwareSource.HardwareSourceManager().get_hardware_source_for_hardware_source_id(camera_spec.hardware_source_id))
             if camera_hardware_source.is_playing:
                 restart_view_fns.append(camera_hardware_source.start_playing)
@@ -2698,8 +2701,8 @@ class ExecutorAcquisitionBackend(AcquisitionBackend):
         # stop a playing view of the scan, and restart it once the acquisition ends. the executor of a sequence lets the view
         # which the scan's sequence mode starts finish its frame and stop, and start_playing does nothing while that view
         # still scans, so the restart aborts it first.
-        if step.scan is not None:
-            scan_hardware_source = typing.cast(scan_base.ScanHardwareSource, HardwareSource.HardwareSourceManager().get_hardware_source_for_hardware_source_id(step.scan.hardware_source_id))
+        if unit_step.scan is not None:
+            scan_hardware_source = typing.cast(scan_base.ScanHardwareSource, HardwareSource.HardwareSourceManager().get_hardware_source_for_hardware_source_id(unit_step.scan.hardware_source_id))
             if scan_hardware_source.is_playing:
                 def restart_scan_view(scan_hardware_source: scan_base.ScanHardwareSource) -> None:
                     scan_hardware_source.abort_playing(sync_timeout=60.0)
