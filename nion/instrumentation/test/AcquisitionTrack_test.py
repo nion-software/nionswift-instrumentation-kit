@@ -82,6 +82,43 @@ class FakeExecutor(AcquisitionExecutor.AcquisitionExecutor):
         pass
 
 
+# a control without a device. it keeps the latest value which the track sets and records the thread of each call. when
+# given set_control_ids, a list which several controls may share, it appends its control id at each set. when given
+# resume_event, it sets setting_event and waits for resume_event before each set. it fails to set a value in
+# fail_values. the track calls the control on worker threads, one at a time, and a test reads its value when the track
+# builds a step or once the track ends.
+class FakeControl:
+
+    def __init__(self, control_id: str, value: float, *, resume_event: threading.Event | None = None, fail_values: typing.Collection[float] = (),
+                 set_control_ids: typing.MutableSequence[str] | None = None) -> None:
+        self.__control_id = control_id
+        self.__resume_event = resume_event
+        self.__fail_values = fail_values
+        self.__set_control_ids = set_control_ids
+        self.value = value
+        self.setting_event = threading.Event()
+        self.thread_ids = set[int]()
+
+    @property
+    def control_id(self) -> str:
+        return self.__control_id
+
+    def get_value(self) -> typing.Sequence[float]:
+        self.thread_ids.add(threading.get_ident())
+        return (self.value,)
+
+    def set_value(self, value: typing.Sequence[float]) -> None:
+        self.setting_event.set()
+        if self.__resume_event:
+            self.__resume_event.wait(10.0)
+        self.thread_ids.add(threading.get_ident())
+        if self.__set_control_ids is not None:
+            self.__set_control_ids.append(self.__control_id)
+        if value[0] in self.__fail_values:
+            raise RuntimeError(f"{self.__control_id} failed to take {value[0]}.")
+        self.value = value[0]
+
+
 class TestAcquisitionTrackClass(unittest.TestCase):
 
     def setUp(self) -> None:
@@ -185,6 +222,103 @@ class TestAcquisitionTrackClass(unittest.TestCase):
         self.assertTrue(track.is_aborted)
         self.assertTrue(executor.is_aborted)
         self.assertFalse(executor.is_started)
+
+    def test_track_sets_each_step_controls_before_building_it(self) -> None:
+        control = FakeControl("defocus", 10.0)
+        values_at_build = list[float]()
+
+        def build_step() -> AcquisitionExecutor.AcquisitionExecutor:
+            values_at_build.append(control.value)
+            return FakeExecutor("camera")
+
+        track_entries = [AcquisitionTrack.TrackEntry(str(step_index), build_step, (AcquisitionTrack.ControlChange(control, (offset,)),)) for step_index, offset in enumerate((1.0, 3.0))]
+        track = AcquisitionTrack.AcquisitionTrack("track", track_entries)
+        run_with_timeout(AcquisitionOrchestrator.AcquisitionOrchestrator([track], tick_interval=0.001).run())
+        # each offset is from the value which the control had before the track first changed it.
+        self.assertEqual([11.0, 13.0], values_at_build, "a step didn't have its control's value")
+        self.assertNotIn(threading.get_ident(), control.thread_ids, "the track used the control on the thread of the event loop")
+
+    def test_step_without_a_control_acquires_at_its_start_value(self) -> None:
+        set_control_ids = list[str]()
+        control = FakeControl("defocus", 10.0, set_control_ids=set_control_ids)
+        values_at_build = list[float]()
+
+        def build_step() -> AcquisitionExecutor.AcquisitionExecutor:
+            values_at_build.append(control.value)
+            return FakeExecutor("camera")
+
+        track = AcquisitionTrack.AcquisitionTrack("track", [
+            AcquisitionTrack.TrackEntry("0", build_step, (AcquisitionTrack.ControlChange(control, (1.0,)),)),
+            AcquisitionTrack.TrackEntry("1", build_step),
+            AcquisitionTrack.TrackEntry("2", build_step, (AcquisitionTrack.ControlChange(control, (0.0,)),)),
+            AcquisitionTrack.TrackEntry("3", build_step)
+        ])
+        run_with_timeout(AcquisitionOrchestrator.AcquisitionOrchestrator([track], tick_interval=0.001).run())
+        self.assertEqual([11.0, 10.0, 10.0, 10.0], values_at_build, "a step without the control acquired at the value of the step before it")
+        # the track sets the control before steps 0, 1 and 2, and once more to restore it, and doesn't set it before
+        # step 3, where the control already has its start value.
+        self.assertEqual(4, len(set_control_ids), "the track set a control which already had its start value")
+
+    def test_track_restores_controls_when_it_ends(self) -> None:
+        # two steps change the controls, and the track returns each to its value before the first change.
+        set_control_ids = list[str]()
+        controls = (FakeControl("defocus", 10.0, set_control_ids=set_control_ids), FakeControl("stage_x", 30.0, set_control_ids=set_control_ids))
+        track = AcquisitionTrack.AcquisitionTrack("track", [
+            AcquisitionTrack.TrackEntry(str(step_index), lambda: FakeExecutor("camera"), tuple(AcquisitionTrack.ControlChange(control, (offset,)) for control in controls))
+            for step_index, offset in enumerate((1.0, 3.0))
+        ])
+        run_with_timeout(AcquisitionOrchestrator.AcquisitionOrchestrator([track], tick_interval=0.001).run())
+        self.assertEqual([10.0, 30.0], [control.value for control in controls], "the track didn't restore the controls")
+        self.assertEqual(["stage_x", "defocus"], set_control_ids[-2:], "the track didn't restore the controls in the reverse order of their changes")
+
+    def test_abort_while_a_control_changes_skips_the_step(self) -> None:
+        # a control which is slow to settle doesn't let the step run once the acquisition aborts.
+        resume_event = threading.Event()
+        control = FakeControl("defocus", 10.0, resume_event=resume_event)
+        executors = list[FakeExecutor]()
+
+        def build_step() -> AcquisitionExecutor.AcquisitionExecutor:
+            executors.append(FakeExecutor("camera"))
+            return executors[-1]
+
+        track = AcquisitionTrack.AcquisitionTrack("track", [AcquisitionTrack.TrackEntry("0", build_step, (AcquisitionTrack.ControlChange(control, (1.0,)),))])
+        orchestrator = AcquisitionOrchestrator.AcquisitionOrchestrator([track], tick_interval=0.001)
+
+        async def abort_during_change() -> None:
+            run_task = asyncio.ensure_future(orchestrator.run())
+            while not control.setting_event.is_set():
+                await asyncio.sleep(0.001)
+            orchestrator.abort()
+            resume_event.set()
+            await run_task
+
+        run_with_timeout(abort_during_change())
+        self.assertTrue(track.is_aborted)
+        self.assertEqual([], executors, "the track built the step after the abort")
+
+    def test_failed_restore_fails_the_track(self) -> None:
+        for ending in ("complete", "abort", "step failure"):
+            with self.subTest(ending=ending):
+                # the energy offset, which the track restores between the other two controls, fails to return to its value
+                # before the track changed it.
+                controls = (FakeControl("defocus", 10.0), FakeControl("energy_offset", 20.0, fail_values=(20.0,)), FakeControl("stage_x", 30.0))
+                executor = FakeExecutor("camera", 2, fail_at="start" if ending == "step failure" else None)
+                track = AcquisitionTrack.AcquisitionTrack("track", [AcquisitionTrack.TrackEntry("0", lambda: executor, tuple(AcquisitionTrack.ControlChange(control, (1.0,)) for control in controls))])
+
+                async def run_track() -> None:
+                    # the first tick starts the step.
+                    await track.tick()
+                    if ending == "abort":
+                        track.abort()
+                    while not track.is_finished:
+                        await track.tick()
+
+                # the failure of a step is the one which the track raises, and otherwise the failure of the restore.
+                expected_message = "camera failed to start." if ending == "step failure" else "energy_offset failed to take 20.0."
+                with self.assertRaisesRegex(RuntimeError, expected_message):
+                    run_with_timeout(run_track())
+                self.assertTrue(track.is_aborted)
+                self.assertEqual([10.0, 30.0], [controls[0].value, controls[2].value], "the failed restore of one control kept another from its restore")
 
     def test_cancel_aborts_a_preparing_executor_once_it_prepares(self) -> None:
         # the application cancels every task when it quits, here while a device prepares.
