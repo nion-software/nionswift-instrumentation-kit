@@ -87,6 +87,21 @@ class ClockSpec:
 
 
 @dataclasses.dataclass(frozen=True)
+class ControlValue:
+    """The value which a unit step needs for a control of the instrument.
+
+    device_control_id: the instrument's name of the control, such as "C10".
+    offset: the offset from the value of the control before the acquisition, in the units of the control, as one number.
+    delay: the time in seconds which the track waits after it sets the value.
+    """
+
+    device_control_id: str
+    # a tuple, so that the control value is immutable.
+    offset: tuple[float, ...]
+    delay: float
+
+
+@dataclasses.dataclass(frozen=True)
 class UnitStep:
     """A single acquisition by the devices which take part in it.
 
@@ -94,6 +109,7 @@ class UnitStep:
     burst_count: the number of frames which each device acquires.
     scan: the scan of the step, or None.
     clock: the clock of a step of several devices, or None.
+    controls: the control values which the track sets before the step's devices acquire.
 
     Raises ValueError if the step has no camera and no scan, a burst count below one, a clock and a single device, the
     clock of a device outside the step, a camera's clock with a trigger, or the scan's clock without a trigger.
@@ -104,6 +120,18 @@ class UnitStep:
     burst_count: int = 1
     scan: ScanSpec | None = dataclasses.field(default=None, kw_only=True)
     clock: ClockSpec | None = dataclasses.field(default=None, kw_only=True)
+    # a tuple, so that the step is immutable.
+    controls: tuple[ControlValue, ...] = dataclasses.field(default=(), kw_only=True)
+
+    @property
+    def unit_steps(self) -> typing.Sequence[UnitStep]:
+        """Return the step alone, so that a caller handles a unit step as a parameterized step of one value."""
+        return (self,)
+
+    @property
+    def unit_step(self) -> UnitStep:
+        """Return the step itself, so that a caller reads the devices and burst count of either kind of step alike."""
+        return self
 
     def __post_init__(self) -> None:
         if not self.cameras and self.scan is None:
@@ -123,3 +151,58 @@ class UnitStep:
                 raise ValueError(f"The camera {self.clock.clock_device_id} clocks the unit step with the trigger {self.clock.trigger.value}. Only the scan's clock takes a trigger.")
             if self.scan is not None and self.clock.clock_device_id == self.scan.hardware_source_id and self.clock.trigger is None:
                 raise ValueError("The scan clocks the unit step without a trigger. The scan's clock needs one.")
+
+
+@dataclasses.dataclass(frozen=True)
+class ControlParameter:
+    """A control of the instrument, as the parameter of a parameterized step.
+
+    device_control_id: the instrument's name of the control, such as "C10".
+    delay: the time in seconds which the track waits after it sets the value.
+    """
+
+    device_control_id: str
+    delay: float
+
+    @property
+    def value_size(self) -> int:
+        """Return the count of numbers in each value of the control."""
+        return 1
+
+    def apply(self, step: UnitStep, value: tuple[float, ...]) -> UnitStep:
+        """Return the step with a control value of the control. The value is an offset from the control's value before the acquisition."""
+        return dataclasses.replace(step, controls=step.controls + (ControlValue(self.device_control_id, value, self.delay),))
+
+
+@dataclasses.dataclass(frozen=True)
+class ParameterizedStep:
+    """A unit step which an acquisition acquires at each value of a parameter, one value after another.
+
+    unit_step: the unit step, which each value changes. Every value keeps its devices and its burst count.
+    parameter: the parameter which takes each value.
+    values: the values of the parameter, in order. A value of a control is an offset from the control's value before
+    the acquisition.
+
+    Raises ValueError if there is no value, or if a value doesn't have the count of numbers of the parameter's values.
+    """
+
+    unit_step: UnitStep
+    parameter: ControlParameter
+    # a tuple, so that the step is immutable.
+    values: tuple[tuple[float, ...], ...]
+
+    @property
+    def unit_steps(self) -> typing.Sequence[UnitStep]:
+        """Return the unit step at each value, in order."""
+        return tuple(self.parameter.apply(self.unit_step, value) for value in self.values)
+
+    def __post_init__(self) -> None:
+        if not self.values:
+            raise ValueError("A parameterized step needs a value.")
+        value_size = self.parameter.value_size
+        if any(len(value) != value_size for value in self.values):
+            raise ValueError(f"A value of the parameterized step doesn't have {value_size} numbers.")
+
+
+# a description of an acquisition.
+AcquisitionStep = UnitStep | ParameterizedStep
