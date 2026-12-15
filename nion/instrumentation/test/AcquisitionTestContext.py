@@ -12,6 +12,9 @@ from nion.instrumentation.test import AcquisitionTestContextConfiguration
 from nion.swift.test import TestContext
 from nion.utils import Event
 from nion.utils import Registry
+# the plug-in registers components when it is imported, so import it with this module, before any test begins its leak
+# check.
+from nionswift_plugin import nion_instrumentation_ui
 
 
 class AcquisitionTestContextConfigurationLike(typing.Protocol):
@@ -61,7 +64,6 @@ class AcquisitionTestContext(TestContext.MemoryProfileContext):
         super().__init__()
         assert not is_eels or not is_both_cameras
         logging.getLogger("acquisition").setLevel(logging.ERROR)
-        from nionswift_plugin import nion_instrumentation_ui
         nion_instrumentation_ui.configuration_location = configuration.configuration_location
         nion_instrumentation_ui.run()
         HardwareSource.HardwareSourceManager()._hardware_source_list_model.clear_items()
@@ -102,7 +104,6 @@ class AcquisitionTestContext(TestContext.MemoryProfileContext):
             ex.close()
         stem_controller.unregister_event_loop()
         self.configuration.stop()
-        from nionswift_plugin import nion_instrumentation_ui
         nion_instrumentation_ui.stop()
         super().close()
 
