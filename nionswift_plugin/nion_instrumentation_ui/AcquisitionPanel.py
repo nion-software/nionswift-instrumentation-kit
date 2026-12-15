@@ -381,11 +381,10 @@ class AcquisitionMethodComponentHandler(ComponentHandler):
         # build the device.
         raise NotImplementedError()
 
-    def get_executor_description(self, device_description: ExecutorAcquisitionDescription) -> ExecutorAcquisitionDescription | None:
-        """Return the device description, made into the method's acquisition of that device.
+    def get_executor_description(self, device_description: ExecutorDeviceDescription) -> ExecutorAcquisitionDescription | None:
+        """Return the description of the method's acquisition of the device.
 
-        The returned description gives the title base of the results, such as "Acquire" or "Sequence". Returns None if the
-        executor backend doesn't run the method.
+        Returns None if the executor backend doesn't run the method.
         """
         return None
 
@@ -408,8 +407,8 @@ class BasicAcquisitionMethodComponentHandler(AcquisitionMethodComponentHandler):
     def build_acquisition_method(self) -> Acquisition.AcquisitionMethodLike:
         return Acquisition.BasicAcquisitionMethod()
 
-    def get_executor_description(self, device_description: ExecutorAcquisitionDescription) -> ExecutorAcquisitionDescription | None:
-        return dataclasses.replace(device_description, title_base=_("Acquire"))
+    def get_executor_description(self, device_description: ExecutorDeviceDescription) -> ExecutorAcquisitionDescription | None:
+        return ExecutorAcquisitionDescription(device_description.step, _("Acquire"), device_description.results, frames_shape=())
 
 
 class SequenceAcquisitionMethodComponentHandler(AcquisitionMethodComponentHandler):
@@ -458,12 +457,14 @@ class SequenceAcquisitionMethodComponentHandler(AcquisitionMethodComponentHandle
         length = max(1, self.configuration.count) if self.configuration.count else 1
         return Acquisition.SequenceAcquisitionMethod(length)
 
-    def get_executor_description(self, device_description: ExecutorAcquisitionDescription) -> ExecutorAcquisitionDescription | None:
+    def get_executor_description(self, device_description: ExecutorDeviceDescription) -> ExecutorAcquisitionDescription | None:
+        device_step = device_description.step
         # the executors don't run a sequence of synchronized scans.
-        if device_description.step.clock is not None:
+        if device_step.clock is not None:
             return None
         count = max(1, self.configuration.count) if self.configuration.count else 1
-        return dataclasses.replace(device_description, step=dataclasses.replace(device_description.step, burst_count=count), title_base=_("Sequence"))
+        # a sequence of one frame gives a single frame, as on the data stream backend.
+        return ExecutorAcquisitionDescription(dataclasses.replace(device_step, burst_count=count), _("Sequence"), device_description.results, frames_shape=(count,) if count > 1 else ())
 
 
 class SeriesControlHandler(Declarative.Handler):
@@ -1050,18 +1051,34 @@ class ExecutorResultDescription:
 
 
 @dataclasses.dataclass(frozen=True)
-class ExecutorAcquisitionDescription:
-    """An acquisition which the executor backend runs, as the panel's device and method components describe it.
+class ExecutorDeviceDescription:
+    """An acquisition of one frame of a device, as the panel's device component describes it to a method component.
 
-    step: the unit step of the acquisition.
-    title_base: the start of the title of each result, such as "Sequence".
+    step: the unit step which acquires the frame.
     results: the result of each channel of the executors.
     """
 
     step: AcquisitionDescription.UnitStep
-    title_base: str
     # a tuple, so that the description is immutable.
     results: tuple[ExecutorResultDescription, ...]
+
+
+@dataclasses.dataclass(frozen=True)
+class ExecutorAcquisitionDescription:
+    """An acquisition which the executor backend runs, as the panel's method component describes it.
+
+    step: the unit step of the acquisition.
+    title_base: the start of the title of each result, such as "Sequence".
+    results: the result of each channel of the executors.
+    frames_shape: the shape of the axes along which each result holds the frames: empty for a single frame, whose results
+    have no such axis, or the number of frames for a sequence.
+    """
+
+    step: AcquisitionDescription.UnitStep
+    title_base: str
+    # tuples, so that the description is immutable.
+    results: tuple[ExecutorResultDescription, ...]
+    frames_shape: tuple[int, ...]
 
 
 class AcquisitionDeviceComponentHandler(ComponentHandler):
@@ -1082,8 +1099,8 @@ class AcquisitionDeviceComponentHandler(ComponentHandler):
         # build the device.
         raise NotImplementedError()
 
-    def get_executor_description(self) -> ExecutorAcquisitionDescription | None:
-        """Return the description of an acquisition of one frame of the device, with an empty title base.
+    def get_executor_description(self) -> ExecutorDeviceDescription | None:
+        """Return the description of an acquisition of one frame of the device.
 
         Returns None if the executor backend doesn't run the device, or the device isn't available.
         """
@@ -1726,7 +1743,7 @@ class SynchronizedScanAcquisitionDeviceComponentHandler(AcquisitionDeviceCompone
                                                            scan_hardware_source.drift_rotation
                                                            )
 
-    def get_executor_description(self) -> ExecutorAcquisitionDescription | None:
+    def get_executor_description(self) -> ExecutorDeviceDescription | None:
         camera_spec_and_name = _make_camera_spec(self._camera_settings_model)
         scan_hardware_source = self.__scan_hardware_source_choice_model.hardware_source
         scan_specifier = self.__scan_context_description_value_stream.value
@@ -1750,7 +1767,7 @@ class SynchronizedScanAcquisitionDeviceComponentHandler(AcquisitionDeviceCompone
                                                        Acquisition.Channel(scan_id, str(channel_index)))
                              for channel_index in channel_indexes)
         camera_result = ExecutorResultDescription(AcquisitionExecutor.ExecutorChannel(camera_id), f"{operation_name} {camera_channel_name}", Acquisition.Channel(camera_id))
-        return ExecutorAcquisitionDescription(step, str(), scan_results + (camera_result,))
+        return ExecutorDeviceDescription(step, scan_results + (camera_result,))
 
     def _set_scan_hardware_source(self, hardware_source_id: str, scan_width: int) -> None:
         hardware_sources = typing.cast(typing.Sequence[HardwareSource.HardwareSource], self.__scan_hardware_source_choice_model.hardware_source_choice.hardware_sources_model.value)
@@ -1912,14 +1929,14 @@ class CameraAcquisitionDeviceComponentHandler(AcquisitionDeviceComponentHandler)
 
         return camera_base.CameraAcquisitionDevice(camera_hardware_source, camera_frame_parameters, camera_channel)
 
-    def get_executor_description(self) -> ExecutorAcquisitionDescription | None:
+    def get_executor_description(self) -> ExecutorDeviceDescription | None:
         camera_spec_and_name = _make_camera_spec(self._camera_settings_model)
         if not camera_spec_and_name:
             return None
         camera_spec, channel_name = camera_spec_and_name
         hardware_source_id = camera_spec.hardware_source_id
         result = ExecutorResultDescription(AcquisitionExecutor.ExecutorChannel(hardware_source_id), channel_name, Acquisition.Channel(hardware_source_id))
-        return ExecutorAcquisitionDescription(AcquisitionDescription.UnitStep((camera_spec,)), str(), (result,))
+        return ExecutorDeviceDescription(AcquisitionDescription.UnitStep((camera_spec,)), (result,))
 
     def _set_camera_hardware_source(self, hardware_source_id: str, channel_id: str, exposure: float) -> None:
         hardware_sources = typing.cast(typing.Sequence[HardwareSource.HardwareSource], self._camera_settings_model.hardware_source_choice_model.hardware_source_choice.hardware_sources_model.value)
@@ -2058,7 +2075,7 @@ class ScanAcquisitionDeviceComponentHandler(AcquisitionDeviceComponentHandler):
 
         return scan_base.ScanAcquisitionDevice(scan_hardware_source, scan_frame_parameters)
 
-    def get_executor_description(self) -> ExecutorAcquisitionDescription | None:
+    def get_executor_description(self) -> ExecutorDeviceDescription | None:
         scan_hardware_source = self.__scan_hardware_source_choice_model.hardware_source
         if not isinstance(scan_hardware_source, scan_base.ScanHardwareSource):
             return None
@@ -2070,7 +2087,7 @@ class ScanAcquisitionDeviceComponentHandler(AcquisitionDeviceComponentHandler):
         results = tuple(ExecutorResultDescription(AcquisitionExecutor.ExecutorChannel(hardware_source_id, channel_index), scan_hardware_source.get_channel_state(channel_index).name,
                                                   Acquisition.Channel(hardware_source_id, str(channel_index)))
                         for channel_index in channel_indexes)
-        return ExecutorAcquisitionDescription(AcquisitionDescription.UnitStep(scan=scan_spec), str(), results)
+        return ExecutorDeviceDescription(AcquisitionDescription.UnitStep(scan=scan_spec), results)
 
     def _set_scan_hardware_source(self, hardware_source_id: str) -> None:
         hardware_sources = typing.cast(typing.Sequence[HardwareSource.HardwareSource], self.__scan_hardware_source_choice_model.hardware_source_choice.hardware_sources_model.value)
@@ -2547,20 +2564,16 @@ class DataStreamAcquisitionBackend(AcquisitionBackend):
 
 
 # return the metadata of the result of an acquisition from that of the executor's frames, which have a leading frame axis.
-# the result makes that axis a sequence axis with an empty calibration, or drops it for a single frame, and is float32,
-# as the result of a camera or a scan through a data stream is. the result of a single frame keeps the collection axes
-# of data whose frame axis is a sequence axis, such as a camera's frames at the pixels of a scan.
-def _make_result_data_metadata(is_single_frame: bool, data_metadata: DataAndMetadata.DataMetadata) -> DataAndMetadata.DataMetadata:
-    dimensional_calibrations = list(data_metadata.dimensional_calibrations)
-    if is_single_frame:
-        collection_dimension_count = data_metadata.collection_dimension_count if data_metadata.is_sequence else 0
-        data_shape = tuple(data_metadata.data_shape[1:])
-        dimensional_calibrations = dimensional_calibrations[1:]
-        data_descriptor = DataAndMetadata.DataDescriptor(False, collection_dimension_count, len(data_shape) - collection_dimension_count)
-    else:
-        data_shape = tuple(data_metadata.data_shape)
-        dimensional_calibrations[0] = Calibration.Calibration()
-        data_descriptor = DataAndMetadata.DataDescriptor(True, 0, len(data_shape) - 1)
+# the result replaces that axis with the axes of the frames shape, which have empty calibrations: no axis for a single
+# frame, or a sequence axis for a sequence. the result is float32, as the result of a camera or a scan through a data
+# stream is, and keeps the collection axes of data whose frame axis is a sequence axis, such as a camera's frames at the
+# pixels of a scan.
+def _make_result_data_metadata(frames_shape: tuple[int, ...], data_metadata: DataAndMetadata.DataMetadata) -> DataAndMetadata.DataMetadata:
+    collection_dimension_count = data_metadata.collection_dimension_count if data_metadata.is_sequence else 0
+    datum_dimension_count = len(data_metadata.data_shape) - 1 - collection_dimension_count
+    data_shape = frames_shape + tuple(data_metadata.data_shape[1:])
+    dimensional_calibrations = [Calibration.Calibration() for _ in frames_shape] + list(data_metadata.dimensional_calibrations[1:])
+    data_descriptor = DataAndMetadata.DataDescriptor(len(frames_shape) == 1, collection_dimension_count, datum_dimension_count)
     return DataAndMetadata.DataMetadata(data_shape=data_shape, data_dtype=numpy.float32,
                                         intensity_calibration=data_metadata.intensity_calibration,
                                         dimensional_calibrations=dimensional_calibrations, metadata=data_metadata.metadata,
@@ -2570,13 +2583,14 @@ def _make_result_data_metadata(is_single_frame: bool, data_metadata: DataAndMeta
 
 # return the update of the result of an acquisition from an update of the executor's frames. see
 # _make_result_data_metadata.
-def _make_result_update(is_single_frame: bool, channel_update: AcquisitionExecutor.ChannelUpdate) -> AcquisitionExecutor.ChannelUpdate:
-    data_metadata = _make_result_data_metadata(is_single_frame, channel_update.metadata)
+def _make_result_update(frames_shape: tuple[int, ...], channel_update: AcquisitionExecutor.ChannelUpdate) -> AcquisitionExecutor.ChannelUpdate:
+    data_metadata = _make_result_data_metadata(frames_shape, channel_update.metadata)
     data = channel_update.data
     data_slice = channel_update.data_slice
     dest_slice = channel_update.dest_slice
     source_layout = channel_update.source_layout
-    if is_single_frame:
+    # the frames of a sequence keep their axis, and a single frame has none.
+    if not frames_shape:
         dest_slice = dest_slice[1:] if dest_slice is not None else None
         # the data slice of an update with a source layout has no frame axis.
         if source_layout is None:
@@ -2650,7 +2664,6 @@ class ExecutorAcquisitionBackend(AcquisitionBackend):
         document_model = document_controller.document_model
         event_loop = document_controller.event_loop
         step = description.step
-        is_single_frame = step.burst_count == 1
         title = _("Acquisition") + f" ({description.title_base})"
         logger = logging.getLogger("acquisition")
         logger.debug(f"{title}: the executor backend runs the acquisition.")
@@ -2665,7 +2678,7 @@ class ExecutorAcquisitionBackend(AcquisitionBackend):
         sinks = dict[AcquisitionExecutor.ExecutorChannel, ProcessingNetwork.DataItemAssembledDataSink]()
         for result in description.results:
             sink = ProcessingNetwork.DataItemAssembledDataSink(document_model)
-            transform_node = ProcessingNetwork.TransformNode(functools.partial(_make_result_update, is_single_frame))
+            transform_node = ProcessingNetwork.TransformNode(functools.partial(_make_result_update, description.frames_shape))
             transform_node.connect(ProcessingNetwork.ExitNode(sink))
             processing_network.add_route(transform_node, result.channel)
             sinks[result.channel] = sink
@@ -2700,7 +2713,7 @@ class ExecutorAcquisitionBackend(AcquisitionBackend):
         def create_data_items() -> None:
             acquisition_index = Acquisition.session_manager.get_project_acquisition_index(document_model)
             for result in description.results:
-                data_metadata = _make_result_data_metadata(is_single_frame, channel_footprints[result.channel])
+                data_metadata = _make_result_data_metadata(description.frames_shape, channel_footprints[result.channel])
                 large_format = bool(numpy.prod(data_metadata.data_shape, dtype=numpy.int64) > 2048 ** 2 * 10)
                 data_item = DataItem.DataItem(large_format=large_format)
                 data_item.title = f"{description.title_base} {result.name} {acquisition_index}"
