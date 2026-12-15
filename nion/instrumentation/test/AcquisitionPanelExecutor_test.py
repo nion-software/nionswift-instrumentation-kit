@@ -1157,6 +1157,30 @@ class TestAcquisitionPanelExecutorClass(unittest.TestCase):
                 self.assertAlmostEqual(0.005, acquisition_controller.time_usage_model.value, msg="the panel shows the wrong time for the frame")
                 self.assertEqual(132, acquisition_controller.space_usage_model.value, "the panel shows the wrong size for the frame")
 
+    def test_scan_edit_updates_the_estimate(self) -> None:
+        # the scan control panel changes the pixel time.
+        test_context = self.__pixel_index_scan_test_context(pixel_time_us=500000.0)
+        with test_context, backend_choice_feature_enabled():
+            scan_hardware_source = test_context.scan_hardware_source
+            with contextlib.closing(make_scan_controller(test_context.document_controller, scan_hardware_source, "sequence-acquire", is_executor_backend=True)) as acquisition_controller:
+                scan_frame_parameters = scan_hardware_source.get_current_frame_parameters()
+                scan_frame_parameters.pixel_time_us = 250000.0
+                scan_hardware_source.set_current_frame_parameters(scan_frame_parameters)
+                # three frames of 4 lines of 6 pixels and 2 flyback pixels at 0.25 s each.
+                self.assertAlmostEqual(24.0, acquisition_controller.time_usage_model.value, msg="the panel shows the estimate from before the change of the pixel time")
+
+    def test_channel_edit_updates_the_estimate(self) -> None:
+        # the user changes the panel's channel of the EELS camera from spectra to images.
+        test_context, _ = self.__frame_index_test_context(is_eels=True)
+        with test_context, backend_choice_feature_enabled():
+            with acquisition_controller_in_widget(test_context.document_controller, "camera", "basic-acquire") as (acquisition_controller, acquisition_configuration):
+                acquisition_controller.use_executor_backend_model.value = True
+                camera_component = typing.cast(AcquisitionPanel.CameraAcquisitionDeviceComponentHandler, acquisition_controller._get_device_component_handler("camera"))
+                camera_component._set_camera_hardware_source(test_context.camera_hardware_source.hardware_source_id, "eels_spectrum", 0.005)
+                camera_component._set_camera_hardware_source(test_context.camera_hardware_source.hardware_source_id, "eels_image", 0.005)
+                # one image of 3 x 11 float32 pixels.
+                self.assertEqual(132, acquisition_controller.space_usage_model.value, "the panel shows the size of a spectrum after the change to images")
+
     def test_scan_estimate_counts_flyback_and_channels(self) -> None:
         with AcquisitionTestContext.test_context() as test_context, backend_choice_feature_enabled():
             scan_hardware_source = test_context.scan_hardware_source
