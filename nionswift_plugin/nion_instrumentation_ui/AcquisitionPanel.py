@@ -502,11 +502,17 @@ class SeriesControlHandler(Declarative.Handler):
     def get_control_values(self) -> numpy.typing.NDArray[typing.Any]:
         control_description = self.__control_customization.control_description
         assert control_description
-        count = max(1, self.control_values.count) if self.control_values.count else 1
-        start = (self.control_values.start_value or 0)
-        step = (self.control_values.step_value or 0)
-        multiplier = control_description.multiplier
-        return numpy.stack([numpy.fromfunction(lambda x: (start + step * x) * multiplier, (count,))], axis=-1)
+        return numpy.stack([_get_stepped_control_values(self.control_values, control_description)], axis=-1)
+
+
+# return the values of a control from the count, start value and step value of the control values, with at least one
+# value. the multiplier of the control's description converts each value into the units of the device's control.
+def _get_stepped_control_values(control_values: Schema.Entity, control_description: AcquisitionPreferences.ControlDescription) -> numpy.typing.NDArray[typing.Any]:
+    count = max(1, control_values.count) if control_values.count else 1
+    start = float(control_values.start_value or 0)
+    step = float(control_values.step_value or 0)
+    multiplier = control_description.multiplier
+    return (start + step * numpy.arange(count, dtype=numpy.float64)) * multiplier
 
 
 def get_control_values(configuration: Schema.Entity, control_values_list_key: str, control_customization: AcquisitionPreferences.ControlCustomization, value_index: typing.Optional[int] = None) -> Schema.Entity:
@@ -650,6 +656,23 @@ class SeriesAcquisitionMethodComponentHandler(AcquisitionMethodComponentHandler)
                 # get the control values range from the control handler.
                 return Acquisition.SeriesAcquisitionMethod(control_customization, control_handler.get_control_values())
         return Acquisition.BasicAcquisitionMethod(_("1D Ramp"))
+
+    def get_executor_description(self, device_description: ExecutorDeviceDescription) -> ExecutorAcquisitionDescription | None:
+        device_step = device_description.step
+        item = self._control_combo_box_handler.selected_item_value_stream.value
+        control_customization = typing.cast(AcquisitionPreferences.ControlCustomization | None, item)
+        control_description = control_customization.control_description if control_customization else None
+        # without a control, the data stream backend acquires a single frame titled "1D Ramp".
+        if not control_customization or not control_description:
+            return ExecutorAcquisitionDescription(device_step, _("1D Ramp"), device_description.results, frames_shape=())
+        # the executor backend doesn't run a Series of a frame parameter of the camera or the scan.
+        if control_description.device_id != "stem":
+            return None
+        control_values = get_control_values(self.configuration, "control_values_list", control_customization)
+        values = tuple((value,) for value in _get_stepped_control_values(control_values, control_description).tolist())
+        parameter = AcquisitionDescription.ControlParameter(control_customization.device_control_id, control_customization.delay)
+        parameterized_step = AcquisitionDescription.ParameterizedStep(device_step, parameter, values)
+        return ExecutorAcquisitionDescription(parameterized_step, _("1D Ramp"), device_description.results, frames_shape=(len(values),))
 
 
 class TableauAcquisitionMethodComponentHandler(AcquisitionMethodComponentHandler):
