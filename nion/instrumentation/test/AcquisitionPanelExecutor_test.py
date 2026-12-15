@@ -1040,15 +1040,16 @@ class TestAcquisitionPanelExecutorClass(unittest.TestCase):
                 self.assertTrue(numpy.array_equal(numpy.broadcast_to(numpy.arange(4)[:, numpy.newaxis], (4, 11)), xdata._data_ex), "a frame of the sequence is wrong or missing")
 
     def test_checking_the_box_while_acquiring_keeps_cancel_enabled(self) -> None:
-        # the executor backend doesn't run a series, which the data stream backend acquires here.
+        # the executor backend doesn't run a Tableau of a synchronized scan, which the data stream backend acquires here as a
+        # single synchronized scan, since the Tableau has no control.
         test_context, camera = self.__frame_index_test_context()
         with test_context, backend_choice_feature_enabled():
             document_controller = test_context.document_controller
             simulator = camera.frame_index_simulator
             simulator.pause_frame_index = 0
-            acquisition_controller = make_camera_sequence_controller(document_controller, test_context.camera_hardware_source, "ronchigram")
+            acquisition_controller = make_synchronized_scan_controller(document_controller, test_context.scan_hardware_source, test_context.camera_hardware_source, "ronchigram")
             with contextlib.closing(acquisition_controller):
-                acquisition_controller._method_component_id = "series-acquire"
+                acquisition_controller._method_component_id = "tableau-acquire"
                 acquisition_controller.handle_button(typing.cast(typing.Any, None))
                 try:
                     self.assertTrue(run_periodic_until(document_controller, simulator.paused_event.is_set, 10.0), "the camera didn't begin its first frame")
@@ -1909,23 +1910,23 @@ class TestAcquisitionPanelExecutorClass(unittest.TestCase):
                 configuration.register_cameras()
                 self.assertIsNotNone(acquisition_controller.time_usage_model.value)
 
-    def test_executor_backend_refuses_a_series(self) -> None:
+    def test_executor_backend_refuses_a_synchronized_tableau(self) -> None:
         test_context, _ = self.__frame_index_test_context()
         with test_context, backend_choice_feature_enabled():
-            with acquisition_controller_in_widget(test_context.document_controller, "camera", "series-acquire") as (acquisition_controller, acquisition_configuration):
+            with acquisition_controller_in_widget(test_context.document_controller, "synchronized-scan", "tableau-acquire") as (acquisition_controller, acquisition_configuration):
                 acquisition_controller.use_executor_backend_model.value = True
-                self.assertFalse(acquisition_controller.button_enabled_model.value, "the panel offers to acquire a series with the executor backend")
+                self.assertFalse(acquisition_controller.button_enabled_model.value, "the panel offers to acquire a Tableau with the executor backend")
                 self.assertTrue(acquisition_controller.unsupported_reason_model.value, "the panel doesn't say why it can't acquire")
                 acquisition_controller.use_executor_backend_model.value = False
-                self.assertTrue(acquisition_controller.button_enabled_model.value, "the panel doesn't offer to acquire a series without the executor backend")
+                self.assertTrue(acquisition_controller.button_enabled_model.value, "the panel doesn't offer to acquire a Tableau without the executor backend")
                 self.assertIsNone(acquisition_controller.unsupported_reason_model.value)
 
-    def test_executor_backend_refuses_a_series_from_a_script(self) -> None:
+    def test_script_acquire_raises_when_refused(self) -> None:
         # a script acquires through _acquire, which doesn't check whether Acquire is enabled.
         test_context, _ = self.__frame_index_test_context()
         with test_context, backend_choice_feature_enabled():
             document_controller = test_context.document_controller
-            with acquisition_controller_in_widget(document_controller, "camera", "series-acquire") as (acquisition_controller, acquisition_configuration):
+            with acquisition_controller_in_widget(document_controller, "synchronized-scan", "tableau-acquire") as (acquisition_controller, acquisition_configuration):
                 acquisition_controller.use_executor_backend_model.value = True
                 acquire_task = document_controller.event_loop.create_task(acquisition_controller._acquire())
                 self.assertTrue(run_periodic_until(document_controller, acquire_task.done), "the acquisition didn't finish")
@@ -1935,19 +1936,16 @@ class TestAcquisitionPanelExecutorClass(unittest.TestCase):
     def test_estimate_follows_the_chosen_backend(self) -> None:
         test_context, _ = self.__frame_index_test_context()
         with test_context, backend_choice_feature_enabled():
-            with acquisition_controller_in_widget(test_context.document_controller, "camera", "series-acquire") as (acquisition_controller, acquisition_configuration):
-                camera_component = typing.cast(AcquisitionPanel.CameraAcquisitionDeviceComponentHandler, acquisition_controller._get_device_component_handler("camera"))
-                camera_component._set_camera_hardware_source(test_context.camera_hardware_source.hardware_source_id, "ronchigram", 0.005)
-                series_component = typing.cast(AcquisitionPanel.SeriesAcquisitionMethodComponentHandler, acquisition_controller._get_method_component_handler("series-acquire"))
-                series_component._control_combo_box_handler._set_item_by_id("defocus")
-                find_control_values(acquisition_configuration, "acquisition_method_component_series_acquire", "control_values_list", "defocus").count = 3
-                # the data stream backend estimates three frames, each taking its exposure and 0.2 s to set the control, and
-                # the executor backend doesn't estimate a series.
-                self.assertAlmostEqual(0.615, acquisition_controller.time_usage_model.value)
+            with acquisition_controller_in_widget(test_context.document_controller, "synchronized-scan", "tableau-acquire") as (acquisition_controller, acquisition_configuration):
+                tableau_component = typing.cast(AcquisitionPanel.TableauAcquisitionMethodComponentHandler, acquisition_controller._get_method_component_handler("tableau-acquire"))
+                tableau_component._control_combo_box_handler._set_item_by_id("stage_position")
+                # the data stream backend estimates the Tableau, and the executor backend doesn't.
+                time_usage = acquisition_controller.time_usage_model.value
+                self.assertIsNotNone(time_usage)
                 acquisition_controller.use_executor_backend_model.value = True
                 self.assertIsNone(acquisition_controller.time_usage_model.value, "the panel shows the estimate of the data stream backend")
                 acquisition_controller.use_executor_backend_model.value = False
-                self.assertAlmostEqual(0.615, acquisition_controller.time_usage_model.value)
+                self.assertEqual(time_usage, acquisition_controller.time_usage_model.value)
 
     def test_hidden_checkbox_keeps_the_data_stream_backend(self) -> None:
         test_context, _ = self.__frame_index_test_context()
@@ -2142,15 +2140,17 @@ class TestAcquisitionPanelExecutorClass(unittest.TestCase):
         test_context, _ = self.__frame_index_test_context()
         with test_context, backend_choice_feature_enabled():
             with acquisition_panel(test_context.document_controller) as panel:
-                panel._activate_camera_acquire(test_context.camera_hardware_source.hardware_source_id, "ronchigram", 0.005)
-                panel._activate_series_acquire("defocus", AcquisitionPanel.ControlValues(3, 0.0, 1e-9))
+                panel._activate_synchronized_acquire(test_context.scan_hardware_source.hardware_source_id, 6, test_context.camera_hardware_source.hardware_source_id, "ronchigram", 0.005)
+                panel._method_component_id = "tableau-acquire"
                 panel._use_executor_backend = True
-                self.assertTrue(panel._get_unsupported_reason(), "the script runs a series with the executor backend")
+                self.assertTrue(panel._get_unsupported_reason(), "the script runs a synchronized Tableau with the executor backend")
+                panel._activate_camera_acquire(test_context.camera_hardware_source.hardware_source_id, "ronchigram", 0.005)
                 panel._activate_sequence_acquire(4)
                 self.assertIsNone(panel._get_unsupported_reason(), "the script skips a camera sequence with the executor backend")
-                panel._activate_series_acquire("defocus", AcquisitionPanel.ControlValues(3, 0.0, 1e-9))
+                panel._activate_synchronized_acquire(test_context.scan_hardware_source.hardware_source_id, 6, test_context.camera_hardware_source.hardware_source_id, "ronchigram", 0.005)
+                panel._method_component_id = "tableau-acquire"
                 panel._use_executor_backend = False
-                self.assertIsNone(panel._get_unsupported_reason(), "the script skips a series with the data stream backend")
+                self.assertIsNone(panel._get_unsupported_reason(), "the script skips a synchronized Tableau with the data stream backend")
 
     def test_panel_reads_the_checkbox(self) -> None:
         test_context, _ = self.__frame_index_test_context()
