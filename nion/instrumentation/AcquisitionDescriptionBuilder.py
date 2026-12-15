@@ -9,6 +9,8 @@ This module is experimental. Its interface may change from one release to the ne
 from __future__ import annotations
 
 import functools
+import logging
+import time
 import typing
 
 from nion.instrumentation import AcquisitionDescription
@@ -16,18 +18,31 @@ from nion.instrumentation import AcquisitionTrack
 from nion.instrumentation import camera_base
 from nion.instrumentation import HardwareSource
 from nion.instrumentation import scan_base
+from nion.instrumentation import stem_controller
+from nion.utils import Registry
 
 
-def build_track_entries(step: AcquisitionDescription.UnitStep) -> typing.Sequence[AcquisitionTrack.TrackEntry]:
-    """Return the track entries which run the unit step.
+def build_track_entries(step: AcquisitionDescription.AcquisitionStep) -> typing.Sequence[AcquisitionTrack.TrackEntry]:
+    """Return the track entries which run the step.
 
-    The builder resolves the devices of the unit step when it builds the track entries, and builds their executors when
-    the track runs. The builder builds a step of a scan and a camera with the camera's clock as a synchronized scan.
+    When the step is a unit step, its track entry has the step id "0". A parameterized step has a track entry for each of its
+    values, in order, and the entry of the value at index k has the step id str(k).
 
-    Raises ValueError if the unit step has a scan and a camera without the camera's clock or with a burst count other than
-    one; if it has more than one camera; if a camera spec doesn't list exactly one channel; or if a device isn't available.
-    Building the executor of a synchronized scan raises ValueError for a scan spec which lists no channel.
+    The builder resolves the devices of each unit step when it builds the track entries, and builds their executors when
+    the track runs. The builder builds a unit step of a scan and a camera with the camera's clock as a synchronized scan.
+
+    Raises ValueError if a unit step has a scan and a camera without the camera's clock or with a burst count other than
+    one; if it has more than one camera; if a camera spec doesn't list exactly one channel; if a device isn't available;
+    or if it has controls and the instrument isn't available. Building the executor of a synchronized scan raises
+    ValueError for a scan spec which lists no channel. A track fails when it changes a control which the instrument
+    doesn't have.
     """
+    return [_build_track_entry(unit_step, str(index)) for index, unit_step in enumerate(step.unit_steps)]
+
+
+# return the track entry of the unit step, with the step id. see build_track_entries.
+def _build_track_entry(step: AcquisitionDescription.UnitStep, step_id: str) -> AcquisitionTrack.TrackEntry:
+    control_changes = _get_control_changes(step.controls)
     scan_spec = step.scan
     clock_spec = step.clock
     # a step of a scan and a camera runs the two devices as one executor, which the camera's clock paces.
@@ -45,18 +60,55 @@ def build_track_entries(step: AcquisitionDescription.UnitStep) -> typing.Sequenc
         camera_hardware_source, camera_frame_parameters = _get_camera(camera_spec)
         build_synchronized_executor = functools.partial(scan_base.make_camera_clock_synchronized_executor, scan_hardware_source, scan_frame_parameters, scan_spec.channel_indexes,
                                                         camera_hardware_source, camera_frame_parameters, processing=camera_spec.channels[0].processing)
-        return [AcquisitionTrack.TrackEntry("0", build_synchronized_executor)]
+        return AcquisitionTrack.TrackEntry(step_id, build_synchronized_executor, control_changes)
     # the step has a scan or cameras, and not both.
     if scan_spec is not None:
         scan_hardware_source, scan_frame_parameters = _get_scan(scan_spec)
         build_scan_executor = functools.partial(scan_base.make_scan_executor, scan_hardware_source, scan_frame_parameters, step.burst_count, scan_spec.channel_indexes)
-        return [AcquisitionTrack.TrackEntry("0", build_scan_executor)]
+        return AcquisitionTrack.TrackEntry(step_id, build_scan_executor, control_changes)
     if len(step.cameras) != 1:
         raise ValueError(f"The unit step has {len(step.cameras)} cameras, and the builder takes a step of one camera.")
     camera_spec = step.cameras[0]
     hardware_source, camera_frame_parameters = _get_camera(camera_spec)
     build = functools.partial(camera_base.make_camera_sequence_executor, hardware_source, camera_frame_parameters, step.burst_count, processing=camera_spec.channels[0].processing)
-    return [AcquisitionTrack.TrackEntry("0", build)]
+    return AcquisitionTrack.TrackEntry(step_id, build, control_changes)
+
+
+# a control of the instrument, which a track changes on a worker thread.
+class _InstrumentControl:
+
+    def __init__(self, instrument: stem_controller.STEMController, device_control_id: str, delay: float) -> None:
+        self.__instrument = instrument
+        self.__device_control_id = device_control_id
+        self.__delay = delay
+
+    @property
+    def control_id(self) -> str:
+        return self.__device_control_id
+
+    def get_value(self) -> typing.Sequence[float]:
+        is_valid, value = self.__instrument.TryGetVal(self.__device_control_id)
+        if not is_valid or value is None:
+            raise ValueError(f"The instrument has no control {self.__device_control_id}.")
+        return (value,)
+
+    def set_value(self, value: typing.Sequence[float]) -> None:
+        # the tolerance factor of 1 and the timeout of 5 s are those of a control which a data stream sets.
+        if not self.__instrument.SetValAndConfirm(self.__device_control_id, value[0], 1.0, 5000):
+            logging.debug(f"The instrument didn't confirm the value {value[0]} of {self.__device_control_id}.")
+        time.sleep(self.__delay)
+
+
+# return the control changes of the control values. raises ValueError if there are control values and the instrument
+# isn't available.
+def _get_control_changes(control_values: typing.Sequence[AcquisitionDescription.ControlValue]) -> tuple[AcquisitionTrack.ControlChange, ...]:
+    if not control_values:
+        return ()
+    instrument = Registry.get_component("stem_controller")
+    if not isinstance(instrument, stem_controller.STEMController):
+        raise ValueError("The instrument isn't available.")
+    return tuple(AcquisitionTrack.ControlChange(_InstrumentControl(instrument, control_value.device_control_id, control_value.delay), control_value.offset)
+                 for control_value in control_values)
 
 
 # return the scan of the scan spec and its frame parameters. raises ValueError if the scan isn't available.

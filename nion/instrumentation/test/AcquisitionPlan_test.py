@@ -71,6 +71,19 @@ class TestAcquisitionPlanClass(unittest.TestCase):
             # four frames of float32 pixels.
             self.assertEqual(4 * height * width * 4, estimate.storage_bytes)
 
+    def test_estimate_plan_of_a_parameterized_step(self) -> None:
+        with AcquisitionTestContext.test_context() as test_context:
+            camera_hardware_source = test_context.camera_hardware_source
+            height, width = camera_hardware_source.get_expected_dimensions(camera_hardware_source.get_current_frame_parameters())
+            # two frames at each of three values of the defocus.
+            parameterized_step = AcquisitionDescription.ParameterizedStep(make_camera_sequence_step(camera_hardware_source, 5, 2), AcquisitionDescription.ControlParameter("C10", 0.0),
+                                                                          ((1e-9,), (2e-9,), (3e-9,)))
+            estimate = AcquisitionPlan.estimate_plan(parameterized_step)
+            # the exposure of each frame, and 0.2 s to change the defocus to each value.
+            self.assertAlmostEqual(0.63, estimate.duration, msg="the estimate has the wrong time for the values")
+            # six frames of float32 pixels.
+            self.assertEqual(6 * height * width * 4, estimate.storage_bytes, "the estimate has the wrong size for the values")
+
     def test_acquisition_run_acquires_every_frame_and_finishes(self) -> None:
         with AcquisitionTestContext.test_context() as test_context:
             camera_hardware_source = test_context.camera_hardware_source

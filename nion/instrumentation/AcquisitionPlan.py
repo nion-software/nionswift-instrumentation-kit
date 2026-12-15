@@ -1,6 +1,6 @@
 """Acquisition runs, which run a description of an acquisition, and estimates of the time and size of one.
 
-A run builds the track entries of its unit step, runs them as a track of an orchestrator on an event loop, and routes
+A run builds the track entries of its step, runs them as a track of an orchestrator on an event loop, and routes
 their updates through a processing network which its caller builds.
 
 This module is experimental. Its interface may change from one release to the next.
@@ -34,21 +34,41 @@ class PlanEstimate:
     storage_bytes: int
 
 
-def estimate_plan(step: AcquisitionDescription.UnitStep) -> PlanEstimate:
-    """Return the estimated time and size of the acquisition of the unit step.
+# the time in seconds which the estimate allows for the track to change the parameter of a parameterized step to a
+# value, as the data stream backend's estimate of a Series or a Tableau allows for each frame.
+_PARAMETER_CHANGE_DURATION = 0.2
 
-    The estimate builds the executor of each track entry, which doesn't call the devices.
+
+def estimate_plan(step: AcquisitionDescription.AcquisitionStep) -> PlanEstimate:
+    """Return the estimated time and size of the acquisition of the step.
+
+    The estimate of a unit step is the sum of the estimated durations of its executors. The estimate of a parameterized step
+    includes the time to change the parameter to each value. The estimate builds the executors of the unit step once, and
+    the executors don't call the devices when the estimate builds them.
 
     Raises ValueError if the builder refuses the unit step, or if building one of its executors raises ValueError.
     """
+    if isinstance(step, AcquisitionDescription.ParameterizedStep):
+        value_count = len(step.values)
+        estimate = _estimate_unit_step(step.unit_step, value_count)
+        change_duration = _PARAMETER_CHANGE_DURATION * value_count
+    else:
+        estimate = _estimate_unit_step(step, 1)
+        change_duration = 0.0
+    return PlanEstimate(estimate.duration + change_duration if estimate.duration is not None else None, estimate.storage_bytes)
+
+
+# return the estimate of the unit step, acquired value_count times, without the time to set its controls. see
+# estimate_plan.
+def _estimate_unit_step(unit_step: AcquisitionDescription.UnitStep, value_count: int) -> PlanEstimate:
     duration: float | None = 0.0
     storage_bytes = 0
-    for track_entry in AcquisitionDescriptionBuilder.build_track_entries(step):
+    for track_entry in AcquisitionDescriptionBuilder.build_track_entries(dataclasses.replace(unit_step, controls=())):
         executor = track_entry.build()
         executor_duration = executor.estimated_duration
-        duration = duration + executor_duration if duration is not None and executor_duration is not None else None
+        duration = duration + executor_duration * value_count if duration is not None and executor_duration is not None else None
         for data_metadata in executor.channel_footprints.values():
-            storage_bytes += math.prod(data_metadata.data_shape) * numpy.dtype(data_metadata.data_dtype).itemsize
+            storage_bytes += math.prod(data_metadata.data_shape) * numpy.dtype(data_metadata.data_dtype).itemsize * value_count
     return PlanEstimate(duration, storage_bytes)
 
 
@@ -57,9 +77,9 @@ class AcquisitionRunStateError(RuntimeError):
 
 
 class AcquisitionRun:
-    """Runs the acquisition of a unit step, and routes its updates through the processing network."""
+    """Runs the acquisition of a step, and routes its updates through the processing network."""
 
-    def __init__(self, step: AcquisitionDescription.UnitStep, processing_network: ProcessingNetwork.ProcessingNetwork) -> None:
+    def __init__(self, step: AcquisitionDescription.AcquisitionStep, processing_network: ProcessingNetwork.ProcessingNetwork) -> None:
         self.__step = step
         self.__processing_network = processing_network
         self.__track: AcquisitionTrack.AcquisitionTrack | None = None
@@ -83,7 +103,10 @@ class AcquisitionRun:
 
     @property
     def error(self) -> Exception | None:
-        """Return the failure which ended the run, or None. An abort isn't a failure."""
+        """Return the failure which ended the run, or None.
+
+        An abort isn't a failure. A control which the run fails to restore is a failure, after an abort as well.
+        """
         return self.__error
 
     @property
@@ -92,10 +115,9 @@ class AcquisitionRun:
         return self.__track.progress if self.__track else 0.0
 
     def start(self, event_loop: asyncio.AbstractEventLoop) -> None:
-        """Build the track entries of the unit step and start running them in a task on the event loop.
+        """Build the track entries of the step and start running them in a task on the event loop.
 
-        Raises AcquisitionRunStateError if the run was already started, and ValueError if the builder refuses the unit
-        step.
+        Raises AcquisitionRunStateError if the run was already started, and ValueError if the builder refuses the step.
         """
         if self.__task is not None:
             raise AcquisitionRunStateError("The acquisition run is already started.")
@@ -107,9 +129,10 @@ class AcquisitionRun:
         self.__task = event_loop.create_task(self.__run(orchestrator))
 
     def abort(self) -> None:
-        """Abort the run. The run ends once its devices stop, and then fires its finished event.
+        """Abort the run.
 
-        Call it on the thread of the event loop.
+        The run ends once its devices stop and its controls are restored, and then fires its finished event. Call it
+        on the thread of the event loop.
         """
         if self.__orchestrator and not self.__is_finished:
             self.__orchestrator.abort()

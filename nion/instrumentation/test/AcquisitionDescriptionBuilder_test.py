@@ -1,3 +1,4 @@
+import asyncio
 import time
 import typing
 import unittest
@@ -5,7 +6,10 @@ import unittest
 from nion.instrumentation import AcquisitionDescription
 from nion.instrumentation import AcquisitionDescriptionBuilder
 from nion.instrumentation import AcquisitionExecutor
+from nion.instrumentation import AcquisitionOrchestrator
+from nion.instrumentation import AcquisitionTrack
 from nion.instrumentation.test import AcquisitionTestContext
+from nion.instrumentation.test import AcquisitionTestContextConfiguration
 from nion.swift.test import TestContext
 from nion.utils import Geometry
 
@@ -107,6 +111,51 @@ class TestAcquisitionDescriptionBuilderClass(unittest.TestCase):
             footprints = AcquisitionDescriptionBuilder.build_track_entries(unit_step)[0].build().channel_footprints
             self.assertEqual(expected_data_shapes, {channel: footprint.data_shape for channel, footprint in footprints.items()})
             self.assertEqual(set(expected_data_shapes), set(run_unit_step(unit_step)))
+
+    def test_parameterized_step_sets_the_defocus_of_each_value(self) -> None:
+        configuration = AcquisitionTestContextConfiguration.AcquisitionTestContextConfiguration()
+        configuration.ronchigram_camera_device.close()
+        camera = AcquisitionTestContextConfiguration.FrameIndexCamera(configuration.ronchigram_camera_device_id, configuration.instrument)
+        configuration.ronchigram_camera_device = camera
+        defocus_values = list[float]()
+        camera.frame_index_simulator.on_frame_begun = lambda exposure: defocus_values.append(round(configuration.instrument.GetVal("C10") * 1e9, 6))
+        with AcquisitionTestContext.test_context(configuration) as test_context:
+            camera_hardware_source = test_context.camera_hardware_source
+            frame_parameters = camera_hardware_source.get_current_frame_parameters()
+            frame_parameters.exposure_ms = 5
+            camera_spec = AcquisitionDescription.CameraSpec(camera_hardware_source.hardware_source_id, frame_parameters.as_dict(), (AcquisitionDescription.ChannelSpec(None),))
+            # the step acquires two frames at 1 nm from the defocus before the acquisition, and then two frames at 3 nm.
+            parameterized_step = AcquisitionDescription.ParameterizedStep(AcquisitionDescription.UnitStep((camera_spec,), 2), AcquisitionDescription.ControlParameter("C10", 0.0), ((1e-9,), (3e-9,)))
+            track = AcquisitionTrack.AcquisitionTrack("camera", AcquisitionDescriptionBuilder.build_track_entries(parameterized_step))
+            orchestrator = AcquisitionOrchestrator.AcquisitionOrchestrator([track], tick_interval=0.001)
+            channel = AcquisitionExecutor.ExecutorChannel(camera_hardware_source.hardware_source_id)
+            frame_counts = dict[str, int]()
+
+            def handle_update(track_id: str, step_id: str, update: AcquisitionExecutor.AcquisitionUpdate) -> None:
+                data_slice = update.channel_updates[channel].data_slice
+                frame_counts[step_id] = frame_counts.get(step_id, 0) + data_slice[0].stop - data_slice[0].start
+
+            # the listener delivers the updates until the test ends.
+            listener = orchestrator.update_ready_event.listen(handle_update)
+            asyncio.run(asyncio.wait_for(orchestrator.run(), 10.0))
+            self.assertEqual({"0": 2, "1": 2}, frame_counts, "the frames at a value didn't have the step id of the value")
+            # the instrument's defocus is 500 nm before the acquisition.
+            self.assertEqual([501.0, 501.0, 503.0, 503.0], defocus_values, "a frame didn't have the defocus of its value")
+            self.assertEqual(500.0, round(test_context.instrument.GetVal("C10") * 1e9, 6), "the acquisition didn't restore the defocus")
+
+    def test_parameterized_step_of_a_missing_control_fails(self) -> None:
+        with AcquisitionTestContext.test_context() as test_context:
+            camera_hardware_source = test_context.camera_hardware_source
+            camera_spec = AcquisitionDescription.CameraSpec(camera_hardware_source.hardware_source_id, camera_hardware_source.get_current_frame_parameters().as_dict(), (AcquisitionDescription.ChannelSpec(None),))
+            parameterized_step = AcquisitionDescription.ParameterizedStep(AcquisitionDescription.UnitStep((camera_spec,)), AcquisitionDescription.ControlParameter("not_a_control", 0.0), ((1e-9,),))
+            track = AcquisitionTrack.AcquisitionTrack("camera", AcquisitionDescriptionBuilder.build_track_entries(parameterized_step))
+            orchestrator = AcquisitionOrchestrator.AcquisitionOrchestrator([track], tick_interval=0.001)
+            updates = list[AcquisitionExecutor.AcquisitionUpdate]()
+            # the listener records the updates until the test ends.
+            listener = orchestrator.update_ready_event.listen(lambda track_id, step_id, update: updates.append(update))
+            with self.assertRaisesRegex(ValueError, "not_a_control"):
+                asyncio.run(asyncio.wait_for(orchestrator.run(), 10.0))
+            self.assertEqual([], updates, "the camera acquired without the control")
 
     def test_unsupported_synchronized_steps_are_refused(self) -> None:
         channel_specs = (AcquisitionDescription.ChannelSpec(None),)

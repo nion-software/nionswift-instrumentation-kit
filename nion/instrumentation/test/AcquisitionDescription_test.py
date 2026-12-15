@@ -15,6 +15,13 @@ class TestAcquisitionDescriptionClass(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "needs a camera or a scan"):
             AcquisitionDescription.UnitStep()
 
+    def test_parameterized_step_refuses_invalid_values(self) -> None:
+        unit_step = AcquisitionDescription.UnitStep((AcquisitionDescription.CameraSpec("ronchigram", dict(), (AcquisitionDescription.ChannelSpec(None),)),))
+        parameter = AcquisitionDescription.ControlParameter("C10", 0.0)
+        for description, values in (("no value", ()), ("two numbers for a control of one", ((1e-9, 2e-9),))):
+            with self.subTest(description=description), self.assertRaises(ValueError):
+                AcquisitionDescription.ParameterizedStep(unit_step, parameter, values)
+
 
 if __name__ == "__main__":
     unittest.main()
