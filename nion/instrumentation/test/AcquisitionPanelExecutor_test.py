@@ -1182,6 +1182,122 @@ class TestAcquisitionPanelExecutorClass(unittest.TestCase):
                 # one image of 3 x 11 float32 pixels.
                 self.assertEqual(132, acquisition_controller.space_usage_model.value, "the panel shows the size of a spectrum after the change to images")
 
+    def test_camera_series_estimate_adds_control_time(self) -> None:
+        test_context, _ = self.__frame_index_test_context()
+        with test_context, backend_choice_feature_enabled():
+            with acquisition_controller_in_widget(test_context.document_controller, "camera", "series-acquire") as (acquisition_controller, acquisition_configuration):
+                acquisition_controller.use_executor_backend_model.value = True
+                camera_component = typing.cast(AcquisitionPanel.CameraAcquisitionDeviceComponentHandler, acquisition_controller._get_device_component_handler("camera"))
+                camera_component._set_camera_hardware_source(test_context.camera_hardware_source.hardware_source_id, "ronchigram", 0.005)
+                series_component = typing.cast(AcquisitionPanel.SeriesAcquisitionMethodComponentHandler, acquisition_controller._get_method_component_handler("series-acquire"))
+                series_component._control_combo_box_handler._set_item_by_id("defocus")
+                find_control_values(acquisition_configuration, "acquisition_method_component_series_acquire", "control_values_list", "defocus").count = 3
+                # three frames of 3 x 11 float32 pixels, each taking its exposure and 0.2 s to set the control.
+                self.assertAlmostEqual(0.615, acquisition_controller.time_usage_model.value, msg="the panel shows the wrong time for the Series")
+                self.assertEqual(396, acquisition_controller.space_usage_model.value, "the panel shows the wrong size for the Series")
+
+    def test_camera_series_puts_each_frame_at_its_index(self) -> None:
+        # the frame at each index of the result is the index times a frame of ones.
+        frame = numpy.ones((3, 11))
+        for count in (3, 1):
+            with self.subTest(count=count):
+                test_context, _ = self.__frame_index_test_context()
+                with test_context, backend_choice_feature_enabled():
+                    document_controller = test_context.document_controller
+                    camera_hardware_source = test_context.camera_hardware_source
+                    with acquisition_panel(document_controller) as panel:
+                        panel._use_executor_backend = True
+                        panel._activate_camera_acquire(camera_hardware_source.hardware_source_id, "ronchigram", 0.005)
+                        panel._activate_series_acquire("defocus", AcquisitionPanel.ControlValues(count, 1e-9, 2e-9))
+                        acquire_task = document_controller.event_loop.create_task(panel._acquire())
+                        self.assertTrue(run_periodic_until(document_controller, acquire_task.done), "the Series didn't finish")
+                        acquire_result = acquire_task.result()
+                        self.assertTrue(acquire_result.success, "the Series failed")
+                        self.assertEqual([Acquisition.Channel(camera_hardware_source.hardware_source_id)], list(acquire_result.data_item_map.keys()))
+                        data_item = acquire_result.data_item_map[Acquisition.Channel(camera_hardware_source.hardware_source_id)]
+                        self.assertEqual("1D Ramp Ronchigram 1", data_item.title)
+                        xdata = data_item.xdata
+                        assert xdata
+                        # a Series of one frame gives a sequence of one frame, where a Sequence of one frame gives a single
+                        # frame.
+                        self.assertEqual(DataAndMetadata.DataDescriptor(True, 0, 2), xdata.data_descriptor, "the result isn't a sequence of frames")
+                        self.assertEqual(numpy.float32, xdata.data_dtype)
+                        expected_data = numpy.stack([frame_index * frame for frame_index in range(count)])
+                        self.assertTrue(numpy.array_equal(expected_data, xdata._data_ex), "a frame of the Series is wrong or missing")
+                        self.assertEqual(Calibration.Calibration(units="counts"), xdata.intensity_calibration)
+                        self.assertEqual([Calibration.Calibration(), Calibration.Calibration(scale=1.0, units="rad"), Calibration.Calibration(scale=1.0, units="rad")],
+                                         list(xdata.dimensional_calibrations))
+                        self.assertFalse(data_item.is_live, "the result is still live after the Series")
+
+    def test_cancelled_camera_series_restores_the_control(self) -> None:
+        test_context, camera = self.__frame_index_test_context()
+        simulator = camera.frame_index_simulator
+        exposures = list[float]()
+        simulator.on_frame_begun = exposures.append
+        # the camera pauses during the second of three frames, and the test presses the button again there.
+        simulator.pause_frame_index = 1
+        with test_context, backend_choice_feature_enabled():
+            document_controller = test_context.document_controller
+            with acquisition_panel(document_controller) as panel:
+                panel._use_executor_backend = True
+                panel._activate_camera_acquire(test_context.camera_hardware_source.hardware_source_id, "ronchigram", 0.005)
+                panel._activate_series_acquire("defocus", AcquisitionPanel.ControlValues(3, 1e-9, 2e-9))
+                acquisition_controller = panel._acquisition_controller
+                acquisition_controller.handle_button(typing.cast(typing.Any, None))
+                try:
+                    self.assertTrue(run_periodic_until(document_controller, simulator.paused_event.is_set, 10.0), "the camera didn't reach its pause")
+                    acquisition_controller.handle_button(typing.cast(typing.Any, None))
+                finally:
+                    simulator.resume_event.set()
+                self.assertTrue(run_periodic_until(document_controller, lambda: not acquisition_controller.is_acquiring_model.value), "the Series didn't stop")
+            self.assertEqual(2, len(exposures), "the Series went on after the button was pressed again")
+            self.assertEqual(500.0, round(test_context.instrument.GetVal("C10") * 1e9, 6), "the cancelled Series didn't restore the defocus")
+
+    def test_camera_series_restarts_a_playing_camera_view(self) -> None:
+        test_context, camera = self.__frame_index_test_context()
+        # record the defocus of each frame, and whether the view plays as the frame begins.
+        frame_views = list[tuple[float, bool]]()
+
+        def record_frame(exposure: float) -> None:
+            frame_views.append((round(test_context.instrument.GetVal("C10") * 1e9, 6), test_context.camera_hardware_source.is_playing))
+
+        camera.frame_index_simulator.on_frame_begun = record_frame
+        with test_context, backend_choice_feature_enabled():
+            document_controller = test_context.document_controller
+            camera_hardware_source = test_context.camera_hardware_source
+            camera_hardware_source.start_playing(sync_timeout=3.0)
+            try:
+                with acquisition_panel(document_controller) as panel:
+                    panel._use_executor_backend = True
+                    panel._activate_camera_acquire(camera_hardware_source.hardware_source_id, "ronchigram", 0.005)
+                    panel._activate_series_acquire("defocus", AcquisitionPanel.ControlValues(3, 1e-9, 2e-9))
+                    acquisition_controller = panel._acquisition_controller
+                    acquisition_controller.handle_button(typing.cast(typing.Any, None))
+                    self.assertTrue(run_periodic_until(document_controller, lambda: not acquisition_controller.is_acquiring_model.value), "the Series didn't finish")
+                self.assertTrue(camera_hardware_source.is_playing, "the camera view didn't restart after the Series")
+            finally:
+                camera_hardware_source.stop_playing(sync_timeout=3.0)
+            # the view's own frames have the defocus of 500 nm which the instrument has before and after the Series.
+            self.assertEqual([(501.0, False), (503.0, False), (505.0, False)], [frame_view for frame_view in frame_views if frame_view[0] != 500.0], "a frame didn't have its defocus, or the view played during the Series")
+
+    def test_series_fails_when_the_frame_shape_changes(self) -> None:
+        test_context, camera = self.__frame_index_test_context()
+
+        # change the camera's readout area during the first of three frames, as a user does in the camera's settings.
+        def change_readout_area(exposure: float) -> None:
+            camera.readout_area = (0, 0, 5, 11)
+
+        camera.frame_index_simulator.on_frame_begun = change_readout_area
+        with test_context, backend_choice_feature_enabled():
+            document_controller = test_context.document_controller
+            with acquisition_panel(document_controller) as panel:
+                panel._use_executor_backend = True
+                panel._activate_camera_acquire(test_context.camera_hardware_source.hardware_source_id, "ronchigram", 0.005)
+                panel._activate_series_acquire("defocus", AcquisitionPanel.ControlValues(3, 1e-9, 2e-9))
+                acquire_task = document_controller.event_loop.create_task(panel._acquire())
+                self.assertTrue(run_periodic_until(document_controller, acquire_task.done), "the Series didn't end")
+                self.assertFalse(acquire_task.result().success, "the Series succeeded with frames of another shape")
+
     def test_scan_estimate_counts_flyback_and_channels(self) -> None:
         with AcquisitionTestContext.test_context() as test_context, backend_choice_feature_enabled():
             scan_hardware_source = test_context.scan_hardware_source
@@ -1561,6 +1677,33 @@ class TestAcquisitionPanelExecutorClass(unittest.TestCase):
                             self.assertAlmostEqual(expected_offset, calibration.offset)
                             self.assertEqual("nm", calibration.units)
                         self.assertFalse(data_item.is_live, "the camera result is still live after the acquisition")
+
+    def test_synchronized_scan_series_puts_each_scan_at_its_index(self) -> None:
+        test_context, camera = self.__synchronized_test_context()
+        defocus_values = list[float]()
+        camera.frame_index_simulator.on_frame_begun = lambda exposure: defocus_values.append(round(test_context.instrument.GetVal("C10") * 1e9, 6))
+        with test_context, backend_choice_feature_enabled():
+            document_controller = test_context.document_controller
+            scan_hardware_source = test_context.scan_hardware_source
+            camera_hardware_source = test_context.camera_hardware_source
+            with acquisition_panel(document_controller) as panel:
+                panel._use_executor_backend = True
+                panel._activate_synchronized_acquire(scan_hardware_source.hardware_source_id, 6, camera_hardware_source.hardware_source_id, "ronchigram", 0.005)
+                panel._activate_series_acquire("defocus", AcquisitionPanel.ControlValues(2, 1e-9, 2e-9))
+                acquire_task = document_controller.event_loop.create_task(panel._acquire())
+                self.assertTrue(run_periodic_until(document_controller, acquire_task.done), "the Series didn't finish")
+                self.assertTrue(acquire_task.result().success, "the Series failed")
+                data_item_map = acquire_task.result().data_item_map
+            # each scan is 3 lines of 6 pixels and 2 flyback pixels, and the frame at pixel (y, x) of a scan is its frame
+            # 8 y + 2 + x.
+            self.assertEqual([501.0] * 24 + [503.0] * 24, defocus_values, "a scan didn't have its defocus")
+            frame_indexes = 24 * numpy.arange(2)[:, numpy.newaxis, numpy.newaxis] + 8 * numpy.arange(3)[:, numpy.newaxis] + 2 + numpy.arange(6)
+            camera_xdata = data_item_map[Acquisition.Channel(camera_hardware_source.hardware_source_id)].xdata
+            scan_xdata = data_item_map[Acquisition.Channel(scan_hardware_source.hardware_source_id, "0")].xdata
+            assert camera_xdata and scan_xdata
+            self.assertEqual(DataAndMetadata.DataDescriptor(True, 2, 2), camera_xdata.data_descriptor, "the camera result isn't a sequence of spectrum images")
+            self.assertTrue(numpy.array_equal(numpy.broadcast_to(frame_indexes[..., numpy.newaxis, numpy.newaxis], (2, 3, 6, 3, 11)), camera_xdata._data_ex), "a camera frame is missing or at the wrong place")
+            self.assertEqual(DataAndMetadata.DataDescriptor(True, 0, 2), scan_xdata.data_descriptor, "the scan result isn't a sequence of images")
 
     def test_synchronized_scan_acquires_each_enabled_scan_channel(self) -> None:
         test_context, _ = self.__synchronized_test_context(is_eels=True)
