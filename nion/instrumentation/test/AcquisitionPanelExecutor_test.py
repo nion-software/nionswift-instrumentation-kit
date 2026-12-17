@@ -117,6 +117,19 @@ class ProcessingRecordingFrameIndexCamera(AcquisitionTestContextConfiguration.Fr
         return super().acquire_sequence_begin(camera_frame_parameters, count, **kwargs)
 
 
+# a frame index camera which records the exposure of the frame parameters of each sequence which it prepares.
+class PrepareRecordingFrameIndexCamera(AcquisitionTestContextConfiguration.FrameIndexCamera):
+
+    def __init__(self, camera_id: str, instrument: InstrumentDevice.Instrument, *, camera_type: str = "ronchigram") -> None:
+        super().__init__(camera_id, instrument, camera_type=camera_type)
+        self.prepared_exposures_ms: list[float] = list()
+
+    # runs on the thread of the acquisition. a test reads the exposures once the acquisition ends.
+    def acquire_sequence_prepare(self, camera_frame_parameters: camera_base.CameraFrameParameters, count: int, **kwargs: typing.Any) -> None:
+        self.prepared_exposures_ms.append(camera_frame_parameters.exposure_ms)
+        super().acquire_sequence_prepare(camera_frame_parameters, count, **kwargs)
+
+
 # a frame index camera whose sequence continue returns only the frames which have arrived, until the sequence is
 # complete, as a released driver does.
 class ArrivedFramesFrameIndexCamera(AcquisitionTestContextConfiguration.FrameIndexCamera):
@@ -728,6 +741,61 @@ class TestAcquisitionPanelExecutorClass(unittest.TestCase):
                 self.assertTrue(run_periodic_until(document_controller, lambda: not acquisition_controller.is_acquiring_model.value), "the sequence didn't finish")
             self.assertEqual(camera_frame_parameters.as_dict(), test_context.camera_hardware_source.get_current_frame_parameters().as_dict(), "the sequence changed the camera's settings")
 
+    def test_camera_settings_stay_during_a_sequence(self) -> None:
+        # the camera pauses during its first frame. the sequence acquires with the panel's exposure of 5 ms, which differs
+        # from the camera's.
+        test_context, camera = self.__frame_index_test_context()
+        with test_context, backend_choice_feature_enabled():
+            document_controller = test_context.document_controller
+            camera_hardware_source = test_context.camera_hardware_source
+            simulator = camera.frame_index_simulator
+            simulator.pause_frame_index = 0
+            camera_frame_parameters = camera_hardware_source.get_current_frame_parameters()
+            with contextlib.closing(make_camera_sequence_controller(document_controller, camera_hardware_source, "ronchigram", is_executor_backend=True)) as acquisition_controller:
+                acquisition_controller.handle_button(typing.cast(typing.Any, None))
+                try:
+                    self.assertTrue(run_periodic_until(document_controller, simulator.paused_event.is_set, 10.0), "the camera didn't begin its first frame")
+                    self.assertEqual(camera_frame_parameters.as_dict(), camera_hardware_source.get_current_frame_parameters().as_dict(), "the sequence changed the camera's settings while it ran")
+                finally:
+                    simulator.resume_event.set()
+                self.assertTrue(run_periodic_until(document_controller, lambda: not acquisition_controller.is_acquiring_model.value, 10.0), "the sequence didn't end")
+
+    def test_exposure_edit_during_a_sequence_is_kept(self) -> None:
+        for is_cancelled in (False, True):
+            with self.subTest(is_cancelled=is_cancelled):
+                # the camera pauses during its first frame, and the test changes the camera's exposure there. the test
+                # then lets the sequence end, or presses the button again.
+                test_context, camera = self.__frame_index_test_context()
+                with test_context, backend_choice_feature_enabled():
+                    document_controller = test_context.document_controller
+                    camera_hardware_source = test_context.camera_hardware_source
+                    simulator = camera.frame_index_simulator
+                    simulator.pause_frame_index = 0
+                    with contextlib.closing(make_camera_sequence_controller(document_controller, camera_hardware_source, "ronchigram", is_executor_backend=True)) as acquisition_controller:
+                        acquisition_controller.handle_button(typing.cast(typing.Any, None))
+                        try:
+                            self.assertTrue(run_periodic_until(document_controller, simulator.paused_event.is_set, 10.0), "the camera didn't begin its first frame")
+                            camera_frame_parameters = camera_hardware_source.get_current_frame_parameters()
+                            camera_frame_parameters.exposure_ms = 40
+                            camera_hardware_source.set_current_frame_parameters(camera_frame_parameters)
+                            if is_cancelled:
+                                acquisition_controller.handle_button(typing.cast(typing.Any, None))
+                        finally:
+                            simulator.resume_event.set()
+                        self.assertTrue(run_periodic_until(document_controller, lambda: not acquisition_controller.is_acquiring_model.value, 10.0), "the sequence didn't end")
+                    self.assertEqual(40, camera_hardware_source.get_current_frame_parameters().exposure_ms, "the sequence undid the change of the camera's exposure")
+
+    def test_camera_prepares_with_the_panel_exposure(self) -> None:
+        test_context, frame_index_camera = self.__frame_index_test_context(camera_class=PrepareRecordingFrameIndexCamera)
+        camera = typing.cast(PrepareRecordingFrameIndexCamera, frame_index_camera)
+        with test_context, backend_choice_feature_enabled():
+            document_controller = test_context.document_controller
+            with contextlib.closing(make_camera_sequence_controller(document_controller, test_context.camera_hardware_source, "ronchigram", is_executor_backend=True)) as acquisition_controller:
+                acquisition_controller.handle_button(typing.cast(typing.Any, None))
+                self.assertTrue(run_periodic_until(document_controller, lambda: not acquisition_controller.is_acquiring_model.value), "the sequence didn't finish")
+            # the panel's exposure of 5 ms differs from the camera's.
+            self.assertEqual([5.0], camera.prepared_exposures_ms, "the camera prepared the sequence with another exposure")
+
     def test_camera_sequence_restarts_a_playing_camera_view(self) -> None:
         test_context, camera = self.__frame_index_test_context()
         with test_context, backend_choice_feature_enabled():
@@ -740,6 +808,31 @@ class TestAcquisitionPanelExecutorClass(unittest.TestCase):
                     self.assertFalse(camera_hardware_source.is_playing, "the camera view kept playing during the sequence")
                     self.assertTrue(run_periodic_until(document_controller, lambda: not acquisition_controller.is_acquiring_model.value), "the sequence didn't finish")
                 self.assertTrue(camera_hardware_source.is_playing, "the camera view didn't restart after the sequence")
+            finally:
+                camera_hardware_source.stop_playing(sync_timeout=3.0)
+
+    def test_restarted_camera_view_keeps_an_exposure_edit(self) -> None:
+        # the camera waits in its prepare, after the panel has stopped the view, and the test changes the camera's exposure
+        # there.
+        test_context, frame_index_camera = self.__frame_index_test_context(camera_class=SlowPrepareFrameIndexCamera)
+        camera = typing.cast(SlowPrepareFrameIndexCamera, frame_index_camera)
+        with test_context, backend_choice_feature_enabled():
+            document_controller = test_context.document_controller
+            camera_hardware_source = test_context.camera_hardware_source
+            camera_hardware_source.start_playing(sync_timeout=3.0)
+            try:
+                with contextlib.closing(make_camera_sequence_controller(document_controller, camera_hardware_source, "ronchigram", is_executor_backend=True)) as acquisition_controller:
+                    acquisition_controller.handle_button(typing.cast(typing.Any, None))
+                    try:
+                        self.assertTrue(run_periodic_until(document_controller, camera.preparing_event.is_set, 10.0), "the camera didn't begin to prepare")
+                        camera_frame_parameters = camera_hardware_source.get_current_frame_parameters()
+                        camera_frame_parameters.exposure_ms = 40
+                        camera_hardware_source.set_current_frame_parameters(camera_frame_parameters)
+                    finally:
+                        camera.resume_event.set()
+                    self.assertTrue(run_periodic_until(document_controller, lambda: not acquisition_controller.is_acquiring_model.value, 10.0), "the sequence didn't end")
+                self.assertTrue(camera_hardware_source.is_playing, "the camera view didn't restart after the sequence")
+                self.assertEqual(40, camera_hardware_source.get_current_frame_parameters().exposure_ms, "the restarted view undid the change of the camera's exposure")
             finally:
                 camera_hardware_source.stop_playing(sync_timeout=3.0)
 

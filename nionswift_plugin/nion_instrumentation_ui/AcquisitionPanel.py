@@ -2673,16 +2673,13 @@ class ExecutorAcquisitionBackend(AcquisitionBackend):
         run = AcquisitionPlan.AcquisitionRun(step, network)
         acquisition = ExecutorPanelAcquisition(run)
 
-        # stop a playing view of each camera, and keep its frame parameters to restart it once the acquisition ends.
+        # stop a playing view of each camera, and restart it with the camera's current frame parameters once the
+        # acquisition ends.
         restart_view_fns = list[typing.Callable[[], None]]()
         for camera_spec in step.cameras:
             camera_hardware_source = typing.cast(camera_base.CameraHardwareSource, HardwareSource.HardwareSourceManager().get_hardware_source_for_hardware_source_id(camera_spec.hardware_source_id))
             if camera_hardware_source.is_playing:
-                def restart_view(camera_hardware_source: camera_base.CameraHardwareSource, camera_frame_parameters: camera_base.CameraFrameParameters) -> None:
-                    camera_hardware_source.set_current_frame_parameters(camera_frame_parameters)
-                    camera_hardware_source.start_playing()
-
-                restart_view_fns.append(functools.partial(restart_view, camera_hardware_source, camera_hardware_source.get_current_frame_parameters()))
+                restart_view_fns.append(camera_hardware_source.start_playing)
                 camera_hardware_source.abort_playing(sync_timeout=60.0)
 
         # stop a playing view of the scan, and restart it once the acquisition ends. the executor of a sequence lets the view
