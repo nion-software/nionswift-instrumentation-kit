@@ -1240,8 +1240,7 @@ class CameraSettings:
 
     Frame parameters are settings that apply to a specific frame acquisition sequence.
 
-    The current frame parameters refer to the frame parameters being used for the current acquisition (if running) or
-    pending acquisition (if stopped).
+    The current frame parameters are the user's settings, which a playing view applies to its next frame.
 
     For backwards compatibility, the record frame parameters are a special set of parameters used for
     higher quality data acquisition (recording).
@@ -1406,7 +1405,7 @@ class CameraHardwareSource(HardwareSource.HardwareSource, typing.Protocol):
     def grab_next_to_finish(self, *, timeout: typing.Optional[float] = None, **kwargs: typing.Any) -> typing.Sequence[typing.Optional[DataAndMetadata.DataAndMetadata]]: ...
     def grab_sequence_prepare(self, count: int, **kwargs: typing.Any) -> bool: ...
     def grab_sequence(self, count: int, **kwargs: typing.Any) -> typing.Optional[typing.Sequence[typing.Optional[DataAndMetadata.DataAndMetadata]]]: ...
-    def acquire_sequence_prepare(self, n: int, *, collection_shape: DataAndMetadata.ShapeType | None = None, **kwargs: typing.Any) -> None: ...
+    def acquire_sequence_prepare(self, n: int, *, collection_shape: DataAndMetadata.ShapeType | None = None, frame_parameters: CameraFrameParameters | None = None, **kwargs: typing.Any) -> None: ...
     def acquire_sequence(self, n: int) -> typing.Sequence[ImportExportManager.DataElementType]: ...
     def acquire_sequence_begin(self, camera_frame_parameters: CameraFrameParameters, count: int, *, collection_shape: DataAndMetadata.ShapeType | None = None, **kwargs: typing.Any) -> PartialData: ...
     def acquire_sequence_continue(self, *, update_period: float = 1.0) -> PartialData: ...
@@ -1909,15 +1908,17 @@ class CameraHardwareSource3(HardwareSource.ConcreteHardwareSource, CameraHardwar
     def __uses_synchronized_methods(self, collection_shape: DataAndMetadata.ShapeType) -> bool:
         return len(collection_shape) > 1 and not self.__is_scan_sequence_supported
 
-    def acquire_sequence_prepare(self, n: int, *, collection_shape: DataAndMetadata.ShapeType | None = None, **kwargs: typing.Any) -> None:
+    def acquire_sequence_prepare(self, n: int, *, collection_shape: DataAndMetadata.ShapeType | None = None, frame_parameters: CameraFrameParameters | None = None, **kwargs: typing.Any) -> None:
         """Prepare a sequence of n frames, which have the collection shape, (n,) by default.
 
-        Call it before starting the scan of a synchronized acquisition, since the device may arm itself here.
+        Call it before starting the scan of a synchronized acquisition, since the device may arm itself here. The device
+        prepares with the frame parameters, or with the current frame parameters if none are given.
 
         Raises ValueError if the collection shape does not have one or two axes, or does not have n frames.
         """
         collection_shape = self.__get_sequence_collection_shape(n, collection_shape)
-        camera_frame_parameters = self.get_current_frame_parameters()
+        # the device prepares with a copy, as it does from get_current_frame_parameters.
+        camera_frame_parameters = CameraFrameParameters(frame_parameters.as_dict()) if frame_parameters is not None else self.get_current_frame_parameters()
         try:
             self.__is_sequence_synchronized = self.__uses_synchronized_methods(collection_shape)
             if self.__is_sequence_synchronized:
@@ -2442,10 +2443,10 @@ def _get_next_scan_pixels(sent_count: int, valid_count: int, width: int) -> tupl
 class CameraAcquisitionExecutor(AcquisitionExecutor.AcquisitionExecutor):
     """Acquires a sequence of frames, or a frame at each pixel of a scan, through the hardware source's sequence methods.
 
-    The executor's frame parameters are the camera's current frame parameters while it runs, and it restores the
-    camera's earlier frame parameters when it finishes or aborts. The metadata of each update holds the camera's
-    properties and the instrument's properties, as the metadata of a camera sequence through a data stream does. The
-    instrument metadata, if given, replaces the instrument's properties which prepare gathers.
+    The executor passes its frame parameters to the camera, and doesn't change the camera's current frame parameters.
+    The metadata of each update holds the camera's properties and the instrument's properties, as the metadata of a
+    camera sequence through a data stream does. The instrument metadata, if given, replaces the instrument's properties
+    which prepare gathers.
 
     The collection is the frames which the executor acquires, as a camera sequence or a scan layout.
 
@@ -2484,9 +2485,7 @@ class CameraAcquisitionExecutor(AcquisitionExecutor.AcquisitionExecutor):
             self.__source_layout = None
         self.__frame_count = math.prod(self.__collection_shape)
 
-        # the camera's current frame parameters, kept in prepare and restored in finish or abort, the instrument's
-        # properties, which prepare gathers unless they are given, and the scan's metadata, if given.
-        self.__original_camera_frame_parameters: CameraFrameParameters | None = None
+        # the instrument's properties, which prepare gathers unless they are given, and the scan's metadata, if given.
         self.__instrument_metadata = copy.deepcopy(dict(instrument_metadata)) if instrument_metadata is not None else None
         self.__scan_metadata = copy.deepcopy(dict(scan_metadata)) if scan_metadata is not None else None
 
@@ -2553,9 +2552,7 @@ class CameraAcquisitionExecutor(AcquisitionExecutor.AcquisitionExecutor):
             instrument_controller = typing.cast(InstrumentController, Registry.get_component("stem_controller"))
             self.__instrument_metadata = dict()
             STEMController.update_instrument_properties(self.__instrument_metadata, instrument_controller, self.__camera_hardware_source.camera)
-        self.__original_camera_frame_parameters = self.__camera_hardware_source.get_current_frame_parameters()
-        self.__camera_hardware_source.set_current_frame_parameters(self.__camera_frame_parameters)
-        self.__camera_hardware_source.acquire_sequence_prepare(self.__frame_count, collection_shape=self.__collection_shape)
+        self.__camera_hardware_source.acquire_sequence_prepare(self.__frame_count, collection_shape=self.__collection_shape, frame_parameters=self.__camera_frame_parameters)
 
     # runs on a worker thread.
     def _start(self) -> None:
@@ -2667,28 +2664,20 @@ class CameraAcquisitionExecutor(AcquisitionExecutor.AcquisitionExecutor):
         finally:
             # an abort which follows, as after a failure of finish, doesn't end the sequence again.
             self.__is_sequence_begun = False
-            self.__restore_camera_frame_parameters()
 
     # runs on a worker thread.
     def _abort(self) -> None:
         self.__polling_stop_event.set()
-        try:
-            self.__camera_hardware_source.acquire_sequence_cancel()
-            is_polling = False
-            if self.__polling_thread is not None:
-                self.__polling_thread.join(self.__abort_wait)
-                is_polling = self.__polling_thread.is_alive()
-                if is_polling:
-                    logging.debug(f"{self.__camera_hardware_source.hardware_source_id}: the camera didn't return from continue within {self.__abort_wait:.1f} s of the abort.")
-            # abort ends a sequence which began, as finish does. a camera which is still in continue isn't called again.
-            if self.__is_sequence_begun and not is_polling:
-                self.__camera_hardware_source.acquire_sequence_end()
-        finally:
-            self.__restore_camera_frame_parameters()
-
-    def __restore_camera_frame_parameters(self) -> None:
-        if self.__original_camera_frame_parameters is not None:
-            self.__camera_hardware_source.set_current_frame_parameters(self.__original_camera_frame_parameters)
+        self.__camera_hardware_source.acquire_sequence_cancel()
+        is_polling = False
+        if self.__polling_thread is not None:
+            self.__polling_thread.join(self.__abort_wait)
+            is_polling = self.__polling_thread.is_alive()
+            if is_polling:
+                logging.debug(f"{self.__camera_hardware_source.hardware_source_id}: the camera didn't return from continue within {self.__abort_wait:.1f} s of the abort.")
+        # abort ends a sequence which began, as finish does. a camera which is still in continue isn't called again.
+        if self.__is_sequence_begun and not is_polling:
+            self.__camera_hardware_source.acquire_sequence_end()
 
 
 def make_camera_sequence_executor(camera_hardware_source: CameraHardwareSource, camera_frame_parameters: CameraFrameParameters,

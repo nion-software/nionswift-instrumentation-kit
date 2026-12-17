@@ -241,7 +241,7 @@ def make_scan_frame_parameters(scan_hardware_source: scan_base.ScanHardwareSourc
 # return an executor of a synchronized scan of the scan's channels, clocked by the camera with whole frames at 2 ms, or at
 # the exposure. the scan's context is 3 rows of 6 pixels, and the scan is the context, or its subscan or line scan, of the
 # scan size. the camera's current frame parameters have another exposure and binning, so that a test can tell whether
-# the executor restores them.
+# the executor changes them.
 def make_synchronized_executor(scan_hardware_source: scan_base.ScanHardwareSource, camera_hardware_source: camera_base.CameraHardwareSource,
                                channel_indexes: typing.Sequence[int] = (0,), *, scan_size: Geometry.IntSize = Geometry.IntSize(3, 6), exposure_ms: float = 2.0,
                                scan_data_wait: float | None = None) -> AcquisitionExecutor.AcquisitionExecutor:
@@ -369,7 +369,7 @@ class TestAcquisitionExecutorClass(unittest.TestCase):
             self.assertEqual(5, data.shape[0])
             self.assertTrue(numpy.all(data != 0), "a frame of the sequence is missing")
 
-    def test_camera_sequence_restores_the_current_frame_parameters(self) -> None:
+    def test_camera_sequence_leaves_the_current_frame_parameters(self) -> None:
         for is_aborted in (False, True):
             with self.subTest(is_aborted=is_aborted):
                 with AcquisitionTestContext.test_context(is_eels=True) as test_context:
