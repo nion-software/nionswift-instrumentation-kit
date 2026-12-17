@@ -12,6 +12,7 @@ import pathlib
 import threading
 import time
 import gettext
+import types
 import typing
 import collections
 
@@ -380,8 +381,8 @@ class ScanDataChannel:
                                                          dimensional_calibrations=dimensional_calibrations,
                                                          metadata=data_and_metadata.metadata,
                                                          data_descriptor=data_descriptor)
-            src_slice: typing.Tuple[typing.Union[slice, int, ellipsis]] = (Ellipsis,)
-            dst_slice: typing.Tuple[typing.Union[slice, int, ellipsis]] = (Ellipsis,)
+            src_slice: typing.Tuple[typing.Union[slice, int, types.EllipsisType]] = (Ellipsis,)
+            dst_slice: typing.Tuple[typing.Union[slice, int, types.EllipsisType]] = (Ellipsis,)
             if frames > 1:
                 if sum_frames:
                     existing_xdata = data_item.xdata
