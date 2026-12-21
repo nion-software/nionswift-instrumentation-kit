@@ -563,7 +563,7 @@ class TestAcquisitionExecutorClass(unittest.TestCase):
             data_item.reserve_data(data_shape=footprint.data_shape, data_dtype=numpy.dtype(numpy.float32), data_descriptor=footprint.data_descriptor)
             sink = ProcessingNetwork.DataItemAssembledDataSink(document_model)
             exit_node = ProcessingNetwork.ExitNode(sink)
-            # the listener writes each update into the data item as it arrives, as the panel's network does, until the test
+            # the listener writes each update into the data item as it arrives, as the panel's processing network does, until the test
             # ends.
             listener = executor.update_ready_event.listen(lambda update: exit_node.receive(channel, update.channel_updates[channel], update.is_frame_complete))
             frame_indexes = get_scan_frame_indexes(scan_layout)

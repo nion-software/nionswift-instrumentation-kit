@@ -76,9 +76,9 @@ class TestAcquisitionPlanClass(unittest.TestCase):
             camera_hardware_source = test_context.camera_hardware_source
             height, width = camera_hardware_source.get_expected_dimensions(camera_hardware_source.get_current_frame_parameters())
             sink = NumpyAssembledDataSink()
-            network = ProcessingNetwork.ProcessingNetwork()
-            network.add_route(ProcessingNetwork.ExitNode(sink), AcquisitionExecutor.ExecutorChannel(camera_hardware_source.hardware_source_id))
-            run = AcquisitionPlan.AcquisitionRun(make_camera_sequence_step(camera_hardware_source, 5, 4), network)
+            processing_network = ProcessingNetwork.ProcessingNetwork()
+            processing_network.add_route(ProcessingNetwork.ExitNode(sink), AcquisitionExecutor.ExecutorChannel(camera_hardware_source.hardware_source_id))
+            run = AcquisitionPlan.AcquisitionRun(make_camera_sequence_step(camera_hardware_source, 5, 4), processing_network)
             errors = list[Exception | None]()
             # the listener delivers the event until the test ends.
             listener = run.finished_event.listen(errors.append)
