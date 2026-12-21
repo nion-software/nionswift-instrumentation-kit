@@ -852,6 +852,28 @@ class TableauAcquisitionMethodComponentHandler(AcquisitionMethodComponentHandler
                 return Acquisition.TableAcquisitionMethod(control_customization, axis_id, control_values)
         return Acquisition.BasicAcquisitionMethod(_("2D Ramp"))
 
+    def get_executor_description(self, device_description: ExecutorDeviceDescription) -> ExecutorAcquisitionDescription | None:
+        device_step = device_description.step
+        # the Tableau of a synchronized scan would have four collection axes, and data has at most two.
+        if device_step.clock is not None:
+            return None
+        item = self._control_combo_box_handler.selected_item_value_stream.value
+        control_customization = typing.cast(AcquisitionPreferences.ControlCustomization | None, item)
+        control_description = control_customization.control_description if control_customization else None
+        # without a control, the data stream backend acquires a single frame titled "2D Ramp".
+        if not control_customization or not control_description:
+            return ExecutorAcquisitionDescription(device_step, _("2D Ramp"), device_description.results, frames_shape=())
+        axis = typing.cast(STEMController.STEMController, Registry.get_component("stem_controller")).resolve_axis(self.__axis_storage_model.value)
+        # a 2D control has a value only along an axis.
+        if axis is None:
+            return None
+        y_values = _get_stepped_control_values(get_control_values(self.configuration, "y_control_values_list", control_customization, 0), control_description).tolist()
+        x_values = _get_stepped_control_values(get_control_values(self.configuration, "x_control_values_list", control_customization, 1), control_description).tolist()
+        parameter = AcquisitionDescription.ControlParameter(control_customization.device_control_id, control_customization.delay, axis)
+        values = tuple((y, x) for y in y_values for x in x_values)
+        parameterized_step = AcquisitionDescription.ParameterizedStep(device_step, parameter, values)
+        return ExecutorAcquisitionDescription(parameterized_step, _("2D Ramp"), device_description.results, frames_shape=(len(y_values), len(x_values)))
+
 
 class MultiAcquireEntryHandler(Declarative.Handler):
     """Declarative component handler for a section in a multiple acquire method component."""
@@ -1109,7 +1131,8 @@ class ExecutorAcquisitionDescription:
     title_base: the start of the title of each result, such as "Sequence".
     results: the result of each channel of the executors.
     frames_shape: the shape of the axes along which each result holds the frames: empty for a single frame, whose results
-    have no such axis, or the number of frames for a sequence.
+    have no such axis; the number of frames for a sequence; or the rows and columns of a grid of single frames. A
+    parameterized step acquires the grid row by row.
     """
 
     step: AcquisitionDescription.AcquisitionStep
@@ -2603,14 +2626,16 @@ class DataStreamAcquisitionBackend(AcquisitionBackend):
 
 # return the metadata of the result of an acquisition from that of the executor's frames, which have a leading frame axis.
 # the result replaces that axis with the axes of the frames shape, which have empty calibrations: no axis for a single
-# frame, or a sequence axis for a sequence. the result is float32, as the result of a camera or a scan through a data
-# stream is, and keeps the collection axes of data whose frame axis is a sequence axis, such as a camera's frames at the
-# pixels of a scan.
+# frame, a sequence axis for a sequence, or the rows and columns of a grid as collection axes. the result is float32, as
+# the result of a camera or a scan through a data stream is, and keeps the collection axes of data whose frame axis is a
+# sequence axis, such as a camera's frames at the pixels of a scan.
 def _make_result_data_metadata(frames_shape: tuple[int, ...], data_metadata: DataAndMetadata.DataMetadata) -> DataAndMetadata.DataMetadata:
     collection_dimension_count = data_metadata.collection_dimension_count if data_metadata.is_sequence else 0
     datum_dimension_count = len(data_metadata.data_shape) - 1 - collection_dimension_count
     data_shape = frames_shape + tuple(data_metadata.data_shape[1:])
     dimensional_calibrations = [Calibration.Calibration() for _ in frames_shape] + list(data_metadata.dimensional_calibrations[1:])
+    if len(frames_shape) == 2:
+        collection_dimension_count += 2
     data_descriptor = DataAndMetadata.DataDescriptor(len(frames_shape) == 1, collection_dimension_count, datum_dimension_count)
     return DataAndMetadata.DataMetadata(data_shape=data_shape, data_dtype=numpy.float32,
                                         intensity_calibration=data_metadata.intensity_calibration,
@@ -2627,13 +2652,16 @@ def _make_result_update(frames_shape: tuple[int, ...], channel_update: Acquisiti
     data_slice = channel_update.data_slice
     dest_slice = channel_update.dest_slice
     source_layout = channel_update.source_layout
-    # the frames of a sequence keep their axis, and a single frame has none.
-    if not frames_shape:
-        dest_slice = dest_slice[1:] if dest_slice is not None else None
+    # the frames of a sequence keep their axis. otherwise, each update holds one frame, whose index along that axis gives its
+    # place on the axes of the frames shape.
+    if len(frames_shape) != 1:
+        if dest_slice is not None:
+            frame_indexes = numpy.unravel_index(dest_slice[0].start or 0, frames_shape)
+            dest_slice = tuple(slice(int(index), int(index) + 1) for index in frame_indexes) + tuple(dest_slice[1:])
         # the data slice of an update with a source layout has no frame axis.
         if source_layout is None:
-            data = data[0]
-            data_slice = data_slice[1:]
+            data = data[0][(numpy.newaxis,) * len(frames_shape)]
+            data_slice = (slice(None),) * len(frames_shape) + tuple(data_slice[1:])
     result_update = AcquisitionExecutor.ChannelUpdate(data, data_slice, dest_slice, data_metadata, source_layout)
     # the result is float32, so the new data of a device of another data type is converted. the rest of the data isn't,
     # since the device may go on writing it.
