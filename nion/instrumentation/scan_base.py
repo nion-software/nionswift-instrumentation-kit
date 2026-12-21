@@ -2678,6 +2678,22 @@ class _ScanAcquisitionExecutor(AcquisitionExecutor.AcquisitionExecutor):
         ac_line_wait = self._scan_size.height * AC_LINE_PERIOD / 2 if self._scan_frame_parameters.ac_line_sync and not self._camera_clock else 0.0
         return (self.__frame_time + ac_line_wait) * self._count
 
+    def estimate_frame_parameter_values(self, hardware_source_id: str, frame_parameter_name: str, values: typing.Sequence[float]) -> float | None:
+        # the field of view and the rotation change the scan's duration only through the flyback, and the estimate
+        # counts the flyback of the scan's own frame parameters at every value. a scan which follows a camera's clock
+        # waits for the camera's exposure at each pixel, flyback included.
+        duration = self.estimated_duration
+        if duration is None:
+            return None
+        if hardware_source_id == self._scan_hardware_source.hardware_source_id:
+            return duration * len(values) if frame_parameter_name in ("fov_nm", "rotation_rad") else None
+        camera_clock = self._camera_clock
+        if camera_clock and hardware_source_id == camera_clock.camera_id:
+            if frame_parameter_name != "exposure_ms":
+                return duration * len(values)
+            return self._scan_size.height * (self._scan_size.width + self.__estimated_flyback_pixels) * math.fsum(values) / 1000.0 * self._count
+        return duration * len(values)
+
     @property
     def channel_footprints(self) -> typing.Mapping[AcquisitionExecutor.ExecutorChannel, DataAndMetadata.DataMetadata]:
         # the scan's data type is known only once it acquires, so the footprint takes float32, the data type of the result

@@ -175,19 +175,53 @@ class ControlParameter:
 
 
 @dataclasses.dataclass(frozen=True)
+class DeviceFrameParameter:
+    """A frame parameter of a camera or the scan of a unit step, as the parameter of a parameterized step.
+
+    hardware_source_id: the id of the camera or the scan of the step.
+    name: the key of the frame parameter in the device's frame parameters, such as "exposure_ms".
+
+    A parameterized step supports only a frame parameter which keeps the shape of the device's data, such as the exposure,
+    since every value has the footprints of the unit step.
+    """
+
+    hardware_source_id: str
+    name: str
+
+    @property
+    def value_size(self) -> int:
+        """Return the count of numbers in each value of the frame parameter."""
+        return 1
+
+    def apply(self, step: UnitStep, value: tuple[float, ...]) -> UnitStep:
+        """Return the step with the value of the frame parameter.
+
+        Raises ValueError if the device isn't one of the step's.
+        """
+        scan_spec = step.scan
+        if scan_spec is not None and scan_spec.hardware_source_id == self.hardware_source_id:
+            return dataclasses.replace(step, scan=dataclasses.replace(scan_spec, frame_parameters=dict(scan_spec.frame_parameters) | {self.name: value[0]}))
+        if any(camera_spec.hardware_source_id == self.hardware_source_id for camera_spec in step.cameras):
+            return dataclasses.replace(step, cameras=tuple(dataclasses.replace(camera_spec, frame_parameters=dict(camera_spec.frame_parameters) | {self.name: value[0]})
+                                                           if camera_spec.hardware_source_id == self.hardware_source_id else camera_spec for camera_spec in step.cameras))
+        raise ValueError(f"The frame parameter {self.name} belongs to {self.hardware_source_id}, which isn't a device of the unit step.")
+
+
+@dataclasses.dataclass(frozen=True)
 class ParameterizedStep:
     """A unit step which an acquisition acquires at each value of a parameter, one value after another.
 
     unit_step: the unit step, which each value changes. Every value keeps its devices and its burst count.
     parameter: the parameter which takes each value.
     values: the values of the parameter, in order. A value of a control is an offset from the control's value before
-    the acquisition.
+    the acquisition, and a value of a frame parameter replaces the device's frame parameter.
 
-    Raises ValueError if there is no value, or if a value doesn't have the count of numbers of the parameter's values.
+    Raises ValueError if there is no value, if a value doesn't have the count of numbers of the parameter's values, or if
+    the parameter is a frame parameter of a device outside the step.
     """
 
     unit_step: UnitStep
-    parameter: ControlParameter
+    parameter: ControlParameter | DeviceFrameParameter
     # a tuple, so that the step is immutable.
     values: tuple[tuple[float, ...], ...]
 
@@ -202,6 +236,8 @@ class ParameterizedStep:
         value_size = self.parameter.value_size
         if any(len(value) != value_size for value in self.values):
             raise ValueError(f"A value of the parameterized step doesn't have {value_size} numbers.")
+        # the parameter raises ValueError as it applies the first value to a step which doesn't have its device.
+        self.parameter.apply(self.unit_step, self.values[0])
 
 
 # a description of an acquisition.

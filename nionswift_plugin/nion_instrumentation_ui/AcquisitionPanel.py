@@ -665,12 +665,28 @@ class SeriesAcquisitionMethodComponentHandler(AcquisitionMethodComponentHandler)
         # without a control, the data stream backend acquires a single frame titled "1D Ramp".
         if not control_customization or not control_description:
             return ExecutorAcquisitionDescription(device_step, _("1D Ramp"), device_description.results, frames_shape=())
-        # the executor backend doesn't run a Series of a frame parameter of the camera or the scan.
-        if control_description.device_id != "stem":
-            return None
+        # each value of the Series changes a control of the instrument, or a frame parameter of the camera or the scan.
+        parameter: AcquisitionDescription.ControlParameter | AcquisitionDescription.DeviceFrameParameter
+        frame_parameter_name: str | None = None
+        if control_description.device_id == "stem":
+            parameter = AcquisitionDescription.ControlParameter(control_customization.device_control_id, control_customization.delay)
+        elif control_description.device_id == "camera" and device_step.cameras:
+            # the exposure is the camera's one control, and its values are in milliseconds, as in the frame parameters.
+            frame_parameter_name = "exposure_ms"
+            parameter = AcquisitionDescription.DeviceFrameParameter(device_step.cameras[0].hardware_source_id, frame_parameter_name)
+        elif control_description.device_id == "magnification" and device_step.scan:
+            frame_parameter_name = {"field_of_view": "fov_nm", "rotation": "rotation_rad"}[control_customization.control_id]
+            parameter = AcquisitionDescription.DeviceFrameParameter(device_step.scan.hardware_source_id, frame_parameter_name)
+        else:
+            # a Series of a parameter of another device acquires a single frame titled "Acquire", as on the data stream
+            # backend.
+            return ExecutorAcquisitionDescription(device_step, _("Acquire"), device_description.results, frames_shape=())
         control_values = get_control_values(self.configuration, "control_values_list", control_customization)
         values = tuple((value,) for value in _get_stepped_control_values(control_values, control_description).tolist())
-        parameter = AcquisitionDescription.ControlParameter(control_customization.device_control_id, control_customization.delay)
+        # the device takes each value of its exposure or its field of view, where the data stream backend acquires each
+        # frame at the panel's settings, so the executor backend doesn't run a Series in which either reaches 0 or below.
+        if frame_parameter_name in ("exposure_ms", "fov_nm") and min(value for value, in values) <= 0:
+            return None
         parameterized_step = AcquisitionDescription.ParameterizedStep(device_step, parameter, values)
         return ExecutorAcquisitionDescription(parameterized_step, _("1D Ramp"), device_description.results, frames_shape=(len(values),))
 

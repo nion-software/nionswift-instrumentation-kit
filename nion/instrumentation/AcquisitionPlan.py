@@ -61,24 +61,33 @@ def estimate_plan(step: AcquisitionDescription.AcquisitionStep) -> PlanEstimate:
     """
     if isinstance(step, AcquisitionDescription.ParameterizedStep):
         value_count = len(step.values)
-        estimate = _estimate_unit_step(step.unit_step, value_count)
+        parameter = step.parameter
+        frame_parameter_values = (parameter, [value[0] for value in step.values]) if isinstance(parameter, AcquisitionDescription.DeviceFrameParameter) else None
+        estimate = _estimate_unit_step(step.unit_step, value_count, frame_parameter_values)
         change_duration = _PARAMETER_CHANGE_DURATION * value_count
     else:
-        estimate = _estimate_unit_step(step, 1)
+        estimate = _estimate_unit_step(step, 1, None)
         change_duration = 0.0
     return PlanEstimate(estimate.duration + change_duration if estimate.duration is not None else None, estimate.storage_bytes, estimate.channel_footprints)
 
 
-# return the estimate of the unit step, acquired value_count times, without the time to set its controls. see
+# return the estimate of the unit step, acquired value_count times, without the time to set its controls. the frame
+# parameter values, if given, are the frame parameter and its value at each of the value_count acquisitions. see
 # estimate_plan.
-def _estimate_unit_step(unit_step: AcquisitionDescription.UnitStep, value_count: int) -> PlanEstimate:
+def _estimate_unit_step(unit_step: AcquisitionDescription.UnitStep, value_count: int,
+                        frame_parameter_values: tuple[AcquisitionDescription.DeviceFrameParameter, typing.Sequence[float]] | None) -> PlanEstimate:
     duration: float | None = 0.0
     storage_bytes = 0
     channel_footprints = dict[AcquisitionExecutor.ExecutorChannel, DataAndMetadata.DataMetadata]()
     for track_entry in AcquisitionDescriptionBuilder.build_track_entries(dataclasses.replace(unit_step, controls=())):
         executor = track_entry.build()
-        executor_duration = executor.estimated_duration
-        duration = duration + executor_duration * value_count if duration is not None and executor_duration is not None else None
+        if frame_parameter_values:
+            frame_parameter, values = frame_parameter_values
+            values_duration = executor.estimate_frame_parameter_values(frame_parameter.hardware_source_id, frame_parameter.name, values)
+        else:
+            executor_duration = executor.estimated_duration
+            values_duration = executor_duration * value_count if executor_duration is not None else None
+        duration = duration + values_duration if duration is not None and values_duration is not None else None
         for channel, data_metadata in executor.channel_footprints.items():
             data_shape = (data_metadata.data_shape[0] * value_count,) + tuple(data_metadata.data_shape[1:])
             channel_footprints[channel] = DataAndMetadata.DataMetadata(data_shape=data_shape, data_dtype=data_metadata.data_dtype, data_descriptor=data_metadata.data_descriptor)

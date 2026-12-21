@@ -200,6 +200,15 @@ class AcquisitionExecutor(abc.ABC):
         """Return the shape and data type of each channel's data over the executor's acquisition."""
         return dict()
 
+    def estimate_frame_parameter_values(self, hardware_source_id: str, frame_parameter_name: str, values: typing.Sequence[float]) -> float | None:
+        """Return the expected total duration in seconds of the executor's acquisition at all of the values.
+
+        Each value replaces the device's frame parameter in the executor's frame parameters, and the acquisition at each
+        value has the executor's footprints. Returns None if the executor can't estimate the duration. The default
+        returns None.
+        """
+        return None
+
     def prepare(self) -> None:
         """Configure the devices without starting them. Call it once, before start.
 

@@ -69,6 +69,12 @@ class SynchronizedAcquisitionExecutor(AcquisitionExecutor.AcquisitionExecutor):
         durations = [duration for participant in self.__get_participants() if (duration := participant.estimated_duration) is not None]
         return max(durations, default=None)
 
+    def estimate_frame_parameter_values(self, hardware_source_id: str, frame_parameter_name: str, values: typing.Sequence[float]) -> float | None:
+        # the participants run side by side, so the acquisition at each value takes as long as the longest participant.
+        # the executor can't estimate the values when one of its participants can't.
+        durations = [participant.estimate_frame_parameter_values(hardware_source_id, frame_parameter_name, values) for participant in self.__get_participants()]
+        return max(duration for duration in durations if duration is not None) if durations and None not in durations else None
+
     @property
     def channel_footprints(self) -> typing.Mapping[AcquisitionExecutor.ExecutorChannel, DataAndMetadata.DataMetadata]:
         channel_footprints = dict[AcquisitionExecutor.ExecutorChannel, DataAndMetadata.DataMetadata]()

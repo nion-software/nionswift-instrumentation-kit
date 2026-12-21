@@ -934,6 +934,9 @@ class TestAcquisitionExecutorClass(unittest.TestCase):
             # the layout has the scan's pixels and flyback, and the scan waits at each of them for a frame of the camera which
             # clocks it, so the two take the same time.
             self.assertEqual(camera_executor.estimated_duration, scan_executor.estimated_duration, "the scan's estimate isn't that of the camera which clocks it")
+            camera_id = camera_hardware_source.hardware_source_id
+            self.assertAlmostEqual(camera_executor.estimate_frame_parameter_values(camera_id, "exposure_ms", (2.0, 3.0)), scan_executor.estimate_frame_parameter_values(camera_id, "exposure_ms", (2.0, 3.0)),
+                                   msg="the scan's estimate of the camera's exposures isn't that of the camera")
 
     def test_scan_frame_waits_allow_a_slow_camera(self) -> None:
         with AcquisitionTestContext.test_context(is_eels=True) as test_context:

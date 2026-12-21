@@ -2530,6 +2530,15 @@ class CameraAcquisitionExecutor(AcquisitionExecutor.AcquisitionExecutor):
     def estimated_duration(self) -> float | None:
         return self.__camera_frame_parameters.exposure_ms / 1000.0 * self.__frame_count
 
+    def estimate_frame_parameter_values(self, hardware_source_id: str, frame_parameter_name: str, values: typing.Sequence[float]) -> float | None:
+        # the duration of the camera's frames depends on its own exposure, and doesn't depend on a frame parameter of
+        # another device.
+        if hardware_source_id != self.__camera_hardware_source.hardware_source_id:
+            return self.__camera_frame_parameters.exposure_ms / 1000.0 * self.__frame_count * len(values)
+        if frame_parameter_name == "exposure_ms":
+            return math.fsum(values) / 1000.0 * self.__frame_count
+        return None
+
     @property
     def channel_footprints(self) -> typing.Mapping[AcquisitionExecutor.ExecutorChannel, DataAndMetadata.DataMetadata]:
         # the camera's data type is known only once it acquires, so the footprint takes float32, the data type of the
