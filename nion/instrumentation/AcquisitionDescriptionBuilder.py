@@ -19,6 +19,7 @@ from nion.instrumentation import camera_base
 from nion.instrumentation import HardwareSource
 from nion.instrumentation import scan_base
 from nion.instrumentation import stem_controller
+from nion.utils import Geometry
 from nion.utils import Registry
 
 
@@ -99,6 +100,36 @@ class _InstrumentControl:
         time.sleep(self.__delay)
 
 
+# a 2D control of the instrument along an axis. its value is y and x. see _InstrumentControl.
+class _InstrumentControl2D:
+
+    def __init__(self, instrument: stem_controller.STEMController, device_control_id: str, delay: float, axis: stem_controller.AxisType) -> None:
+        self.__instrument = instrument
+        self.__device_control_id = device_control_id
+        self.__delay = delay
+        self.__axis = axis
+
+    @property
+    def control_id(self) -> str:
+        return self.__device_control_id
+
+    def get_value(self) -> typing.Sequence[float]:
+        return self.__instrument.GetVal2D(self.__device_control_id, axis=self.__axis).as_tuple()
+
+    def set_value(self, value: typing.Sequence[float]) -> None:
+        y, x = value
+        if not self.__instrument.SetVal2DAndConfirm(self.__device_control_id, Geometry.FloatPoint(y=y, x=x), 1.0, 5000, axis=self.__axis):
+            logging.debug(f"The instrument didn't confirm the value {value} of {self.__device_control_id}.")
+        time.sleep(self.__delay)
+
+
+# return the control of the instrument which the control value changes.
+def _get_control(instrument: stem_controller.STEMController, control_value: AcquisitionDescription.ControlValue) -> AcquisitionTrack.AcquisitionControl:
+    if control_value.axis is not None:
+        return _InstrumentControl2D(instrument, control_value.device_control_id, control_value.delay, control_value.axis)
+    return _InstrumentControl(instrument, control_value.device_control_id, control_value.delay)
+
+
 # return the control changes of the control values. raises ValueError if there are control values and the instrument
 # isn't available.
 def _get_control_changes(control_values: typing.Sequence[AcquisitionDescription.ControlValue]) -> tuple[AcquisitionTrack.ControlChange, ...]:
@@ -107,8 +138,7 @@ def _get_control_changes(control_values: typing.Sequence[AcquisitionDescription.
     instrument = Registry.get_component("stem_controller")
     if not isinstance(instrument, stem_controller.STEMController):
         raise ValueError("The instrument isn't available.")
-    return tuple(AcquisitionTrack.ControlChange(_InstrumentControl(instrument, control_value.device_control_id, control_value.delay), control_value.offset)
-                 for control_value in control_values)
+    return tuple(AcquisitionTrack.ControlChange(_get_control(instrument, control_value), control_value.offset) for control_value in control_values)
 
 
 # return the scan of the scan spec and its frame parameters. raises ValueError if the scan isn't available.
