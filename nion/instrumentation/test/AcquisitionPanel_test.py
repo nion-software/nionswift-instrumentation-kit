@@ -114,35 +114,6 @@ class SlowPrepareFrameIndexCamera(AcquisitionTestContextConfiguration.FrameIndex
         super().acquire_sequence_prepare(camera_frame_parameters, count, **kwargs)
 
 
-# a frame index simulator which records the instrument's value of the named control as each frame begins, before any
-# pause, so that a test can tell which value each frame had. its calibration units are those of a ronchigram. a test
-# reads the values only once the acquisition ends, when the camera's thread no longer appends to them.
-class ControlRecordingFrameIndexCameraSimulator(AcquisitionTestContextConfiguration.FrameIndexCameraSimulator):
-
-    def __init__(self, instrument: InstrumentDevice.Instrument, control_name: str) -> None:
-        super().__init__(("rad", "rad"), counts_per_electron=instrument.counts_per_electron)
-        self.__instrument = instrument
-        self.__control_name = control_name
-        self.control_values = list[float]()
-
-    # runs on the thread of the camera's acquisition.
-    def get_frame_data(self, readout_area: Geometry.IntRect, binning_shape: Geometry.IntSize, exposure_s: float,
-                       scan_context: stem_controller.ScanContext, probe_position: Geometry.FloatPoint | None) -> DataAndMetadata.DataAndMetadata:
-        self.control_values.append(self.__instrument.GetVal(self.__control_name))
-        return super().get_frame_data(readout_area, binning_shape, exposure_s, scan_context, probe_position)
-
-
-# a test configuration whose ronchigram camera is a frame index camera with a control recording simulator of the named
-# control.
-class ControlRecordingAcquisitionTestContextConfiguration(AcquisitionTestContextConfiguration.AcquisitionTestContextConfiguration):
-
-    def __init__(self, control_name: str) -> None:
-        super().__init__()
-        self.simulator = ControlRecordingFrameIndexCameraSimulator(self.instrument, control_name)
-        self.ronchigram_camera_device.close()
-        self.ronchigram_camera_device = AcquisitionTestContextConfiguration.FrameIndexCamera(self.ronchigram_camera_device_id, self.instrument, frame_index_simulator=self.simulator)
-
-
 # a scan data generator whose images hold the index of each pixel plus 1000 times the index of the image, counting from 0,
 # so that a test can tell where each image arrived. the scan generates an image for each enabled channel of each frame, in
 # the order of the channels.
@@ -854,8 +825,10 @@ class TestCameraControlClass(unittest.TestCase):
                             self.assertFalse(data_item.is_live, "the result is still live after the series")
 
     def test_camera_series_sets_the_control_for_each_frame(self) -> None:
-        configuration = ControlRecordingAcquisitionTestContextConfiguration("C10")
-        with AcquisitionTestContext.test_context(configuration) as test_context:
+        test_context, camera = self.__frame_index_test_context()
+        defocus_values = list[float]()
+        camera.frame_index_simulator.on_frame_begun = lambda exposure: defocus_values.append(round(test_context.instrument.GetVal("C10") * 1e9, 6))
+        with test_context:
             document_controller = test_context.document_controller
             with acquisition_panel(document_controller) as panel:
                 panel._activate_camera_acquire(test_context.camera_hardware_source.hardware_source_id, "ronchigram", 0.005)
@@ -864,15 +837,17 @@ class TestCameraControlClass(unittest.TestCase):
                 acquisition_controller.handle_button(typing.cast(typing.Any, None))
                 self.assertTrue(run_periodic_until(document_controller, lambda: not acquisition_controller.is_acquiring_model.value), "the series didn't finish")
             # the series offsets the defocus of 500 nm which the instrument has when the series starts.
-            self.assertEqual([501.0, 503.0, 505.0], [round(defocus * 1e9, 6) for defocus in configuration.simulator.control_values], "a frame didn't have its defocus")
+            self.assertEqual([501.0, 503.0, 505.0], defocus_values, "a frame didn't have its defocus")
             self.assertEqual(500.0, round(test_context.instrument.GetVal("C10") * 1e9, 6), "the series didn't restore the defocus")
 
     def test_cancelled_camera_series_restores_the_control(self) -> None:
-        configuration = ControlRecordingAcquisitionTestContextConfiguration("C10")
-        simulator = configuration.simulator
+        test_context, camera = self.__frame_index_test_context()
+        simulator = camera.frame_index_simulator
+        exposures = list[float]()
+        simulator.on_frame_begun = exposures.append
         # the camera pauses during the second of three frames, and the test presses the button again there.
         simulator.pause_frame_index = 1
-        with AcquisitionTestContext.test_context(configuration) as test_context:
+        with test_context:
             document_controller = test_context.document_controller
             with acquisition_panel(document_controller) as panel:
                 panel._activate_camera_acquire(test_context.camera_hardware_source.hardware_source_id, "ronchigram", 0.005)
@@ -885,7 +860,7 @@ class TestCameraControlClass(unittest.TestCase):
                 finally:
                     simulator.resume_event.set()
                 self.assertTrue(run_periodic_until(document_controller, lambda: not acquisition_controller.is_acquiring_model.value), "the series didn't stop")
-            self.assertEqual(2, len(simulator.control_values), "the series went on after the button was pressed again")
+            self.assertEqual(2, len(exposures), "the series went on after the button was pressed again")
             self.assertEqual(500.0, round(test_context.instrument.GetVal("C10") * 1e9, 6), "the cancelled series didn't restore the defocus")
 
     def test_camera_series_restarts_a_playing_camera_view(self) -> None:
@@ -965,12 +940,14 @@ class TestCameraControlClass(unittest.TestCase):
                             self.assertFalse(data_item.is_live, f"{expected_title} is still live after the sections")
 
     def test_camera_multiple_sets_each_section_energy_offset(self) -> None:
-        configuration = ControlRecordingAcquisitionTestContextConfiguration("EELS_MagneticShift_Offset")
-        with AcquisitionTestContext.test_context(configuration) as test_context:
+        test_context, camera = self.__frame_index_test_context()
+        energy_offsets = list[float]()
+        camera.frame_index_simulator.on_frame_begun = lambda exposure: energy_offsets.append(test_context.instrument.GetVal("EELS_MagneticShift_Offset"))
+        with test_context:
             document_controller = test_context.document_controller
             with acquisition_panel(document_controller) as panel:
-                # the Multiple sets the energy offset through the instrument whatever the camera, so the ronchigram camera,
-                # which the configuration replaces, can record it.
+                # the Multiple sets the energy offset through the instrument whatever the camera, so a
+                # ronchigram camera acquires here.
                 panel._activate_camera_acquire(test_context.camera_hardware_source.hardware_source_id, "ronchigram", 0.005)
                 panel._activate_multiple_acquire([AcquisitionPanel.MultipleAcquireEntry(5.0, 0.005, 2, False), AcquisitionPanel.MultipleAcquireEntry(10.0, 0.005, 1, False)])
                 acquisition_controller = panel._acquisition_controller
@@ -978,20 +955,22 @@ class TestCameraControlClass(unittest.TestCase):
                 self.assertTrue(run_periodic_until(document_controller, lambda: not acquisition_controller.is_acquiring_model.value), "the sections didn't finish")
             # each section adds its offset to the energy offset of -20 eV which the instrument has when the acquisition
             # starts.
-            self.assertEqual([-15.0, -15.0, -10.0], configuration.simulator.control_values, "a frame didn't have the energy offset of its section")
+            self.assertEqual([-15.0, -15.0, -10.0], energy_offsets, "a frame didn't have the energy offset of its section")
             self.assertEqual(-20.0, test_context.instrument.GetVal("EELS_MagneticShift_Offset"), "the sections didn't restore the energy offset")
 
     def test_cancelled_camera_multiple_restores_the_energy_offset(self) -> None:
-        configuration = ControlRecordingAcquisitionTestContextConfiguration("EELS_MagneticShift_Offset")
-        simulator = configuration.simulator
+        test_context, camera = self.__frame_index_test_context()
+        simulator = camera.frame_index_simulator
+        exposures = list[float]()
+        simulator.on_frame_begun = exposures.append
         # the camera pauses during the second of three frames, the last of the first section, and the test presses the
         # button again there, before the second section begins.
         simulator.pause_frame_index = 1
-        with AcquisitionTestContext.test_context(configuration) as test_context:
+        with test_context:
             document_controller = test_context.document_controller
             with acquisition_panel(document_controller) as panel:
-                # the Multiple sets the energy offset through the instrument whatever the camera, so the ronchigram camera,
-                # which the configuration replaces, can record it.
+                # the Multiple sets the energy offset through the instrument whatever the camera, so a
+                # ronchigram camera acquires here.
                 panel._activate_camera_acquire(test_context.camera_hardware_source.hardware_source_id, "ronchigram", 0.005)
                 panel._activate_multiple_acquire([AcquisitionPanel.MultipleAcquireEntry(5.0, 0.005, 2, False), AcquisitionPanel.MultipleAcquireEntry(10.0, 0.005, 1, False)])
                 acquisition_controller = panel._acquisition_controller
@@ -1002,7 +981,7 @@ class TestCameraControlClass(unittest.TestCase):
                 finally:
                     simulator.resume_event.set()
                 self.assertTrue(run_periodic_until(document_controller, lambda: not acquisition_controller.is_acquiring_model.value), "the sections didn't stop")
-            self.assertEqual(2, len(simulator.control_values), "the sections went on after the button was pressed again")
+            self.assertEqual(2, len(exposures), "the sections went on after the button was pressed again")
             self.assertEqual(-20.0, test_context.instrument.GetVal("EELS_MagneticShift_Offset"), "the cancelled sections didn't restore the energy offset")
 
     def test_scan_estimate_counts_flyback_and_channels(self) -> None:
