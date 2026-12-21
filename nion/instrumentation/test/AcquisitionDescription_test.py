@@ -17,8 +17,10 @@ class TestAcquisitionDescriptionClass(unittest.TestCase):
 
     def test_parameterized_step_refuses_invalid_values(self) -> None:
         unit_step = AcquisitionDescription.UnitStep((AcquisitionDescription.CameraSpec("ronchigram", dict(), (AcquisitionDescription.ChannelSpec(None),)),))
-        parameter = AcquisitionDescription.ControlParameter("C10", 0.0)
-        for description, values in (("no value", ()), ("two numbers for a control of one", ((1e-9, 2e-9),))):
+        control = AcquisitionDescription.ControlParameter("C10", 0.0)
+        scan_field_of_view = AcquisitionDescription.DeviceFrameParameter("scan", "fov_nm")
+        cases = (("no value", control, ()), ("two numbers for a control of one", control, ((1e-9, 2e-9),)), ("a device outside the step", scan_field_of_view, ((10.0,),)))
+        for description, parameter, values in cases:
             with self.subTest(description=description), self.assertRaises(ValueError):
                 AcquisitionDescription.ParameterizedStep(unit_step, parameter, values)
 

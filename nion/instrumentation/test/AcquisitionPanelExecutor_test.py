@@ -256,6 +256,18 @@ class FrameCountingScanAcquisitionTestContextConfiguration(AcquisitionTestContex
         self.scan_module = AcquisitionTestContextConfiguration.ScanModule(self.instrument, "test_scan_device", self.scan_data_generator)
 
 
+# a generator whose images hold the field of view in nm of their frame in the first pixel, and its rotation in radians in
+# the others.
+class FrameParametersScanDataGenerator(ScanDevice.ScanDataGeneratorLike):
+
+    # runs on the thread of the scan's acquisition.
+    def generate_scan_data(self, instrument: InstrumentDevice.Instrument, scan_frame_parameters: ScanDevice.ScanFrameParameters) -> numpy.typing.NDArray[numpy.float32]:
+        size = scan_frame_parameters.size
+        data = numpy.full((size.height, size.width), scan_frame_parameters.rotation_rad, numpy.float32)
+        data[0, 0] = scan_frame_parameters.fov_nm
+        return data
+
+
 # a camera sequence, or a single frame of the Basic method, which a comparison runs on each backend.
 @dataclasses.dataclass(frozen=True)
 class CameraSequenceScenario:
@@ -628,15 +640,17 @@ def find_control_values(acquisition_configuration: AcquisitionPanel.AcquisitionC
 
 
 # an acquisition panel, as the workspace makes it, with a configuration and preferences of its own, which replace the
-# global ones until the panel closes. the preferences offer defocus as a 1D control.
+# global ones until the panel closes. the preferences offer defocus, the exposure, and the scan's field of view and rotation
+# as controls of one number.
 @contextlib.contextmanager
 def acquisition_panel(document_controller: DocumentController.DocumentController) -> typing.Iterator[AcquisitionPanel.AcquisitionPanel]:
     old_acquisition_configuration = AcquisitionPanel.acquisition_configuration
     old_acquisition_preferences = AcquisitionPreferences.acquisition_preferences
     acquisition_configuration = AcquisitionPanel.AcquisitionConfiguration(ApplicationData.ApplicationData())
     acquisition_preferences = AcquisitionPreferences.AcquisitionPreferences(ApplicationData.ApplicationData())
-    control_customization = AcquisitionPreferences.ControlCustomizationSchema.create(None, {"control_id": "defocus", "device_control_id": "C10", "delay": 0.0})
-    acquisition_preferences._append_item("control_customizations", control_customization)
+    for control_id, device_control_id in (("defocus", "C10"), ("exposure", "exposure_ms"), ("field_of_view", "fov_nm"), ("rotation", "rotation")):
+        control_customization = AcquisitionPreferences.ControlCustomizationSchema.create(None, {"control_id": control_id, "device_control_id": device_control_id, "delay": 0.0})
+        acquisition_preferences._append_item("control_customizations", control_customization)
     AcquisitionPanel.acquisition_configuration = acquisition_configuration
     AcquisitionPreferences.acquisition_preferences = acquisition_preferences
     try:
@@ -1298,6 +1312,66 @@ class TestAcquisitionPanelExecutorClass(unittest.TestCase):
                 self.assertTrue(run_periodic_until(document_controller, acquire_task.done), "the Series didn't end")
                 self.assertFalse(acquire_task.result().success, "the Series succeeded with frames of another shape")
 
+    def test_camera_exposure_series_estimate_takes_each_exposure(self) -> None:
+        test_context, _ = self.__frame_index_test_context()
+        with test_context, backend_choice_feature_enabled():
+            with acquisition_panel(test_context.document_controller) as panel:
+                panel._use_executor_backend = True
+                panel._activate_camera_acquire(test_context.camera_hardware_source.hardware_source_id, "ronchigram", 0.005)
+                panel._activate_series_acquire("exposure", AcquisitionPanel.ControlValues(3, 0.01, 0.005))
+                # frames of 10, 15 and 20 ms, each with 0.2 s to change the exposure, and each of 3 x 11 float32 pixels.
+                self.assertAlmostEqual(0.645, panel._acquisition_controller.time_usage_model.value, msg="the panel shows the wrong time for the Series")
+                self.assertEqual(396, panel._acquisition_controller.space_usage_model.value, "the panel shows the wrong size for the Series")
+
+    def test_camera_exposure_series_takes_each_exposure(self) -> None:
+        test_context, camera = self.__frame_index_test_context()
+        exposures = list[float]()
+        camera.frame_index_simulator.on_frame_begun = lambda exposure: exposures.append(round(exposure, 6))
+        with test_context, backend_choice_feature_enabled():
+            document_controller = test_context.document_controller
+            with acquisition_panel(document_controller) as panel:
+                panel._use_executor_backend = True
+                panel._activate_camera_acquire(test_context.camera_hardware_source.hardware_source_id, "ronchigram", 0.005)
+                panel._activate_series_acquire("exposure", AcquisitionPanel.ControlValues(3, 0.01, 0.002))
+                acquisition_controller = panel._acquisition_controller
+                acquisition_controller.handle_button(typing.cast(typing.Any, None))
+                self.assertTrue(run_periodic_until(document_controller, lambda: not acquisition_controller.is_acquiring_model.value), "the Series didn't finish")
+            # the Series acquires at its own exposures in place of the panel's exposure of 5 ms, and the camera keeps
+            # its own exposure of 20 ms.
+            self.assertEqual([0.01, 0.012, 0.014], exposures, "a frame didn't have its exposure")
+            self.assertEqual(20, test_context.camera_hardware_source.get_current_frame_parameters().exposure_ms, "the Series changed the camera's exposure")
+            self.assertEqual([("1D Ramp Ronchigram 1", (3, 3, 11))], [(data_item.title, data_item.data_shape) for data_item in test_context.document_model.data_items], "the result isn't a sequence of three frames")
+
+    def test_series_which_reaches_zero_is_refused(self) -> None:
+        # the camera and the scan would take each value of the Series.
+        test_context, _ = self.__frame_index_test_context()
+        with test_context, backend_choice_feature_enabled():
+            with acquisition_panel(test_context.document_controller) as panel:
+                panel._use_executor_backend = True
+                panel._activate_camera_acquire(test_context.camera_hardware_source.hardware_source_id, "ronchigram", 0.005)
+                panel._activate_series_acquire("exposure", AcquisitionPanel.ControlValues(3, 0.002, -0.001))
+                self.assertTrue(panel._get_unsupported_reason(), "the panel offers a Series which reaches an exposure of 0")
+                panel._activate_scan_acquire(test_context.scan_hardware_source.hardware_source_id)
+                panel._activate_series_acquire("field_of_view", AcquisitionPanel.ControlValues(3, 20e-9, -10e-9))
+                self.assertTrue(panel._get_unsupported_reason(), "the panel offers a Series which reaches a field of view of 0")
+
+    def test_camera_series_of_the_field_of_view_is_a_single_frame(self) -> None:
+        test_context, _ = self.__frame_index_test_context()
+        with test_context, backend_choice_feature_enabled():
+            document_controller = test_context.document_controller
+            camera_hardware_source = test_context.camera_hardware_source
+            with acquisition_panel(document_controller) as panel:
+                panel._use_executor_backend = True
+                panel._activate_camera_acquire(camera_hardware_source.hardware_source_id, "ronchigram", 0.005)
+                panel._activate_series_acquire("field_of_view", AcquisitionPanel.ControlValues(3, 10e-9, 5e-9))
+                acquire_task = document_controller.event_loop.create_task(panel._acquire())
+                self.assertTrue(run_periodic_until(document_controller, acquire_task.done), "the Series didn't finish")
+                acquire_result = acquire_task.result()
+                # the Series acquires a single frame titled "Acquire", as on the data stream backend.
+                data_item = acquire_result.data_item_map[Acquisition.Channel(camera_hardware_source.hardware_source_id)]
+                self.assertEqual("Acquire Ronchigram 1", data_item.title, "the Series of the field of view isn't titled as a single frame")
+                self.assertEqual(DataAndMetadata.DataDescriptor(False, 0, 2), data_item.data_descriptor, "the Series of the field of view isn't a single frame")
+
     def test_scan_estimate_counts_flyback_and_channels(self) -> None:
         with AcquisitionTestContext.test_context() as test_context, backend_choice_feature_enabled():
             scan_hardware_source = test_context.scan_hardware_source
@@ -1568,6 +1642,39 @@ class TestAcquisitionPanelExecutorClass(unittest.TestCase):
             self.assertFalse(scan_hardware_source.is_in_sequence_mode, "the cancelled sequence left the scan in sequence mode")
             self.assertFalse(scan_hardware_source.is_playing, "the scan view kept playing after the cancelled sequence")
 
+    def test_scan_series_takes_each_field_of_view_and_rotation(self) -> None:
+        configuration = AcquisitionTestContextConfiguration.AcquisitionTestContextConfiguration()
+        configuration.scan_module.device.close()
+        configuration.scan_module = AcquisitionTestContextConfiguration.ScanModule(configuration.instrument, "test_scan_device", FrameParametersScanDataGenerator())
+        with AcquisitionTestContext.test_context(configuration) as test_context, backend_choice_feature_enabled():
+            document_controller = test_context.document_controller
+            scan_hardware_source = test_context.scan_hardware_source
+            scan_frame_parameters = scan_hardware_source.get_current_frame_parameters()
+            scan_frame_parameters.size = Geometry.IntSize(4, 6)
+            scan_frame_parameters.pixel_time_us = 10.0
+            scan_hardware_source.set_current_frame_parameters(scan_frame_parameters)
+            current_frame_parameters = scan_hardware_source.get_current_frame_parameters().as_dict()
+            # the scan's own field of view is 100 nm, and its own rotation is 0. the panel takes the rotation in degrees.
+            cases = (
+                ("field_of_view", AcquisitionPanel.ControlValues(3, 30e-9, 15e-9), [(30.0, 0.0), (45.0, 0.0), (60.0, 0.0)]),
+                ("rotation", AcquisitionPanel.ControlValues(3, 0.0, 90.0), [(100.0, 0.0), (100.0, math.pi / 2), (100.0, math.pi)])
+            )
+            with acquisition_panel(document_controller) as panel:
+                panel._use_executor_backend = True
+                panel._activate_scan_acquire(scan_hardware_source.hardware_source_id)
+                for control_id, control_values, expected_frame_parameters in cases:
+                    with self.subTest(control_id=control_id):
+                        panel._activate_series_acquire(control_id, control_values)
+                        # three scans of 0.3 ms, each with 0.2 s to change the frame parameter.
+                        self.assertAlmostEqual(0.601, panel._acquisition_controller.time_usage_model.value, places=3, msg="the panel shows the wrong time for the Series")
+                        acquire_task = document_controller.event_loop.create_task(panel._acquire())
+                        self.assertTrue(run_periodic_until(document_controller, acquire_task.done), "the Series didn't finish")
+                        xdata = acquire_task.result().data_item_map[Acquisition.Channel(scan_hardware_source.hardware_source_id, "0")].xdata
+                        assert xdata
+                        self.assertEqual((3, 4, 6), xdata.data_shape, "the result isn't a sequence of three scans")
+                        self.assertTrue(numpy.allclose(expected_frame_parameters, xdata._data_ex[:, 0, :2]), "a scan didn't have its field of view or its rotation")
+                        self.assertEqual(current_frame_parameters, scan_hardware_source.get_current_frame_parameters().as_dict(), "the Series changed the scan's settings")
+
     def test_scan_with_no_channel_acquires_nothing(self) -> None:
         # the data stream backend acquires nothing and succeeds.
         test_context = self.__pixel_index_scan_test_context()
@@ -1704,6 +1811,35 @@ class TestAcquisitionPanelExecutorClass(unittest.TestCase):
             self.assertEqual(DataAndMetadata.DataDescriptor(True, 2, 2), camera_xdata.data_descriptor, "the camera result isn't a sequence of spectrum images")
             self.assertTrue(numpy.array_equal(numpy.broadcast_to(frame_indexes[..., numpy.newaxis, numpy.newaxis], (2, 3, 6, 3, 11)), camera_xdata._data_ex), "a camera frame is missing or at the wrong place")
             self.assertEqual(DataAndMetadata.DataDescriptor(True, 0, 2), scan_xdata.data_descriptor, "the scan result isn't a sequence of images")
+
+    def test_synchronized_scan_series_takes_each_frame_parameter(self) -> None:
+        test_context, camera = self.__synchronized_test_context()
+        exposures = list[float]()
+        camera.frame_index_simulator.on_frame_begun = lambda exposure: exposures.append(round(exposure, 6))
+        # each scan is 24 camera frames, which take 0.12 s at the exposures of the first case, or 0.24 s at the panel's
+        # exposure of 5 ms, with 0.2 s for each change. the scan's own field of view is 100 nm.
+        cases = (
+            ("exposure", AcquisitionPanel.ControlValues(2, 0.002, 0.001), 0.52, [0.002] * 24 + [0.003] * 24, 100 / 6),
+            ("field_of_view", AcquisitionPanel.ControlValues(2, 30e-9, 30e-9), 0.64, [0.005] * 48, 10.0)
+        )
+        with test_context, backend_choice_feature_enabled():
+            document_controller = test_context.document_controller
+            camera_hardware_source = test_context.camera_hardware_source
+            with acquisition_panel(document_controller) as panel:
+                panel._use_executor_backend = True
+                panel._activate_synchronized_acquire(test_context.scan_hardware_source.hardware_source_id, 6, camera_hardware_source.hardware_source_id, "ronchigram", 0.005)
+                for control_id, control_values, expected_duration, expected_exposures, expected_scale in cases:
+                    with self.subTest(control_id=control_id):
+                        exposures.clear()
+                        panel._activate_series_acquire(control_id, control_values)
+                        self.assertAlmostEqual(expected_duration, panel._acquisition_controller.time_usage_model.value, msg="the panel shows the wrong time for the Series")
+                        acquire_task = document_controller.event_loop.create_task(panel._acquire())
+                        self.assertTrue(run_periodic_until(document_controller, acquire_task.done), "the Series didn't finish")
+                        self.assertEqual(expected_exposures, exposures, "a camera frame didn't have the exposure of its scan")
+                        xdata = acquire_task.result().data_item_map[Acquisition.Channel(camera_hardware_source.hardware_source_id)].xdata
+                        assert xdata
+                        # the result has the calibration of the last scan.
+                        self.assertAlmostEqual(expected_scale, xdata.dimensional_calibrations[2].scale, msg="the last scan didn't have its field of view")
 
     def test_synchronized_scan_acquires_each_enabled_scan_channel(self) -> None:
         test_context, _ = self.__synchronized_test_context(is_eels=True)
