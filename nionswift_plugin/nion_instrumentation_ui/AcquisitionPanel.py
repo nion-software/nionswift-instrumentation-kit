@@ -2659,18 +2659,18 @@ class ExecutorAcquisitionBackend(AcquisitionBackend):
         # backend builds it here once, so that a failure to build raises from start_acquisition before the run starts.
         channel_footprints = AcquisitionDescriptionBuilder.build_track_entries(step)[0].build().channel_footprints
 
-        # the network routes the updates of each channel through the conversion to the result of an acquisition and into
-        # the sink of its data item.
-        network = ProcessingNetwork.ProcessingNetwork()
+        # the processing network routes the updates of each channel through the conversion to the result of an acquisition and
+        # into the sink of its data item.
+        processing_network = ProcessingNetwork.ProcessingNetwork()
         sinks = dict[AcquisitionExecutor.ExecutorChannel, ProcessingNetwork.DataItemAssembledDataSink]()
         for result in description.results:
             sink = ProcessingNetwork.DataItemAssembledDataSink(document_model)
             transform_node = ProcessingNetwork.TransformNode(functools.partial(_make_result_update, is_single_frame))
             transform_node.connect(ProcessingNetwork.ExitNode(sink))
-            network.add_route(transform_node, result.channel)
+            processing_network.add_route(transform_node, result.channel)
             sinks[result.channel] = sink
 
-        run = AcquisitionPlan.AcquisitionRun(step, network)
+        run = AcquisitionPlan.AcquisitionRun(step, processing_network)
         acquisition = ExecutorPanelAcquisition(run)
 
         # stop a playing view of each camera, and restart it with the camera's current frame parameters once the

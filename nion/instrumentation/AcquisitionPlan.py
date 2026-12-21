@@ -59,9 +59,9 @@ class AcquisitionRunStateError(RuntimeError):
 class AcquisitionRun:
     """Runs the acquisition of a unit step, and routes its updates through the processing network."""
 
-    def __init__(self, step: AcquisitionDescription.UnitStep, network: ProcessingNetwork.ProcessingNetwork) -> None:
+    def __init__(self, step: AcquisitionDescription.UnitStep, processing_network: ProcessingNetwork.ProcessingNetwork) -> None:
         self.__step = step
-        self.__network = network
+        self.__processing_network = processing_network
         self.__track: AcquisitionTrack.AcquisitionTrack | None = None
         self.__orchestrator: AcquisitionOrchestrator.AcquisitionOrchestrator | None = None
         self.__task: asyncio.Task[None] | None = None
@@ -103,7 +103,7 @@ class AcquisitionRun:
         orchestrator = AcquisitionOrchestrator.AcquisitionOrchestrator([track])
         self.__track = track
         self.__orchestrator = orchestrator
-        self.__network.attach(orchestrator)
+        self.__processing_network.attach(orchestrator)
         self.__task = event_loop.create_task(self.__run(orchestrator))
 
     def abort(self) -> None:
@@ -124,7 +124,7 @@ class AcquisitionRun:
         finally:
             # a cancel of the task, as when the application quits, ends the run too, once the orchestrator has stopped
             # the devices.
-            self.__network.detach()
+            self.__processing_network.detach()
             self.__error = error
             self.__is_finished = True
             self.finished_event.fire(error)
