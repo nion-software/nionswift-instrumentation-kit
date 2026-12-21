@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import functools
 import logging
 import math
@@ -285,11 +286,20 @@ class ValueManager(InstrumentDevice.ValueManagerLike):
         return self.__streams[control_name]
 
 
+# the axis of the scan, along which a test may change a 2D control. its coordinates aren't the x and y which a 2D control
+# has by default, so that a test can tell whether the axis was used.
+@dataclasses.dataclass(frozen=True)
+class ScanAxisDescription(stem_controller.AxisDescription):
+    axis_id: str = "scan"
+    axis_type: tuple[str, str] = ("scan.x", "scan.y")
+    display_name: str = "Scan"
+
+
 class AxisManager(InstrumentDevice.AxisManagerLike):
 
     @property
     def supported_axis_descriptions(self) -> typing.Sequence[stem_controller.AxisDescription]:
-        return list()
+        return [ScanAxisDescription()]
 
     def axis_transform_point(self, point: Geometry.FloatPoint, from_axis: stem_controller.AxisDescription, to_axis: stem_controller.AxisDescription) -> Geometry.FloatPoint:
         return point

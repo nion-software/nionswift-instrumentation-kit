@@ -641,14 +641,14 @@ def find_control_values(acquisition_configuration: AcquisitionPanel.AcquisitionC
 
 # an acquisition panel, as the workspace makes it, with a configuration and preferences of its own, which replace the
 # global ones until the panel closes. the preferences offer defocus, the exposure, and the scan's field of view and rotation
-# as controls of one number.
+# as controls of one number, and the stage position as a 2D control.
 @contextlib.contextmanager
 def acquisition_panel(document_controller: DocumentController.DocumentController) -> typing.Iterator[AcquisitionPanel.AcquisitionPanel]:
     old_acquisition_configuration = AcquisitionPanel.acquisition_configuration
     old_acquisition_preferences = AcquisitionPreferences.acquisition_preferences
     acquisition_configuration = AcquisitionPanel.AcquisitionConfiguration(ApplicationData.ApplicationData())
     acquisition_preferences = AcquisitionPreferences.AcquisitionPreferences(ApplicationData.ApplicationData())
-    for control_id, device_control_id in (("defocus", "C10"), ("exposure", "exposure_ms"), ("field_of_view", "fov_nm"), ("rotation", "rotation")):
+    for control_id, device_control_id in (("defocus", "C10"), ("exposure", "exposure_ms"), ("field_of_view", "fov_nm"), ("rotation", "rotation"), ("stage_position", "stage_position_m")):
         control_customization = AcquisitionPreferences.ControlCustomizationSchema.create(None, {"control_id": control_id, "device_control_id": device_control_id, "delay": 0.0})
         acquisition_preferences._append_item("control_customizations", control_customization)
     AcquisitionPanel.acquisition_configuration = acquisition_configuration
@@ -1372,6 +1372,41 @@ class TestAcquisitionPanelExecutorClass(unittest.TestCase):
                 self.assertEqual("Acquire Ronchigram 1", data_item.title, "the Series of the field of view isn't titled as a single frame")
                 self.assertEqual(DataAndMetadata.DataDescriptor(False, 0, 2), data_item.data_descriptor, "the Series of the field of view isn't a single frame")
 
+    def test_camera_tableau_puts_each_frame_at_its_place(self) -> None:
+        test_context, camera = self.__frame_index_test_context()
+        instrument = test_context.instrument
+        axis = instrument.axis_descriptions[0].axis_type
+        stage_positions = list[tuple[float, float]]()
+
+        def add_stage_position(exposure: float) -> None:
+            stage_position = instrument.GetVal2D("stage_position_m", axis=axis)
+            stage_positions.append((round(stage_position.y * 1e9, 6), round(stage_position.x * 1e9, 6)))
+
+        camera.frame_index_simulator.on_frame_begun = add_stage_position
+        with test_context, backend_choice_feature_enabled():
+            document_controller = test_context.document_controller
+            camera_hardware_source = test_context.camera_hardware_source
+            instrument.SetVal2D("stage_position_m", Geometry.FloatPoint(y=100e-9, x=200e-9), axis=axis)
+            with acquisition_panel(document_controller) as panel:
+                panel._use_executor_backend = True
+                panel._activate_camera_acquire(camera_hardware_source.hardware_source_id, "ronchigram", 0.005)
+                panel._activate_tableau_acquire("stage_position", "scan", AcquisitionPanel.ControlValues(3, 1e-9, 2e-9), AcquisitionPanel.ControlValues(2, 10e-9, 5e-9))
+                # six frames of 3 x 11 float32 pixels, each taking its exposure and 0.2 s to set the control.
+                self.assertAlmostEqual(1.23, panel._acquisition_controller.time_usage_model.value, msg="the panel shows the wrong time for the Tableau")
+                self.assertEqual(792, panel._acquisition_controller.space_usage_model.value, "the panel shows the wrong size for the Tableau")
+                acquire_task = document_controller.event_loop.create_task(panel._acquire())
+                self.assertTrue(run_periodic_until(document_controller, acquire_task.done), "the Tableau didn't finish")
+                data_item = acquire_task.result().data_item_map[Acquisition.Channel(camera_hardware_source.hardware_source_id)]
+            self.assertEqual("2D Ramp Ronchigram 1", data_item.title)
+            xdata = data_item.xdata
+            assert xdata
+            self.assertEqual(DataAndMetadata.DataDescriptor(False, 2, 2), xdata.data_descriptor, "the result isn't a grid of frames")
+            self.assertTrue(numpy.array_equal(numpy.broadcast_to(numpy.arange(6).reshape((2, 3, 1, 1)), (2, 3, 3, 11)), xdata._data_ex), "a frame is missing or at the wrong place")
+            self.assertEqual([(y, x) for y in (110.0, 115.0) for x in (201.0, 203.0, 205.0)], stage_positions, "a frame didn't have its stage position")
+            stage_position = instrument.GetVal2D("stage_position_m", axis=axis)
+            self.assertAlmostEqual(100.0, stage_position.y * 1e9, msg="the Tableau didn't restore the stage position")
+            self.assertAlmostEqual(200.0, stage_position.x * 1e9, msg="the Tableau didn't restore the stage position")
+
     def test_scan_estimate_counts_flyback_and_channels(self) -> None:
         with AcquisitionTestContext.test_context() as test_context, backend_choice_feature_enabled():
             scan_hardware_source = test_context.scan_hardware_source
@@ -1674,6 +1709,24 @@ class TestAcquisitionPanelExecutorClass(unittest.TestCase):
                         self.assertEqual((3, 4, 6), xdata.data_shape, "the result isn't a sequence of three scans")
                         self.assertTrue(numpy.allclose(expected_frame_parameters, xdata._data_ex[:, 0, :2]), "a scan didn't have its field of view or its rotation")
                         self.assertEqual(current_frame_parameters, scan_hardware_source.get_current_frame_parameters().as_dict(), "the Series changed the scan's settings")
+
+    def test_scan_tableau_puts_each_scan_at_its_place(self) -> None:
+        test_context = self.__pixel_index_scan_test_context()
+        with test_context, backend_choice_feature_enabled():
+            document_controller = test_context.document_controller
+            scan_hardware_source = test_context.scan_hardware_source
+            with acquisition_panel(document_controller) as panel:
+                panel._use_executor_backend = True
+                panel._activate_scan_acquire(scan_hardware_source.hardware_source_id)
+                panel._activate_tableau_acquire("stage_position", "scan", AcquisitionPanel.ControlValues(3, 1e-9, 2e-9), AcquisitionPanel.ControlValues(2, 10e-9, 5e-9))
+                acquire_task = document_controller.event_loop.create_task(panel._acquire())
+                self.assertTrue(run_periodic_until(document_controller, acquire_task.done), "the Tableau didn't finish")
+                xdata = acquire_task.result().data_item_map[Acquisition.Channel(scan_hardware_source.hardware_source_id, "0")].xdata
+            assert xdata
+            self.assertEqual(DataAndMetadata.DataDescriptor(False, 2, 2), xdata.data_descriptor, "the result isn't a grid of scans")
+            # the scan counts its images, and each pixel is its index plus 1000 times the index of its image.
+            expected_data = 1000 * numpy.arange(6).reshape((2, 3, 1, 1)) + numpy.arange(24).reshape((4, 6))
+            self.assertTrue(numpy.array_equal(expected_data, xdata._data_ex), "a scan is missing or at the wrong place")
 
     def test_scan_with_no_channel_acquires_nothing(self) -> None:
         # the data stream backend acquires nothing and succeeds.
