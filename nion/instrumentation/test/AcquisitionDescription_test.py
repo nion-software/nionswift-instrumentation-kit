@@ -24,6 +24,11 @@ class TestAcquisitionDescriptionClass(unittest.TestCase):
             with self.subTest(description=description), self.assertRaises(ValueError):
                 AcquisitionDescription.ParameterizedStep(unit_step, parameter, values)
 
+    def test_control_value_refuses_a_wrong_offset_size(self) -> None:
+        for description, offset, axis in (("two numbers without an axis", (1e-9, 2e-9), None), ("one number along an axis", (1e-9,), ("x", "y"))):
+            with self.subTest(description=description), self.assertRaises(ValueError):
+                AcquisitionDescription.ControlValue("stage_position", offset, 0.0, axis)
+
 
 if __name__ == "__main__":
     unittest.main()

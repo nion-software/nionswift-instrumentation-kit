@@ -91,14 +91,24 @@ class ControlValue:
     """The value which a unit step needs for a control of the instrument.
 
     device_control_id: the instrument's name of the control, such as "C10".
-    offset: the offset from the value of the control before the acquisition, in the units of the control, as one number.
+    offset: the offset from the value of the control before the acquisition, in the units of the control, as one
+    number, or as y and x for a 2D control.
     delay: the time in seconds which the track waits after it sets the value.
+    axis: the names of the x and y coordinates of a 2D control, as the instrument gives them, or None for a control of
+    one number.
+
+    Raises ValueError if the offset doesn't have one number without an axis, or two for a 2D control.
     """
 
     device_control_id: str
     # a tuple, so that the control value is immutable.
     offset: tuple[float, ...]
     delay: float
+    axis: tuple[str, str] | None = None
+
+    def __post_init__(self) -> None:
+        if len(self.offset) != (1 if self.axis is None else 2):
+            raise ValueError(f"The control value of {self.device_control_id} has an offset of {len(self.offset)} numbers.")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -159,19 +169,22 @@ class ControlParameter:
 
     device_control_id: the instrument's name of the control, such as "C10".
     delay: the time in seconds which the track waits after it sets the value.
+    axis: the names of the x and y coordinates of a 2D control, as the instrument gives them, or None for a control of
+    one number.
     """
 
     device_control_id: str
     delay: float
+    axis: tuple[str, str] | None = None
 
     @property
     def value_size(self) -> int:
-        """Return the count of numbers in each value of the control."""
-        return 1
+        """Return the count of numbers in each value of the control: one, or two, y and x, for a 2D control."""
+        return 1 if self.axis is None else 2
 
     def apply(self, step: UnitStep, value: tuple[float, ...]) -> UnitStep:
         """Return the step with a control value of the control. The value is an offset from the control's value before the acquisition."""
-        return dataclasses.replace(step, controls=step.controls + (ControlValue(self.device_control_id, value, self.delay),))
+        return dataclasses.replace(step, controls=step.controls + (ControlValue(self.device_control_id, value, self.delay, self.axis),))
 
 
 @dataclasses.dataclass(frozen=True)
