@@ -115,6 +115,21 @@ class TestProcessingNetworkClass(unittest.TestCase):
         self.assertTrue(numpy.array_equal(numpy.full((2, 2), 1.0), sinks[0].data), "the result of the first step holds the data of another step")
         self.assertTrue(numpy.array_equal(numpy.full((2, 2), 2.0), sinks[1].data), "the result of the second step holds the data of another step")
 
+    def test_sum_node_sums_the_frames_of_every_update(self) -> None:
+        sink = NumpyAssembledDataSink()
+        sum_node = ProcessingNetwork.SumNode()
+        sum_node.connect(ProcessingNetwork.ExitNode(sink))
+        processing_network = ProcessingNetwork.ProcessingNetwork()
+        processing_network.add_route(sum_node, AcquisitionExecutor.ExecutorChannel("camera"))
+        # three updates of two frames of two pixels of 1.
+        track = AcquisitionTrack.AcquisitionTrack("camera", [AcquisitionTrack.TrackEntry("0", lambda: FakeExecutor("camera", 3))])
+        orchestrator = AcquisitionOrchestrator.AcquisitionOrchestrator([track], tick_interval=0.001)
+        processing_network.attach(orchestrator)
+        run_with_timeout(orchestrator.run())
+        processing_network.detach()
+        self.assertTrue(numpy.array_equal(numpy.full((1, 2), 6.0), sink.data), "the sum isn't the sum of every frame")
+        self.assertEqual(3, len(sink.updated_data), "the sum wasn't written after each update")
+
     def test_processing_node_failure_aborts_every_track(self) -> None:
         # the events of the orchestrator catch the exceptions of their listeners, so a node which fails would otherwise
         # leave the run going.

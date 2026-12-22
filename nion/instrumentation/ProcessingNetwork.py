@@ -15,6 +15,7 @@ import abc
 import dataclasses
 import typing
 
+import numpy
 import numpy.typing
 
 from nion.data import DataAndMetadata
@@ -184,6 +185,39 @@ class StepPlacementNode(ProcessingNode):
                                                             timezone=data_metadata.timezone, timezone_offset=data_metadata.timezone_offset)
         result_update = AcquisitionExecutor.ChannelUpdate(channel_update.data, channel_update.data_slice, tuple(dest_slice), result_data_metadata, channel_update.source_layout)
         self._forward(step_id, channel, result_update, is_frame_complete)
+
+
+class SumNode(ProcessingNode):
+    """A node which sums the frames of each channel which it receives, and forwards the sum after each update.
+
+    The node keeps the sum of each channel's frames in float32, and forwards it as an update of one frame, with a leading
+    axis of length 1 and the metadata of the channel's frames. It adds the new data of each update along the update's
+    leading axis, so it takes only updates of whole frames without a source layout.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        # the sum of the frames of each channel, with a leading axis of length 1. only the thread of the event loop uses
+        # them.
+        self.__sums = dict[AcquisitionExecutor.ExecutorChannel, _NDArray]()
+
+    def _receive(self, step_id: str, channel: AcquisitionExecutor.ExecutorChannel, channel_update: AcquisitionExecutor.ChannelUpdate, is_frame_complete: bool) -> None:
+        new_data = channel_update.get_new_data()
+        frame_sum = self.__sums.get(channel)
+        if frame_sum is None:
+            frame_sum = numpy.zeros((1,) + new_data.shape[1:], numpy.float32)
+            self.__sums[channel] = frame_sum
+        frame_sum[0] += new_data.sum(axis=0, dtype=numpy.float32)
+        data_metadata = channel_update.metadata
+        sum_data_metadata = DataAndMetadata.DataMetadata(data_shape=frame_sum.shape, data_dtype=frame_sum.dtype,
+                                                         intensity_calibration=data_metadata.intensity_calibration,
+                                                         dimensional_calibrations=data_metadata.dimensional_calibrations, metadata=data_metadata.metadata,
+                                                         timestamp=data_metadata.timestamp, data_descriptor=data_metadata.data_descriptor,
+                                                         timezone=data_metadata.timezone, timezone_offset=data_metadata.timezone_offset)
+        # the next update adds into the same array, which is all new data. the nodes and sinks which follow have read it
+        # by then, since they receive each update on the thread of the event loop before the next.
+        sum_update = AcquisitionExecutor.ChannelUpdate(AcquisitionExecutor.SourceData(frame_sum), (slice(None),) * frame_sum.ndim, None, sum_data_metadata)
+        self._forward(step_id, channel, sum_update, is_frame_complete)
 
 
 @dataclasses.dataclass(frozen=True)
