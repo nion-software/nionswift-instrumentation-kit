@@ -407,7 +407,7 @@ class BasicAcquisitionMethodComponentHandler(AcquisitionMethodComponentHandler):
         return Acquisition.BasicAcquisitionMethod()
 
     def get_executor_description(self, device_description: ExecutorDeviceDescription) -> ExecutorAcquisitionDescription | None:
-        return ExecutorAcquisitionDescription(device_description.step, _("Acquire"), device_description.results, frames_shape=())
+        return ExecutorAcquisitionDescription(device_description.step, _("Acquire"), device_description.results)
 
 
 class SequenceAcquisitionMethodComponentHandler(AcquisitionMethodComponentHandler):
@@ -463,7 +463,7 @@ class SequenceAcquisitionMethodComponentHandler(AcquisitionMethodComponentHandle
             return None
         count = max(1, self.configuration.count) if self.configuration.count else 1
         # a sequence of one frame gives a single frame, as on the data stream backend.
-        return ExecutorAcquisitionDescription(dataclasses.replace(device_step, burst_count=count), _("Sequence"), device_description.results, frames_shape=(count,) if count > 1 else ())
+        return ExecutorAcquisitionDescription(dataclasses.replace(device_step, burst_count=count), _("Sequence"), _with_frames_shape(device_description.results, (count,) if count > 1 else ()))
 
 
 class SeriesControlHandler(Declarative.Handler):
@@ -664,7 +664,7 @@ class SeriesAcquisitionMethodComponentHandler(AcquisitionMethodComponentHandler)
         control_description = control_customization.control_description if control_customization else None
         # without a control, the data stream backend acquires a single frame titled "1D Ramp".
         if not control_customization or not control_description:
-            return ExecutorAcquisitionDescription(device_step, _("1D Ramp"), device_description.results, frames_shape=())
+            return ExecutorAcquisitionDescription(device_step, _("1D Ramp"), device_description.results)
         # each value of the Series changes a control of the instrument, or a frame parameter of the camera or the scan.
         parameter: AcquisitionDescription.ControlParameter | AcquisitionDescription.DeviceFrameParameter
         frame_parameter_name: str | None = None
@@ -680,7 +680,7 @@ class SeriesAcquisitionMethodComponentHandler(AcquisitionMethodComponentHandler)
         else:
             # a Series of a parameter of another device acquires a single frame titled "Acquire", as on the data stream
             # backend.
-            return ExecutorAcquisitionDescription(device_step, _("Acquire"), device_description.results, frames_shape=())
+            return ExecutorAcquisitionDescription(device_step, _("Acquire"), device_description.results)
         control_values = get_control_values(self.configuration, "control_values_list", control_customization)
         values = tuple((value,) for value in _get_stepped_control_values(control_values, control_description).tolist())
         # the device takes each value of its exposure or its field of view, where the data stream backend acquires each
@@ -688,7 +688,7 @@ class SeriesAcquisitionMethodComponentHandler(AcquisitionMethodComponentHandler)
         if frame_parameter_name in ("exposure_ms", "fov_nm") and min(value for value, in values) <= 0:
             return None
         parameterized_step = AcquisitionDescription.ParameterizedStep(device_step, parameter, values)
-        return ExecutorAcquisitionDescription(parameterized_step, _("1D Ramp"), device_description.results, frames_shape=(len(values),))
+        return ExecutorAcquisitionDescription(parameterized_step, _("1D Ramp"), _with_frames_shape(device_description.results, (len(values),)))
 
 
 class TableauAcquisitionMethodComponentHandler(AcquisitionMethodComponentHandler):
@@ -862,7 +862,7 @@ class TableauAcquisitionMethodComponentHandler(AcquisitionMethodComponentHandler
         control_description = control_customization.control_description if control_customization else None
         # without a control, the data stream backend acquires a single frame titled "2D Ramp".
         if not control_customization or not control_description:
-            return ExecutorAcquisitionDescription(device_step, _("2D Ramp"), device_description.results, frames_shape=())
+            return ExecutorAcquisitionDescription(device_step, _("2D Ramp"), device_description.results)
         axis = typing.cast(STEMController.STEMController, Registry.get_component("stem_controller")).resolve_axis(self.__axis_storage_model.value)
         # a 2D control has a value only along an axis.
         if axis is None:
@@ -872,7 +872,7 @@ class TableauAcquisitionMethodComponentHandler(AcquisitionMethodComponentHandler
         parameter = AcquisitionDescription.ControlParameter(control_customization.device_control_id, control_customization.delay, axis)
         values = tuple((y, x) for y in y_values for x in x_values)
         parameterized_step = AcquisitionDescription.ParameterizedStep(device_step, parameter, values)
-        return ExecutorAcquisitionDescription(parameterized_step, _("2D Ramp"), device_description.results, frames_shape=(len(y_values), len(x_values)))
+        return ExecutorAcquisitionDescription(parameterized_step, _("2D Ramp"), _with_frames_shape(device_description.results, (len(y_values), len(x_values))))
 
 
 class MultiAcquireEntryHandler(Declarative.Handler):
@@ -1103,11 +1103,16 @@ class ExecutorResultDescription:
     channel: the channel of the executors whose data the result holds.
     name: the name of the channel, which follows the title base in the title of the result.
     key: the key of the result in the data item map of the acquisition.
+    frames_shape: the shape of the axes along which the result holds the frames: empty for a single frame, which has no
+    such axis; the number of frames for a sequence; or the rows and columns of a grid of single frames. A parameterized
+    step acquires the grid row by row.
     """
 
     channel: AcquisitionExecutor.ExecutorChannel
     name: str
     key: Acquisition.Channel
+    # a tuple, so that the description is immutable.
+    frames_shape: tuple[int, ...] = dataclasses.field(default=(), kw_only=True)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1130,16 +1135,18 @@ class ExecutorAcquisitionDescription:
     step: the step of the acquisition. Each result holds the frames at the values of a parameterized step one after another.
     title_base: the start of the title of each result, such as "Sequence".
     results: the result of each channel of the executors.
-    frames_shape: the shape of the axes along which each result holds the frames: empty for a single frame, whose results
-    have no such axis; the number of frames for a sequence; or the rows and columns of a grid of single frames. A
-    parameterized step acquires the grid row by row.
     """
 
     step: AcquisitionDescription.AcquisitionStep
     title_base: str
-    # tuples, so that the description is immutable.
+    # a tuple, so that the description is immutable.
     results: tuple[ExecutorResultDescription, ...]
-    frames_shape: tuple[int, ...]
+
+
+# return a copy of each result with the given frames shape, as a tuple, so that the description which holds the copies
+# is immutable.
+def _with_frames_shape(results: typing.Sequence[ExecutorResultDescription], frames_shape: tuple[int, ...]) -> tuple[ExecutorResultDescription, ...]:
+    return tuple(dataclasses.replace(result, frames_shape=frames_shape) for result in results)
 
 
 class AcquisitionDeviceComponentHandler(ComponentHandler):
@@ -2755,7 +2762,7 @@ class ExecutorAcquisitionBackend(AcquisitionBackend):
         sinks = dict[AcquisitionExecutor.ExecutorChannel, ProcessingNetwork.DataItemAssembledDataSink]()
         for result in description.results:
             sink = ProcessingNetwork.DataItemAssembledDataSink(document_model)
-            transform_node = ProcessingNetwork.TransformNode(functools.partial(_make_result_update, description.frames_shape))
+            transform_node = ProcessingNetwork.TransformNode(functools.partial(_make_result_update, result.frames_shape))
             transform_node.connect(ProcessingNetwork.ExitNode(sink))
             placement_node = ProcessingNetwork.StepPlacementNode(functools.partial(_get_frame_offset, step), channel_footprints[result.channel].data_shape)
             placement_node.connect(transform_node)
@@ -2794,7 +2801,7 @@ class ExecutorAcquisitionBackend(AcquisitionBackend):
         def create_data_items() -> None:
             acquisition_index = Acquisition.session_manager.get_project_acquisition_index(document_model)
             for result in description.results:
-                data_metadata = _make_result_data_metadata(description.frames_shape, channel_footprints[result.channel])
+                data_metadata = _make_result_data_metadata(result.frames_shape, channel_footprints[result.channel])
                 large_format = bool(numpy.prod(data_metadata.data_shape, dtype=numpy.int64) > 2048 ** 2 * 10)
                 data_item = DataItem.DataItem(large_format=large_format)
                 data_item.title = f"{description.title_base} {result.name} {acquisition_index}"
