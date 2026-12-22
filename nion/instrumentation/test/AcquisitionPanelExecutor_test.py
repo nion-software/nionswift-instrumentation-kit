@@ -614,14 +614,14 @@ def synchronized_snapshot(scenario: SynchronizedScenario, *, is_executor_backend
 
 # an acquisition controller in a widget, as the panel makes it, with the given device and method components selected the
 # way the test dialog selects them, together with its configuration. the widget makes the handlers of the series and
-# tableau controls, through which a change of a control's values reaches the estimate. the preferences offer defocus as
-# a 1D control and the stage position as a 2D control.
+# tableau controls, through which a change of a control's values reaches the estimate. the preferences offer defocus and
+# the energy offset as 1D controls, and the stage position as a 2D control.
 @contextlib.contextmanager
 def acquisition_controller_in_widget(document_controller: DocumentController.DocumentController, device_component_id: str, method_component_id: str
                                      ) -> typing.Iterator[tuple[AcquisitionPanel.AcquisitionController, AcquisitionPanel.AcquisitionConfiguration]]:
     acquisition_configuration = AcquisitionPanel.AcquisitionConfiguration(ApplicationData.ApplicationData())
     acquisition_preferences = AcquisitionPreferences.AcquisitionPreferences(ApplicationData.ApplicationData())
-    for control_id, device_control_id in (("defocus", "C10"), ("stage_position", "stage_position_m")):
+    for control_id, device_control_id in (("defocus", "C10"), ("energy_offset", "EELS_MagneticShift_Offset"), ("stage_position", "stage_position_m")):
         control_customization = AcquisitionPreferences.ControlCustomizationSchema.create(None, {"control_id": control_id, "device_control_id": device_control_id, "delay": 0.0})
         acquisition_preferences._append_item("control_customizations", control_customization)
     acquisition_controller = AcquisitionPanel.AcquisitionController(document_controller, acquisition_configuration, acquisition_preferences)
@@ -640,15 +640,16 @@ def find_control_values(acquisition_configuration: AcquisitionPanel.AcquisitionC
 
 
 # an acquisition panel, as the workspace makes it, with a configuration and preferences of its own, which replace the
-# global ones until the panel closes. the preferences offer defocus, the exposure, and the scan's field of view and rotation
-# as controls of one number, and the stage position as a 2D control.
+# global ones until the panel closes. the preferences offer defocus, the energy offset, the exposure, and the scan's field of
+# view and rotation as controls of one number, and the stage position as a 2D control.
 @contextlib.contextmanager
 def acquisition_panel(document_controller: DocumentController.DocumentController) -> typing.Iterator[AcquisitionPanel.AcquisitionPanel]:
     old_acquisition_configuration = AcquisitionPanel.acquisition_configuration
     old_acquisition_preferences = AcquisitionPreferences.acquisition_preferences
     acquisition_configuration = AcquisitionPanel.AcquisitionConfiguration(ApplicationData.ApplicationData())
     acquisition_preferences = AcquisitionPreferences.AcquisitionPreferences(ApplicationData.ApplicationData())
-    for control_id, device_control_id in (("defocus", "C10"), ("exposure", "exposure_ms"), ("field_of_view", "fov_nm"), ("rotation", "rotation"), ("stage_position", "stage_position_m")):
+    for control_id, device_control_id in (("defocus", "C10"), ("energy_offset", "EELS_MagneticShift_Offset"), ("exposure", "exposure_ms"), ("field_of_view", "fov_nm"), ("rotation", "rotation"),
+                                          ("stage_position", "stage_position_m")):
         control_customization = AcquisitionPreferences.ControlCustomizationSchema.create(None, {"control_id": control_id, "device_control_id": device_control_id, "delay": 0.0})
         acquisition_preferences._append_item("control_customizations", control_customization)
     AcquisitionPanel.acquisition_configuration = acquisition_configuration
@@ -1371,6 +1372,137 @@ class TestAcquisitionPanelExecutorClass(unittest.TestCase):
                 data_item = acquire_result.data_item_map[Acquisition.Channel(camera_hardware_source.hardware_source_id)]
                 self.assertEqual("Acquire Ronchigram 1", data_item.title, "the Series of the field of view isn't titled as a single frame")
                 self.assertEqual(DataAndMetadata.DataDescriptor(False, 0, 2), data_item.data_descriptor, "the Series of the field of view isn't a single frame")
+
+    def test_camera_multiple_estimate_counts_sections_and_sums(self) -> None:
+        test_context, _ = self.__frame_index_test_context()
+        with test_context, backend_choice_feature_enabled():
+            with acquisition_controller_in_widget(test_context.document_controller, "camera", "multiple-acquire") as (acquisition_controller, acquisition_configuration):
+                acquisition_controller.use_executor_backend_model.value = True
+                camera_component = typing.cast(AcquisitionPanel.CameraAcquisitionDeviceComponentHandler, acquisition_controller._get_device_component_handler("camera"))
+                camera_component._set_camera_hardware_source(test_context.camera_hardware_source.hardware_source_id, "ronchigram", 0.005)
+                multiple_entity = AcquisitionPanel.find_component(acquisition_configuration, "acquisition_method_components", "acquisition_method_component_multiple_acquire")
+                multiple_entity._remove_all_items("sections")
+                multiple_entity._append_item("sections", AcquisitionPanel.MultipleAcquireEntrySchema.create(None, {"offset": 0.0, "exposure": 0.005, "count": 2, "include_sum": False}))
+                multiple_entity._append_item("sections", AcquisitionPanel.MultipleAcquireEntrySchema.create(None, {"offset": 10.0, "exposure": 0.01, "count": 3, "include_sum": True}))
+                # two frames at 5 ms and three at 10 ms, each section taking 0.2 s to set the energy offset. five frames
+                # of 3 x 11 float32 pixels, and the sum of the second section.
+                self.assertAlmostEqual(0.44, acquisition_controller.time_usage_model.value, msg="the panel shows the wrong time for the sections")
+                self.assertEqual(792, acquisition_controller.space_usage_model.value, "the panel shows the wrong size for the sections")
+
+    def test_camera_multiple_acquires_each_section(self) -> None:
+        # the camera numbers its frames across the sections, and frame k is k times the frame of the case.
+        cases = (
+            ("ronchigram", False, "Ronchigram", numpy.ones((3, 11)), [Calibration.Calibration(scale=1.0, units="rad"), Calibration.Calibration(scale=1.0, units="rad")]),
+            # each spectrum is the sum of the three rows of its frame.
+            ("eels_spectrum", True, "EELS", numpy.full((11,), 3), [Calibration.Calibration(scale=1.0, units="eV")]),
+        )
+        for camera_channel_id, is_eels, signal_name, frame, frame_calibrations in cases:
+            with self.subTest(camera_channel_id=camera_channel_id):
+                test_context, _ = self.__frame_index_test_context(is_eels=is_eels)
+                with test_context, backend_choice_feature_enabled():
+                    document_controller = test_context.document_controller
+                    camera_id = test_context.camera_hardware_source.hardware_source_id
+                    with acquisition_panel(document_controller) as panel:
+                        panel._use_executor_backend = True
+                        panel._activate_camera_acquire(camera_id, camera_channel_id, 0.005)
+                        # the first section has one frame, and the second has three frames and a sum.
+                        panel._activate_multiple_acquire([AcquisitionPanel.MultipleAcquireEntry(5.0, 0.005, 1, False), AcquisitionPanel.MultipleAcquireEntry(10.0, 0.005, 3, True)])
+                        acquire_task = document_controller.event_loop.create_task(panel._acquire())
+                        self.assertTrue(run_periodic_until(document_controller, acquire_task.done), "the sections didn't finish")
+                        acquire_result = acquire_task.result()
+                        self.assertTrue(acquire_result.success, "the sections failed")
+                        sequence_data_descriptor = DataAndMetadata.DataDescriptor(True, 0, frame.ndim)
+                        sequence_calibrations = [Calibration.Calibration()] + frame_calibrations
+                        expected_results = {
+                            Acquisition.Channel("0", camera_id): (f"Multiple 1 / 2 {signal_name} 1", sequence_data_descriptor, numpy.stack([0 * frame]), sequence_calibrations),
+                            Acquisition.Channel("1", camera_id): (f"Multiple 2 / 2 {signal_name} 1", sequence_data_descriptor, numpy.stack([1 * frame, 2 * frame, 3 * frame]), sequence_calibrations),
+                            # the sum of frames 1, 2 and 3.
+                            Acquisition.Channel("1", camera_id, "sum"): ("Multiple 2 / 2 Sum 1", DataAndMetadata.DataDescriptor(False, 0, frame.ndim), 6 * frame, frame_calibrations),
+                        }
+                        # the data items follow the order of the data stream backend: each section, followed by its sum.
+                        self.assertEqual(list(expected_results), list(acquire_result.data_item_map))
+                        for channel, (expected_title, expected_data_descriptor, expected_data, expected_calibrations) in expected_results.items():
+                            data_item = acquire_result.data_item_map[channel]
+                            self.assertEqual(expected_title, data_item.title)
+                            xdata = data_item.xdata
+                            assert xdata
+                            self.assertEqual(expected_data_descriptor, xdata.data_descriptor, f"{expected_title} has the wrong shape")
+                            self.assertTrue(numpy.array_equal(expected_data, xdata._data_ex), f"{expected_title} has the wrong data")
+                            self.assertEqual(Calibration.Calibration(units="counts"), xdata.intensity_calibration, f"{expected_title} has the wrong intensity calibration")
+                            self.assertEqual(expected_calibrations, list(xdata.dimensional_calibrations), f"{expected_title} has the wrong calibrations")
+                            self.assertFalse(data_item.is_live, f"{expected_title} is still live after the sections")
+
+    def test_camera_multiple_takes_each_section_energy_offset_and_exposure(self) -> None:
+        test_context, camera = self.__frame_index_test_context()
+        frame_settings = list[tuple[float, float]]()
+        camera.frame_index_simulator.on_frame_begun = lambda exposure: frame_settings.append((round(exposure, 6), test_context.instrument.GetVal("EELS_MagneticShift_Offset")))
+        with test_context, backend_choice_feature_enabled():
+            document_controller = test_context.document_controller
+            with acquisition_panel(document_controller) as panel:
+                panel._use_executor_backend = True
+                # the Multiple sets the energy offset through the instrument whatever the camera, so a ronchigram camera
+                # acquires here.
+                panel._activate_camera_acquire(test_context.camera_hardware_source.hardware_source_id, "ronchigram", 0.005)
+                panel._activate_multiple_acquire([AcquisitionPanel.MultipleAcquireEntry(5.0, 0.01, 2, False), AcquisitionPanel.MultipleAcquireEntry(10.0, 0.02, 1, False)])
+                acquisition_controller = panel._acquisition_controller
+                acquisition_controller.handle_button(typing.cast(typing.Any, None))
+                self.assertTrue(run_periodic_until(document_controller, lambda: not acquisition_controller.is_acquiring_model.value), "the sections didn't finish")
+            # each section takes its own exposure in place of the panel's exposure of 5 ms, and adds its offset to the
+            # energy offset of -20 eV which the instrument has when the acquisition starts.
+            self.assertEqual([(0.01, -15.0), (0.01, -15.0), (0.02, -10.0)], frame_settings, "a frame didn't have the exposure and the energy offset of its section")
+            self.assertEqual(-20.0, test_context.instrument.GetVal("EELS_MagneticShift_Offset"), "the sections didn't restore the energy offset")
+
+    def test_cancelled_camera_multiple_restores_the_energy_offset(self) -> None:
+        test_context, camera = self.__frame_index_test_context()
+        simulator = camera.frame_index_simulator
+        exposures = list[float]()
+        simulator.on_frame_begun = exposures.append
+        # the camera pauses during the second of three frames, the last of the first section, and the test presses the
+        # button again there, before the second section begins.
+        simulator.pause_frame_index = 1
+        with test_context, backend_choice_feature_enabled():
+            document_controller = test_context.document_controller
+            with acquisition_panel(document_controller) as panel:
+                panel._use_executor_backend = True
+                panel._activate_camera_acquire(test_context.camera_hardware_source.hardware_source_id, "ronchigram", 0.005)
+                panel._activate_multiple_acquire([AcquisitionPanel.MultipleAcquireEntry(5.0, 0.005, 2, False), AcquisitionPanel.MultipleAcquireEntry(10.0, 0.005, 1, False)])
+                acquisition_controller = panel._acquisition_controller
+                acquisition_controller.handle_button(typing.cast(typing.Any, None))
+                try:
+                    self.assertTrue(run_periodic_until(document_controller, simulator.paused_event.is_set, 10.0), "the camera didn't reach its pause")
+                    acquisition_controller.handle_button(typing.cast(typing.Any, None))
+                finally:
+                    simulator.resume_event.set()
+                self.assertTrue(run_periodic_until(document_controller, lambda: not acquisition_controller.is_acquiring_model.value), "the sections didn't stop")
+            self.assertEqual(2, len(exposures), "the sections went on after the button was pressed again")
+            self.assertEqual(-20.0, test_context.instrument.GetVal("EELS_MagneticShift_Offset"), "the cancelled sections didn't restore the energy offset")
+
+    def test_multiple_exposure_edit_updates_the_estimate(self) -> None:
+        test_context, _ = self.__frame_index_test_context()
+        with test_context, backend_choice_feature_enabled():
+            with acquisition_controller_in_widget(test_context.document_controller, "camera", "multiple-acquire") as (acquisition_controller, acquisition_configuration):
+                acquisition_controller.use_executor_backend_model.value = True
+                camera_component = typing.cast(AcquisitionPanel.CameraAcquisitionDeviceComponentHandler, acquisition_controller._get_device_component_handler("camera"))
+                camera_component._set_camera_hardware_source(test_context.camera_hardware_source.hardware_source_id, "ronchigram", 0.005)
+                multiple_entity = AcquisitionPanel.find_component(acquisition_configuration, "acquisition_method_components", "acquisition_method_component_multiple_acquire")
+                multiple_entity._remove_all_items("sections")
+                multiple_entity._append_item("sections", AcquisitionPanel.MultipleAcquireEntrySchema.create(None, {"offset": 0.0, "exposure": 0.005, "count": 2, "include_sum": False}))
+                multiple_entity._get_array_item("sections", 0).exposure = 0.01
+                # two frames at 10 ms, and 0.2 s to set the energy offset.
+                self.assertAlmostEqual(0.22, acquisition_controller.time_usage_model.value, msg="the panel shows the estimate from before the change of the exposure")
+
+    def test_multiple_refuses_sections_which_it_cannot_acquire(self) -> None:
+        test_context, _ = self.__frame_index_test_context()
+        with test_context, backend_choice_feature_enabled():
+            with acquisition_panel(test_context.document_controller) as panel:
+                panel._use_executor_backend = True
+                panel._activate_camera_acquire(test_context.camera_hardware_source.hardware_source_id, "ronchigram", 0.005)
+                panel._activate_multiple_acquire([AcquisitionPanel.MultipleAcquireEntry(5.0, 0.005, 2, False), AcquisitionPanel.MultipleAcquireEntry(10.0, 0.005, 0, False)])
+                self.assertTrue(panel._get_unsupported_reason(), "the panel offers a Multiple with a section of no frames")
+                panel._activate_multiple_acquire([AcquisitionPanel.MultipleAcquireEntry(5.0, 0.0, 2, False)])
+                self.assertTrue(panel._get_unsupported_reason(), "the panel offers a Multiple with a section of no exposure")
+                panel._activate_multiple_acquire([])
+                self.assertTrue(panel._get_unsupported_reason(), "the panel offers a Multiple without a section")
 
     def test_camera_tableau_puts_each_frame_at_its_place(self) -> None:
         test_context, camera = self.__frame_index_test_context()

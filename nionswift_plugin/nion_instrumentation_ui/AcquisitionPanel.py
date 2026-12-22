@@ -911,6 +911,7 @@ class MultipleAcquisitionMethodComponentHandler(AcquisitionMethodComponentHandle
     def __init__(self, configuration: Schema.Entity, preferences: Observable.Observable):
         super().__init__(_("Multiple"), configuration)
         self.configuration = configuration
+        self.__preferences = preferences
         # ensure that there are always a few example sections.
         if len(self.configuration.sections) == 0:
             self.configuration._append_item("sections", MultipleAcquireEntrySchema.create(None, {"offset": 0.0, "exposure": 0.001, "count": 2}))
@@ -960,8 +961,8 @@ class MultipleAcquisitionMethodComponentHandler(AcquisitionMethodComponentHandle
 
     def __handle_section_property_changed(self, name: str) -> None:
         # this is called when a section is changed in the configuration.
-        # it is used to update the time/space usage.
-        if name == "include_sum" or name == "count":
+        # it is used to update the time/space usage. the executor backend estimates each section at its own exposure.
+        if name in ("include_sum", "count", "exposure"):
             self._fire_time_space_usage_changed_event()
 
     def _get_time_space_usage(self, device_component: AcquisitionDeviceComponentHandler) -> TimeSpaceUsage:
@@ -1001,6 +1002,46 @@ class MultipleAcquisitionMethodComponentHandler(AcquisitionMethodComponentHandle
         # given an acquisition data stream, wrap this acquisition method around the acquisition data stream.
         # start by getting the selected control customization from the UI.
         return Acquisition.MultipleAcquisitionMethod(self.configuration.sections)
+
+    def get_executor_description(self, device_description: ExecutorDeviceDescription) -> ExecutorAcquisitionDescription | None:
+        device_step = device_description.step
+        # the executor backend doesn't run a Multiple of a scan or a synchronized scan.
+        if device_step.scan is not None or len(device_step.cameras) != 1:
+            return None
+        # each section sets the energy offset of the preferences' control customization, and the executor backend
+        # doesn't run a Multiple without one.
+        preferences = self.__preferences
+        if not isinstance(preferences, AcquisitionPreferences.AcquisitionPreferences):
+            return None
+        control_customization = next((control_customization for control_customization in preferences.control_customizations if control_customization.control_id == "energy_offset"), None)
+        control_description = control_customization.control_description if control_customization else None
+        if not control_customization or not control_description:
+            return None
+        sections = list(self.configuration.sections)
+        # the camera takes the exposure of each section, so the executor backend doesn't run a section whose exposure is
+        # 0 or below. it also doesn't run a Multiple without a section or a section of no frames.
+        if not sections or any(section.count < 1 or section.exposure <= 0 for section in sections):
+            return None
+        camera_spec = device_step.cameras[0]
+        unit_steps = list[AcquisitionDescription.UnitStep]()
+        results = list[ExecutorResultDescription]()
+        for index, section in enumerate(sections):
+            # the exposure of a section is in seconds, and the camera's frame parameters give it in milliseconds.
+            section_camera_spec = dataclasses.replace(camera_spec, frame_parameters=dict(camera_spec.frame_parameters) | {"exposure_ms": section.exposure * 1000})
+            energy_offset = AcquisitionDescription.ControlValue(control_customization.device_control_id, (section.offset * control_description.multiplier,), control_customization.delay)
+            unit_steps.append(dataclasses.replace(device_step, cameras=(section_camera_spec,), burst_count=section.count, controls=(energy_offset,)))
+            # each section has a sequence of its frames, even of one frame, and the sum of its frames if it asks for
+            # one, keyed as the data stream backend keys them.
+            step_id = str(index)
+            section_name = f"{index + 1} / {len(sections)}"
+            for result in device_description.results:
+                results.append(ExecutorResultDescription(result.channel, f"{section_name} {result.name}", Acquisition.Channel(step_id, *result.key.segments),
+                                                         step_id=step_id, frames_shape=(section.count,)))
+            if section.include_sum:
+                for result in device_description.results:
+                    results.append(ExecutorResultDescription(result.channel, f"{section_name} {_('Sum')}", Acquisition.Channel(step_id, *result.key.segments, "sum"),
+                                                             step_id=step_id, is_sum=True))
+        return ExecutorAcquisitionDescription(AcquisitionDescription.CompositeStep(tuple(unit_steps)), _("Multiple"), tuple(results))
 
 
 # register each component as an acquisition method component factory.
@@ -1101,11 +1142,13 @@ class ExecutorResultDescription:
     """A result of an acquisition which the executor backend runs.
 
     channel: the channel of the executors whose data the result holds.
-    name: the name of the channel, which follows the title base in the title of the result.
+    name: the name of the result, such as the name of its channel, which follows the title base in its title.
     key: the key of the result in the data item map of the acquisition.
     frames_shape: the shape of the axes along which the result holds the frames: empty for a single frame, which has no
     such axis; the number of frames for a sequence; or the rows and columns of a grid of single frames. A parameterized
     step acquires the grid row by row.
+    step_id: the step whose data the result holds, or None for the data of every step.
+    is_sum: whether the result holds the sum of the frames, as a single frame.
     """
 
     channel: AcquisitionExecutor.ExecutorChannel
@@ -1113,6 +1156,8 @@ class ExecutorResultDescription:
     key: Acquisition.Channel
     # a tuple, so that the description is immutable.
     frames_shape: tuple[int, ...] = dataclasses.field(default=(), kw_only=True)
+    step_id: str | None = dataclasses.field(default=None, kw_only=True)
+    is_sum: bool = dataclasses.field(default=False, kw_only=True)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1132,9 +1177,9 @@ class ExecutorDeviceDescription:
 class ExecutorAcquisitionDescription:
     """An acquisition which the executor backend runs, as the panel's method component describes it.
 
-    step: the step of the acquisition. Each result holds the frames at the values of a parameterized step one after another.
+    step: the step of the acquisition. A result of every step holds the frames of the steps one after another.
     title_base: the start of the title of each result, such as "Sequence".
-    results: the result of each channel of the executors.
+    results: the results of the acquisition, in the order of their data items.
     """
 
     step: AcquisitionDescription.AcquisitionStep
@@ -2725,7 +2770,9 @@ class ExecutorAcquisitionBackend(AcquisitionBackend):
         if not description:
             return TimeSpaceUsage(None, None)
         plan_estimate = AcquisitionPlan.estimate_plan(description.step)
-        return TimeSpaceUsage(plan_estimate.duration, plan_estimate.storage_bytes)
+        # the processing network makes the sums, so the estimate of the plan doesn't count them. each is one float32 frame.
+        sum_bytes = sum(math.prod(plan_estimate.channel_footprints[result.channel].data_shape[1:]) * numpy.dtype(numpy.float32).itemsize for result in description.results if result.is_sum)
+        return TimeSpaceUsage(plan_estimate.duration, plan_estimate.storage_bytes + sum_bytes)
 
     def get_unsupported_reason(self, device_component: AcquisitionDeviceComponentHandler, method_component: AcquisitionMethodComponentHandler) -> str | None:
         if not self.__get_description(device_component, method_component):
@@ -2752,22 +2799,27 @@ class ExecutorAcquisitionBackend(AcquisitionBackend):
         logger = logging.getLogger("acquisition")
         logger.debug(f"{title}: the executor backend runs the acquisition.")
 
-        # the data item of each channel takes its shape from the footprints of the estimate. the estimate builds the
-        # executors, so that a failure to build raises from start_acquisition before the run starts.
+        # the data item of each result takes the shape of a frame from the footprint of its channel. the estimate builds
+        # the executors, so that a failure to build raises from start_acquisition before the run starts.
         channel_footprints = AcquisitionPlan.estimate_plan(step).channel_footprints
 
-        # the processing network places the frames of each step after those of the steps before it, converts them to the
-        # result of an acquisition, and writes them into the sink of the channel's data item.
+        # the processing network writes the frames of each result into the sink of its data item, placing the frames of
+        # each step after those of the earlier steps for a result of every step, and summing them for a sum.
         processing_network = ProcessingNetwork.ProcessingNetwork()
-        sinks = dict[AcquisitionExecutor.ExecutorChannel, ProcessingNetwork.DataItemAssembledDataSink]()
+        sinks = list[ProcessingNetwork.DataItemAssembledDataSink]()
         for result in description.results:
             sink = ProcessingNetwork.DataItemAssembledDataSink(document_model)
             transform_node = ProcessingNetwork.TransformNode(functools.partial(_make_result_update, result.frames_shape))
             transform_node.connect(ProcessingNetwork.ExitNode(sink))
-            placement_node = ProcessingNetwork.StepPlacementNode(functools.partial(_get_frame_offset, step), channel_footprints[result.channel].data_shape)
-            placement_node.connect(transform_node)
-            processing_network.add_route(placement_node, result.channel)
-            sinks[result.channel] = sink
+            route_node: ProcessingNetwork.ProcessingNode = transform_node
+            if result.is_sum:
+                route_node = ProcessingNetwork.SumNode()
+                route_node.connect(transform_node)
+            elif result.step_id is None:
+                route_node = ProcessingNetwork.StepPlacementNode(functools.partial(_get_frame_offset, step), channel_footprints[result.channel].data_shape)
+                route_node.connect(transform_node)
+            processing_network.add_route(route_node, result.channel, step_id=result.step_id)
+            sinks.append(sink)
 
         run = AcquisitionPlan.AcquisitionRun(step, processing_network)
         acquisition = ExecutorPanelAcquisition(run)
@@ -2800,7 +2852,7 @@ class ExecutorAcquisitionBackend(AcquisitionBackend):
         # so that they take its acquisition index, and before the run's task, so that they exist before its first update.
         def create_data_items() -> None:
             acquisition_index = Acquisition.session_manager.get_project_acquisition_index(document_model)
-            for result in description.results:
+            for result, sink in zip(description.results, sinks):
                 data_metadata = _make_result_data_metadata(result.frames_shape, channel_footprints[result.channel])
                 large_format = bool(numpy.prod(data_metadata.data_shape, dtype=numpy.int64) > 2048 ** 2 * 10)
                 data_item = DataItem.DataItem(large_format=large_format)
@@ -2810,7 +2862,7 @@ class ExecutorAcquisitionBackend(AcquisitionBackend):
                 session_metadata_dict = ApplicationData.get_session_metadata_dict()
                 Acquisition.session_manager.update_session_metadata_dict(document_model, session_metadata_dict)
                 data_item.session_metadata = session_metadata_dict
-                sinks[result.channel].begin(data_item)
+                sink.begin(data_item)
                 Facade.DocumentWindow(document_controller).display_data_item(Facade.DataItem(data_item))
                 acquisition._data_item_map[result.key] = data_item
 
