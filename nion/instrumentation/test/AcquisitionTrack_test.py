@@ -227,6 +227,25 @@ class TestAcquisitionTrackClass(unittest.TestCase):
         self.assertTrue(track.is_aborted)
         self.assertEqual(["track"], track_finished_ids)
 
+    def test_step_finished_event_fires_for_each_finished_step(self) -> None:
+        # the third step doesn't finish, so only the abort ends it.
+        executors = [FakeExecutor("camera"), FakeExecutor("camera"), FakeExecutor("camera", 100, stall_after=0)]
+        track = AcquisitionTrack.AcquisitionTrack("track", [AcquisitionTrack.TrackEntry(str(index), lambda executor=executor: executor) for index, executor in enumerate(executors)])
+        orchestrator = AcquisitionOrchestrator.AcquisitionOrchestrator([track], tick_interval=0.001)
+        finished_steps = list[tuple[str, str]]()
+        # the listener delivers the events until the test ends.
+        listener = orchestrator.step_finished_event.listen(lambda track_id, step_id: finished_steps.append((track_id, step_id)))
+
+        async def abort_during_the_third_step() -> None:
+            run_task = asyncio.ensure_future(orchestrator.run())
+            while not executors[2].is_started:
+                await asyncio.sleep(0.001)
+            orchestrator.abort()
+            await run_task
+
+        run_with_timeout(abort_during_the_third_step())
+        self.assertEqual([("track", "0"), ("track", "1")], finished_steps)
+
     def test_abort_while_a_step_prepares_skips_its_start(self) -> None:
         # a device which is slow to prepare isn't started once the acquisition aborts.
         resume_event = threading.Event()

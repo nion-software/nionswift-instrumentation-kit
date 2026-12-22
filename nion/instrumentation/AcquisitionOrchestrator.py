@@ -1,7 +1,8 @@
 """An orchestrator, which runs acquisition tracks side by side on the event loop.
 
 The orchestrator ticks each track in an asyncio task of its own, so that each track proceeds at its own pace. It relays
-the updates of every track, addressed by track and step, and fires its track finished event as each track ends.
+the updates and the step finished events of every track, addressed by track and step, and fires its track finished
+event as each track ends.
 
 A failure in any track, or one which another object reports through report_error, aborts every track.
 
@@ -34,10 +35,14 @@ class AcquisitionOrchestrator:
         # fires (track_id, step_id, AcquisitionUpdate) for each update of each track.
         self.update_ready_event = Event.Event()
 
+        # fires (track_id, step_id) once for each step of each track, when the executor of the step finishes.
+        self.step_finished_event = Event.Event()
+
         # fires (track_id) once for each track, when it ends.
         self.track_finished_event = Event.Event()
 
         self.__listeners = [track.update_ready_event.listen(functools.partial(self.__handle_update, track.track_id)) for track in self.__tracks]
+        self.__listeners += [track.step_finished_event.listen(functools.partial(self.__handle_step_finished, track.track_id)) for track in self.__tracks]
         self.__listeners += [track.track_finished_event.listen(self.__handle_track_finished) for track in self.__tracks]
 
     async def run(self) -> None:
@@ -108,6 +113,9 @@ class AcquisitionOrchestrator:
 
     def __handle_update(self, track_id: str, step_id: str, update: AcquisitionExecutor.AcquisitionUpdate) -> None:
         self.update_ready_event.fire(track_id, step_id, update)
+
+    def __handle_step_finished(self, track_id: str, step_id: str) -> None:
+        self.step_finished_event.fire(track_id, step_id)
 
     def __handle_track_finished(self, track_id: str) -> None:
         self.track_finished_event.fire(track_id)

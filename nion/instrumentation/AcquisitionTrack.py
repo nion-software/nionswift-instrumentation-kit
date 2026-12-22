@@ -7,7 +7,8 @@ several tracks make progress side by side.
 
 A track may change controls of the instrument before a step, and restores those controls when the track ends.
 
-A track ends once, when its last step finishes, when it aborts, or when a step fails, and then fires its track finished
+A track fires its step finished event as each step finishes, and doesn't fire it for a step which aborts or fails. A
+track ends once, when its last step finishes, when it aborts, or when a step fails, and then fires its track finished
 event.
 
 This module is experimental. Its interface may change from one release to the next.
@@ -123,6 +124,9 @@ class AcquisitionTrack:
         # fires (step_id, AcquisitionUpdate) for each update of the executor of a step.
         self.update_ready_event = Event.Event()
 
+        # fires (step_id) once for each step whose executor finishes, after the executor's finish returns.
+        self.step_finished_event = Event.Event()
+
         # fires (track_id) once, when the track ends.
         self.track_finished_event = Event.Event()
 
@@ -198,6 +202,7 @@ class AcquisitionTrack:
             self.__executor = None
             self.__executor_listener = None
             self.__step_index += 1
+            self.step_finished_event.fire(self.__step_id)
             if self.__step_index == len(self.__steps):
                 await self.__end(is_aborted=False)
 
