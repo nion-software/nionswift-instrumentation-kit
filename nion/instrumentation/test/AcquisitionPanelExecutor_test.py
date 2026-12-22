@@ -1477,6 +1477,28 @@ class TestAcquisitionPanelExecutorClass(unittest.TestCase):
             self.assertEqual(2, len(exposures), "the sections went on after the button was pressed again")
             self.assertEqual(-20.0, test_context.instrument.GetVal("EELS_MagneticShift_Offset"), "the cancelled sections didn't restore the energy offset")
 
+    def test_camera_multiple_finishes_each_section_when_it_ends(self) -> None:
+        test_context, camera = self.__frame_index_test_context()
+        simulator = camera.frame_index_simulator
+        # the camera pauses during the first frame of the second section.
+        simulator.pause_frame_index = 2
+        with test_context, backend_choice_feature_enabled():
+            document_controller = test_context.document_controller
+            with acquisition_panel(document_controller) as panel:
+                panel._use_executor_backend = True
+                panel._activate_camera_acquire(test_context.camera_hardware_source.hardware_source_id, "ronchigram", 0.005)
+                panel._activate_multiple_acquire([AcquisitionPanel.MultipleAcquireEntry(5.0, 0.005, 2, True), AcquisitionPanel.MultipleAcquireEntry(10.0, 0.005, 2, True)])
+                acquisition_controller = panel._acquisition_controller
+                acquisition_controller.handle_button(typing.cast(typing.Any, None))
+                try:
+                    self.assertTrue(run_periodic_until(document_controller, simulator.paused_event.is_set, 10.0), "the camera didn't reach its pause")
+                    is_live_by_title = {data_item.title: data_item.is_live for data_item in document_controller.document_model.data_items}
+                finally:
+                    simulator.resume_event.set()
+                self.assertTrue(run_periodic_until(document_controller, lambda: not acquisition_controller.is_acquiring_model.value), "the sections didn't finish")
+            expected_is_live_by_title = {"Multiple 1 / 2 Ronchigram 1": False, "Multiple 1 / 2 Sum 1": False, "Multiple 2 / 2 Ronchigram 1": True, "Multiple 2 / 2 Sum 1": True}
+            self.assertEqual(expected_is_live_by_title, is_live_by_title, "the first section's data items stayed live after it ended, or the second section's weren't live while it acquired")
+
     def test_multiple_exposure_edit_updates_the_estimate(self) -> None:
         test_context, _ = self.__frame_index_test_context()
         with test_context, backend_choice_feature_enabled():
