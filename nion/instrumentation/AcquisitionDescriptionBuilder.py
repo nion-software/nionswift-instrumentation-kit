@@ -27,12 +27,13 @@ def build_track_entries(step: AcquisitionDescription.AcquisitionStep) -> Acquisi
     """Return the track entries which run the step.
 
     When the step is a unit step, its track entry has the step id "0". A parameterized step has a track entry for each of its
-    values, in order, and the entry of the value at index k has the step id str(k).
+    values, and a composite step for each of its unit steps, in order, and the entry at index k has the step id str(k).
 
-    The returned entries make the track entry of each value as the track reads it, and resolve the devices of the value's
-    unit step as they make the entry. The builder makes the entry of the first value at once, so that a step which it
-    refuses raises here. A device which isn't available when the track reaches a later value fails the track. The builder
-    builds a unit step of a scan and a camera with the camera's clock as a synchronized scan.
+    The returned entries make the track entry of each value of a parameterized step as the track reads it, and resolve the
+    devices of the value's unit step as they make the entry. The builder makes the entry of the first value at once, so that
+    a step which it refuses raises here. A device which isn't available when the track reaches a later value fails the
+    track. The builder makes the entries of a composite step at once. The builder builds a unit step of a scan and a
+    camera with the camera's clock as a synchronized scan.
 
     Raises ValueError if a unit step has a scan and a camera without the camera's clock or with a burst count other than
     one; if it has more than one camera; if a camera spec doesn't list exactly one channel; if a device isn't available;
@@ -48,8 +49,10 @@ class _TrackEntries:
 
     def __init__(self, step: AcquisitionDescription.AcquisitionStep) -> None:
         self.__step = step
-        # every value has the same devices, so the entry of the first value shows whether the builder refuses the step.
-        self.__first_entry = _build_track_entry(step.get_unit_step(0), "0")
+        # every value of a parameterized step has the same devices, so the entry of the first value shows whether the
+        # builder refuses the step. the unit steps of a composite step differ, and the builder makes each entry here.
+        entry_count = step.unit_step_count if isinstance(step, AcquisitionDescription.CompositeStep) else 1
+        self.__entries = [_build_track_entry(step.get_unit_step(index), str(index)) for index in range(entry_count)]
 
     def __len__(self) -> int:
         return self.__step.unit_step_count
@@ -58,8 +61,8 @@ class _TrackEntries:
         # a unit step returns itself at any index, so the entries refuse an index out of range here.
         if not 0 <= index < len(self):
             raise IndexError(index)
-        if index == 0:
-            return self.__first_entry
+        if index < len(self.__entries):
+            return self.__entries[index]
         return _build_track_entry(self.__step.get_unit_step(index), str(index))
 
 

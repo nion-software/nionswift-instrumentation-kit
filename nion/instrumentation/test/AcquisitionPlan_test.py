@@ -1,4 +1,5 @@
 import asyncio
+import dataclasses
 import time
 import typing
 import unittest
@@ -83,6 +84,20 @@ class TestAcquisitionPlanClass(unittest.TestCase):
             self.assertAlmostEqual(0.63, estimate.duration, msg="the estimate has the wrong time for the values")
             # six frames of float32 pixels.
             self.assertEqual(6 * height * width * 4, estimate.storage_bytes, "the estimate has the wrong size for the values")
+
+    def test_estimate_plan_of_a_composite_step(self) -> None:
+        with AcquisitionTestContext.test_context() as test_context:
+            camera_hardware_source = test_context.camera_hardware_source
+            height, width = camera_hardware_source.get_expected_dimensions(camera_hardware_source.get_current_frame_parameters())
+            # two frames at 5 ms, and then three frames at 10 ms after a change of the defocus.
+            second_step = dataclasses.replace(make_camera_sequence_step(camera_hardware_source, 10, 3), controls=(AcquisitionDescription.ControlValue("C10", (1e-9,), 0.0),))
+            estimate = AcquisitionPlan.estimate_plan(AcquisitionDescription.CompositeStep((make_camera_sequence_step(camera_hardware_source, 5, 2), second_step)))
+            # the exposure of each frame, and 0.2 s to change the defocus.
+            self.assertAlmostEqual(0.24, estimate.duration, msg="the estimate has the wrong time for the unit steps")
+            # five frames of float32 pixels, one after another.
+            channel = AcquisitionExecutor.ExecutorChannel(camera_hardware_source.hardware_source_id)
+            self.assertEqual((5, height, width), estimate.channel_footprints[channel].data_shape, "the estimate has the wrong footprint for the unit steps")
+            self.assertEqual(5 * height * width * 4, estimate.storage_bytes, "the estimate has the wrong size for the unit steps")
 
     def test_acquisition_run_acquires_every_frame_and_finishes(self) -> None:
         with AcquisitionTestContext.test_context() as test_context:

@@ -143,6 +143,51 @@ class TestAcquisitionDescriptionBuilderClass(unittest.TestCase):
             self.assertEqual([501.0, 501.0, 503.0, 503.0], defocus_values, "a frame didn't have the defocus of its value")
             self.assertEqual(500.0, round(test_context.instrument.GetVal("C10") * 1e9, 6), "the acquisition didn't restore the defocus")
 
+    def test_composite_step_acquires_each_unit_step(self) -> None:
+        configuration = AcquisitionTestContextConfiguration.AcquisitionTestContextConfiguration()
+        configuration.ronchigram_camera_device.close()
+        camera = AcquisitionTestContextConfiguration.FrameIndexCamera(configuration.ronchigram_camera_device_id, configuration.instrument)
+        configuration.ronchigram_camera_device = camera
+        frame_settings = list[tuple[float, float]]()
+        camera.frame_index_simulator.on_frame_begun = lambda exposure: frame_settings.append((round(exposure, 6), round(configuration.instrument.GetVal("C10") * 1e9, 6)))
+        with AcquisitionTestContext.test_context(configuration) as test_context:
+            camera_hardware_source = test_context.camera_hardware_source
+            frame_parameters = camera_hardware_source.get_current_frame_parameters()
+            channel_specs = (AcquisitionDescription.ChannelSpec(None),)
+            frame_parameters.exposure_ms = 5
+            first_camera_spec = AcquisitionDescription.CameraSpec(camera_hardware_source.hardware_source_id, frame_parameters.as_dict(), channel_specs)
+            frame_parameters.exposure_ms = 10
+            second_camera_spec = AcquisitionDescription.CameraSpec(camera_hardware_source.hardware_source_id, frame_parameters.as_dict(), channel_specs)
+            # two frames at 5 ms and 1 nm from the defocus before the acquisition, and then one frame at 10 ms and 3 nm.
+            composite_step = AcquisitionDescription.CompositeStep((
+                AcquisitionDescription.UnitStep((first_camera_spec,), 2, controls=(AcquisitionDescription.ControlValue("C10", (1e-9,), 0.0),)),
+                AcquisitionDescription.UnitStep((second_camera_spec,), 1, controls=(AcquisitionDescription.ControlValue("C10", (3e-9,), 0.0),)),
+            ))
+            track = AcquisitionTrack.AcquisitionTrack("camera", AcquisitionDescriptionBuilder.build_track_entries(composite_step))
+            orchestrator = AcquisitionOrchestrator.AcquisitionOrchestrator([track], tick_interval=0.001)
+            channel = AcquisitionExecutor.ExecutorChannel(camera_hardware_source.hardware_source_id)
+            frame_counts = dict[str, int]()
+
+            def handle_update(track_id: str, step_id: str, update: AcquisitionExecutor.AcquisitionUpdate) -> None:
+                data_slice = update.channel_updates[channel].data_slice
+                frame_counts[step_id] = frame_counts.get(step_id, 0) + data_slice[0].stop - data_slice[0].start
+
+            # the listener delivers the updates until the test ends.
+            listener = orchestrator.update_ready_event.listen(handle_update)
+            asyncio.run(asyncio.wait_for(orchestrator.run(), 10.0))
+            self.assertEqual({"0": 2, "1": 1}, frame_counts, "the frames of a unit step didn't have the step id of the unit step")
+            # the instrument's defocus is 500 nm before the acquisition.
+            self.assertEqual([(0.005, 501.0), (0.005, 501.0), (0.01, 503.0)], frame_settings, "a frame didn't have the exposure and the defocus of its unit step")
+
+    def test_composite_step_with_a_refused_unit_step_is_refused(self) -> None:
+        # the builder takes a unit step of one camera, and refuses the second unit step before the first acquires.
+        with AcquisitionTestContext.test_context() as test_context:
+            camera_hardware_source = test_context.camera_hardware_source
+            camera_spec = AcquisitionDescription.CameraSpec(camera_hardware_source.hardware_source_id, camera_hardware_source.get_current_frame_parameters().as_dict(), (AcquisitionDescription.ChannelSpec(None),))
+            composite_step = AcquisitionDescription.CompositeStep((AcquisitionDescription.UnitStep((camera_spec,)), AcquisitionDescription.UnitStep((camera_spec, camera_spec))))
+            with self.assertRaisesRegex(ValueError, "2 cameras"):
+                AcquisitionDescriptionBuilder.build_track_entries(composite_step)
+
     def test_parameterized_step_of_a_missing_control_fails(self) -> None:
         with AcquisitionTestContext.test_context() as test_context:
             camera_hardware_source = test_context.camera_hardware_source
