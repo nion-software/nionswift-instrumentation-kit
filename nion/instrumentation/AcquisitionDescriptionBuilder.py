@@ -23,14 +23,16 @@ from nion.utils import Geometry
 from nion.utils import Registry
 
 
-def build_track_entries(step: AcquisitionDescription.AcquisitionStep) -> typing.Sequence[AcquisitionTrack.TrackEntry]:
+def build_track_entries(step: AcquisitionDescription.AcquisitionStep) -> AcquisitionTrack.TrackEntries:
     """Return the track entries which run the step.
 
     When the step is a unit step, its track entry has the step id "0". A parameterized step has a track entry for each of its
     values, in order, and the entry of the value at index k has the step id str(k).
 
-    The builder resolves the devices of each unit step when it builds the track entries, and builds their executors when
-    the track runs. The builder builds a unit step of a scan and a camera with the camera's clock as a synchronized scan.
+    The returned entries make the track entry of each value as the track reads it, and resolve the devices of the value's
+    unit step as they make the entry. The builder makes the entry of the first value at once, so that a step which it
+    refuses raises here. A device which isn't available when the track reaches a later value fails the track. The builder
+    builds a unit step of a scan and a camera with the camera's clock as a synchronized scan.
 
     Raises ValueError if a unit step has a scan and a camera without the camera's clock or with a burst count other than
     one; if it has more than one camera; if a camera spec doesn't list exactly one channel; if a device isn't available;
@@ -38,7 +40,27 @@ def build_track_entries(step: AcquisitionDescription.AcquisitionStep) -> typing.
     ValueError for a scan spec which lists no channel. A track fails when it changes a control which the instrument
     doesn't have.
     """
-    return [_build_track_entry(unit_step, str(index)) for index, unit_step in enumerate(step.unit_steps)]
+    return _TrackEntries(step)
+
+
+# the track entries of a step, made as the track reads them. see build_track_entries.
+class _TrackEntries:
+
+    def __init__(self, step: AcquisitionDescription.AcquisitionStep) -> None:
+        self.__step = step
+        # every value has the same devices, so the entry of the first value shows whether the builder refuses the step.
+        self.__first_entry = _build_track_entry(step.get_unit_step(0), "0")
+
+    def __len__(self) -> int:
+        return self.__step.unit_step_count
+
+    def __getitem__(self, index: int) -> AcquisitionTrack.TrackEntry:
+        # a unit step returns itself at any index, so the entries refuse an index out of range here.
+        if not 0 <= index < len(self):
+            raise IndexError(index)
+        if index == 0:
+            return self.__first_entry
+        return _build_track_entry(self.__step.get_unit_step(index), str(index))
 
 
 # return the track entry of the unit step, with the step id. see build_track_entries.

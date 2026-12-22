@@ -134,9 +134,13 @@ class UnitStep:
     controls: tuple[ControlValue, ...] = dataclasses.field(default=(), kw_only=True)
 
     @property
-    def unit_steps(self) -> typing.Sequence[UnitStep]:
-        """Return the step alone, so that a caller handles a unit step as a parameterized step of one value."""
-        return (self,)
+    def unit_step_count(self) -> int:
+        """Return 1, so that a caller handles a unit step as a parameterized step of one value."""
+        return 1
+
+    def get_unit_step(self, index: int) -> UnitStep:
+        """Return the step itself, as the unit step of its one value."""
+        return self
 
     @property
     def unit_step(self) -> UnitStep:
@@ -239,9 +243,13 @@ class ParameterizedStep:
     values: tuple[tuple[float, ...], ...]
 
     @property
-    def unit_steps(self) -> typing.Sequence[UnitStep]:
-        """Return the unit step at each value, in order."""
-        return tuple(self.parameter.apply(self.unit_step, value) for value in self.values)
+    def unit_step_count(self) -> int:
+        """Return the count of values, which is the count of unit steps."""
+        return len(self.values)
+
+    def get_unit_step(self, index: int) -> UnitStep:
+        """Return the unit step of the value at the index."""
+        return self.parameter.apply(self.unit_step, self.values[index])
 
     def __post_init__(self) -> None:
         if not self.values:

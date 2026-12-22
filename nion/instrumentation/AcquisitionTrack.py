@@ -1,9 +1,9 @@
 """Acquisition tracks, each of which runs the executors of a sequence of steps, one at a time.
 
-A track builds the executor of a step only when the step runs, and runs it to its end before it builds the next. An
-orchestrator drives a track by calling its tick method repeatedly on the event loop. Each tick does at most one slow
-operation, such as preparing an executor, and runs it on a worker thread, so that several tracks make progress side by
-side.
+A track reads the entry of a step once, when the step starts, builds the step's executor, and runs the executor to its
+end before it starts the next step. An orchestrator drives a track by calling its tick method repeatedly on the event
+loop. Each tick does at most one slow operation, such as preparing an executor, and runs it on a worker thread, so that
+several tracks make progress side by side.
 
 A track may change controls of the instrument before a step, and restores those controls when the track ends.
 
@@ -78,18 +78,38 @@ class TrackEntry:
     controls: tuple[ControlChange, ...] = ()
 
 
-class AcquisitionTrack:
-    """Runs the executors of a sequence of steps, one at a time, each to its end."""
+class TrackEntries(typing.Protocol):
+    """The entries of the steps of a track, such as a list of entries, or an object which makes each entry when it is read."""
 
-    def __init__(self, track_id: str, steps: typing.Sequence[TrackEntry]) -> None:
+    def __len__(self) -> int:
+        """Return the count of entries."""
+        ...
+
+    def __getitem__(self, index: int) -> TrackEntry:
+        """Return the entry at the index, from 0 to the count less one.
+
+        The track reads an entry during a tick, on the thread of the event loop, so a slow read holds up every track.
+        """
+        ...
+
+
+class AcquisitionTrack:
+    """Runs the executors of a sequence of steps, one at a time, each to its end.
+
+    The track holds the entries without copying them.
+    """
+
+    def __init__(self, track_id: str, steps: TrackEntries) -> None:
         self.track_id = track_id
-        self.__steps = tuple(steps)
+        self.__steps = steps
         self.__step_index = 0
         self.__is_abort_requested = False
         self.__is_aborted = False
         self.__is_finished = False
 
-        # the executor of the current step, the listener to its updates, and the time of its latest progress.
+        # the step id and the executor of the current step, the listener to its updates, and the time of its latest
+        # progress.
+        self.__step_id = str()
         self.__executor: AcquisitionExecutor.AcquisitionExecutor | None = None
         self.__executor_listener: Event.EventListener | None = None
         self.__progress_time = 0.0
@@ -172,7 +192,7 @@ class AcquisitionTrack:
         # between calls to advance, which returns without waiting for the devices.
         timeout = executor.timeout
         if timeout is not None and time.monotonic() - self.__progress_time > timeout:
-            raise AcquisitionExecutor.AcquisitionTimeoutError(f"{self.track_id}: step {self.__steps[self.__step_index].step_id} made no progress for {timeout:.1f} s.")
+            raise AcquisitionExecutor.AcquisitionTimeoutError(f"{self.track_id}: step {self.__step_id} made no progress for {timeout:.1f} s.")
         if executor.advance():
             await self.__call_in_worker(executor.finish)
             self.__executor = None
@@ -184,6 +204,7 @@ class AcquisitionTrack:
     async def __start_step(self, step: TrackEntry) -> None:
         # before a step, the track returns each control which the step doesn't list to its start value with an offset of
         # 0, in the reverse order of the first changes, and only if the control's latest offset isn't zero.
+        self.__step_id = step.step_id
         listed_control_ids = {control_change.control.control_id for control_change in step.controls}
         control_changes = [ControlChange(control, (0.0,) * len(start_value)) for control_id, (control, start_value) in reversed(self.__start_values.items())
                            if control_id not in listed_control_ids and any(self.__offsets.get(control_id, ()))]
