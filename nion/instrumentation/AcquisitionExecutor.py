@@ -22,7 +22,7 @@ import numpy.typing
 from nion.data import DataAndMetadata
 from nion.utils import Event
 
-# the data of an update is an array of any element type.
+# the array of an update's source data, and its new data, have any element type.
 _NDArray = numpy.typing.NDArray[typing.Any]
 SliceType = tuple[slice, ...]
 
@@ -54,11 +54,38 @@ class SourceLayout:
     flyback_pixels: int
 
 
+class SourceData:
+    """The data of a channel as the device delivers it, whose values only ChannelUpdate.get_new_data reads.
+
+    The source data holds the array without copying it, and gives its shape and data type.
+    """
+
+    def __init__(self, array: _NDArray) -> None:
+        # the array, with a single underscore since ChannelUpdate.get_new_data reads it.
+        self._array = array
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        """Return the shape of the data."""
+        return self._array.shape
+
+    @property
+    def ndim(self) -> int:
+        """Return the number of axes of the data."""
+        return self._array.ndim
+
+    # the data has any element type.
+    @property
+    def dtype(self) -> numpy.dtype[typing.Any]:
+        """Return the data type of the data."""
+        return self._array.dtype
+
+
 @dataclasses.dataclass(frozen=True, eq=False, repr=False)
 class ChannelUpdate:
     """The new data of one channel in an update.
 
-    data: the array of the channel's data, which may hold only the part which has arrived, and which the device may go on
+    data: the source data of the channel, which may hold only the part which has arrived, and which the device may go on
     writing outside of the new data.
     data_slice: the part of the data which is new in this update. with a source layout, it is the rows and columns of the
     new pixels of the scan, followed by the axes of their frames.
@@ -68,7 +95,7 @@ class ChannelUpdate:
     directly.
     """
 
-    data: _NDArray
+    data: SourceData
     data_slice: SliceType
     dest_slice: SliceType | None
     metadata: DataAndMetadata.DataMetadata
@@ -84,12 +111,12 @@ class ChannelUpdate:
         the data slice selects, without the flyback frames. The new data has the axes of the destination slice: one with
         more axes than the data slice adds leading axes of length 1, and one with fewer removes leading axes of length 1.
 
-        The new data of a NumPy array is a view.
+        The new data is a view of the array of the source data.
 
         Raises ValueError for a data slice of several rows of flat data which ends within the last of them, and for a
         destination slice which would remove an axis whose length isn't 1.
         """
-        data = self.data
+        data = self.data._array
         data_slice = self.data_slice
         source_layout = self.source_layout
         if source_layout is None:

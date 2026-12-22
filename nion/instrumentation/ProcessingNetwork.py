@@ -24,7 +24,7 @@ from nion.swift.model import DataItem
 from nion.swift.model import DocumentModel
 from nion.utils import Event
 
-# the data of an update is an array of any element type.
+# the new data of an update is an array of any element type.
 _NDArray = numpy.typing.NDArray[typing.Any]
 
 

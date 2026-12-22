@@ -89,7 +89,7 @@ When the track ends, whether it completes, aborts or fails, it returns each chan
 
 ## The processing network
 
-`ChannelUpdate.get_new_data` returns the new data of an update, which for data with a source layout is the frames of the new pixels without the flyback frames. For a NumPy array it is a view. `ExitNode` gives its sink only the new data, so for a device whose data is `float32`, the sink's write into the result is the one copy between the device and storage. The size of the device's data doesn't affect the cost of an update.
+The data of a `ChannelUpdate` is `SourceData`, which holds the device's array and gives its shape and data type but not its values. `ChannelUpdate.get_new_data` is the one reader of the values. It returns the new data of an update as a view of the array, with the axes of the update's destination. For data with a source layout, the new data is the frames of the new pixels without the flyback frames. A node which indexes the data of an update fails type checking. `ExitNode` gives its sink only the new data, and `DataItemAssembledDataSink` converts new data of another data type to the result's data type as it writes it. So for a device whose data has the result's data type, the sink's write into the result is the one copy between the device and storage. The size of the device's data doesn't affect the cost of an update.
 
 Each node receives the step id of each update. `StepPlacementNode` places the data of several steps, such as the unit step of a parameterized step at each value, in one result, each at its own offset in one or more leading axes. The node computes each offset from the step id, so its size doesn't grow with the count of steps. The result has the metadata of the latest update, and `ExitNode` writes only the new data of each step, as it does for a single step.
 
@@ -107,7 +107,7 @@ The camera component describes images, EELS spectra which the camera sums from i
 
 To start an acquisition, the backend:
 
-- builds a processing network with a `TransformNode`, which turns the leading axis of the frames into a sequence axis with an empty calibration, removes it for a single frame, or replaces it with the rows and columns of a grid. The node also keeps a camera scan's collection axes and gives the result the data type `float32`, converting only the new data of a device of another data type. The `TransformNode` is followed by an `ExitNode` with a `DataItemAssembledDataSink`;
+- builds a processing network with a `TransformNode`, which turns the leading axis of the frames into a sequence axis with an empty calibration, removes it for a single frame, or replaces it with the rows and columns of a grid. For a single frame or a grid, the node changes the destination of each update. The node also keeps a camera scan's collection axes and gives the result the data type `float32`. The `TransformNode` is followed by an `ExitNode` with a `DataItemAssembledDataSink`;
 - routes each channel's updates first through a `StepPlacementNode`, which places the frames at each value after the frames at the earlier values, and then through the `TransformNode`;
 - stops a playing view of each camera and scan of the unit steps, and restarts it once the acquisition ends;
 - creates the data items in a callback on the event loop, from the footprints of the estimate, whose leading axis holds the frames at every value, so that they exist before the first frame and take the acquisition index which the controller begins after the backend returns;

@@ -24,7 +24,7 @@ def run_with_timeout(coroutine: typing.Awaitable[None]) -> None:
 # return an update of the whole data.
 def make_channel_update(data: numpy.typing.NDArray[typing.Any]) -> AcquisitionExecutor.ChannelUpdate:
     data_slice = (slice(None),) * data.ndim
-    return AcquisitionExecutor.ChannelUpdate(data, data_slice, None, DataAndMetadata.DataMetadata(data_shape=data.shape, data_dtype=data.dtype))
+    return AcquisitionExecutor.ChannelUpdate(AcquisitionExecutor.SourceData(data), data_slice, None, DataAndMetadata.DataMetadata(data_shape=data.shape, data_dtype=data.dtype))
 
 
 # a sink which stores the result in an array, allocated by its first update, and records whether it finished.
@@ -130,7 +130,7 @@ class TestProcessingNetworkClass(unittest.TestCase):
         exit_node = ProcessingNetwork.ExitNode(sink)
         for rows, columns in ((slice(0, 2), slice(0, 3)), (slice(2, 3), slice(0, 2))):
             data_slice = (rows, columns, slice(None))
-            channel_update = AcquisitionExecutor.ChannelUpdate(frames, data_slice, (slice(0, 1),) + data_slice, data_metadata, AcquisitionExecutor.SourceLayout(4, 1))
+            channel_update = AcquisitionExecutor.ChannelUpdate(AcquisitionExecutor.SourceData(frames), data_slice, (slice(0, 1),) + data_slice, data_metadata, AcquisitionExecutor.SourceLayout(4, 1))
             exit_node.receive("0", CHANNEL, channel_update, False)
         expected_data = numpy.broadcast_to(numpy.array([[1, 2, 3], [5, 6, 7], [9, 10, 0]], numpy.float32)[numpy.newaxis, :, :, numpy.newaxis], (1, 3, 3, 4))
         assert sink.data is not None
@@ -151,7 +151,7 @@ class TestProcessingNetworkClass(unittest.TestCase):
         for step_id, frames in zip(offsets, step_frames):
             for rows in (slice(0, 1), slice(1, 2)):
                 data_slice = (rows, slice(0, 3), slice(None))
-                channel_update = AcquisitionExecutor.ChannelUpdate(frames, data_slice, (slice(0, 1),) + data_slice, data_metadata, AcquisitionExecutor.SourceLayout(4, 1))
+                channel_update = AcquisitionExecutor.ChannelUpdate(AcquisitionExecutor.SourceData(frames), data_slice, (slice(0, 1),) + data_slice, data_metadata, AcquisitionExecutor.SourceLayout(4, 1))
                 placement_node.receive(step_id, CHANNEL, channel_update, rows.stop == 2)
         pixels = [[[1, 2, 3], [5, 6, 7], [11, 12, 13], [15, 16, 17]], [[21, 22, 23], [25, 26, 27], [31, 32, 33], [35, 36, 37]]]
         expected_data = numpy.broadcast_to(numpy.array(pixels, numpy.float32)[:, :, :, numpy.newaxis], (2, 4, 3, 4))
