@@ -27,7 +27,8 @@ def make_channel_update(data: numpy.typing.NDArray[typing.Any]) -> AcquisitionEx
     return AcquisitionExecutor.ChannelUpdate(AcquisitionExecutor.SourceData(data), data_slice, None, DataAndMetadata.DataMetadata(data_shape=data.shape, data_dtype=data.dtype))
 
 
-# a sink which stores the result in an array, allocated by its first update, and records whether it finished.
+# a sink which stores the result in an array, allocated by its first update, and records whether it finished. it raises
+# for an update after it finishes, so that a run which finishes a result too early fails.
 class NumpyAssembledDataSink(ProcessingNetwork.AssembledDataSink):
 
     def __init__(self) -> None:
@@ -37,6 +38,8 @@ class NumpyAssembledDataSink(ProcessingNetwork.AssembledDataSink):
 
     def update(self, data: numpy.typing.NDArray[typing.Any], src_slice: AcquisitionExecutor.SliceType, dest_slice: AcquisitionExecutor.SliceType,
                data_metadata: DataAndMetadata.DataMetadata, is_complete: bool) -> None:
+        if self.is_finished:
+            raise RuntimeError("The sink received an update after it finished.")
         if self.data is None:
             self.data = numpy.zeros(data_metadata.data_shape, data_metadata.data_dtype)
         self.data[dest_slice] = data[src_slice]
@@ -114,6 +117,34 @@ class TestProcessingNetworkClass(unittest.TestCase):
         processing_network.detach()
         self.assertTrue(numpy.array_equal(numpy.full((2, 2), 1.0), sinks[0].data), "the result of the first step holds the data of another step")
         self.assertTrue(numpy.array_equal(numpy.full((2, 2), 2.0), sinks[1].data), "the result of the second step holds the data of another step")
+
+    def test_result_of_two_steps_finishes_after_both(self) -> None:
+        # the result is the sum of the frames of both steps.
+        sink = NumpyAssembledDataSink()
+        sum_node = ProcessingNetwork.SumNode()
+        sum_node.connect(ProcessingNetwork.ExitNode(sink))
+        processing_network = ProcessingNetwork.ProcessingNetwork()
+        for step_id in ("0", "1"):
+            processing_network.add_route(sum_node, CHANNEL, step_id=step_id)
+        track = AcquisitionTrack.AcquisitionTrack("camera", [AcquisitionTrack.TrackEntry("0", lambda: FakeExecutor("camera", 1)), AcquisitionTrack.TrackEntry("1", lambda: FakeExecutor("camera", 1, 2.0))])
+        orchestrator = AcquisitionOrchestrator.AcquisitionOrchestrator([track], tick_interval=0.001)
+        processing_network.attach(orchestrator)
+        run_with_timeout(orchestrator.run())
+        processing_network.detach()
+        self.assertEqual(2, len(sink.updated_data), "the result didn't receive the data of both steps")
+        self.assertTrue(sink.is_finished)
+
+    def test_result_of_every_step_finishes_when_the_track_ends(self) -> None:
+        sink = NumpyAssembledDataSink()
+        processing_network = ProcessingNetwork.ProcessingNetwork()
+        processing_network.add_route(ProcessingNetwork.ExitNode(sink), CHANNEL)
+        track = AcquisitionTrack.AcquisitionTrack("camera", [AcquisitionTrack.TrackEntry("0", lambda: FakeExecutor("camera", 1)), AcquisitionTrack.TrackEntry("1", lambda: FakeExecutor("camera", 1, 2.0))])
+        orchestrator = AcquisitionOrchestrator.AcquisitionOrchestrator([track], tick_interval=0.001)
+        processing_network.attach(orchestrator)
+        run_with_timeout(orchestrator.run())
+        processing_network.detach()
+        self.assertEqual(2, len(sink.updated_data), "the result didn't receive the data of both steps")
+        self.assertTrue(sink.is_finished)
 
     def test_sum_node_sums_the_frames_of_every_update(self) -> None:
         sink = NumpyAssembledDataSink()

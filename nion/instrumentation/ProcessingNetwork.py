@@ -35,6 +35,11 @@ class ProcessingNode(abc.ABC):
     def __init__(self) -> None:
         self.__children = list[ProcessingNode]()
 
+    @property
+    def children(self) -> typing.Sequence[ProcessingNode]:
+        """Return the nodes connected to this node."""
+        return tuple(self.__children)
+
     def connect(self, child: ProcessingNode) -> None:
         """Connect the child node, so that it receives what this node forwards."""
         self.__children.append(child)
@@ -42,6 +47,13 @@ class ProcessingNode(abc.ABC):
     def receive(self, step_id: str, channel: AcquisitionExecutor.ExecutorChannel, channel_update: AcquisitionExecutor.ChannelUpdate, is_frame_complete: bool) -> None:
         """Receive the update of the channel from the step."""
         self._receive(step_id, channel, channel_update, is_frame_complete)
+
+    def step_finished(self, track_id: str, step_id: str) -> None:
+        """Receive the end of the step of the track, after the last update of the step.
+
+        The node doesn't forward it, since the network calls it on each node which receives it.
+        """
+        self._step_finished(track_id, step_id)
 
     def track_finished(self, track_id: str) -> None:
         """Receive the end of the track, whether it completed, aborted, or failed."""
@@ -53,6 +65,9 @@ class ProcessingNode(abc.ABC):
 
     @abc.abstractmethod
     def _receive(self, step_id: str, channel: AcquisitionExecutor.ExecutorChannel, channel_update: AcquisitionExecutor.ChannelUpdate, is_frame_complete: bool) -> None: ...
+
+    def _step_finished(self, track_id: str, step_id: str) -> None:
+        pass
 
     def _track_finished(self, track_id: str) -> None:
         for child in self.__children:
@@ -72,7 +87,7 @@ class AssembledDataSink(typing.Protocol):
         ...
 
     def finish(self) -> None:
-        """End the storage of the result, once no update follows."""
+        """End the storage of the result, once no update follows. A call after the first does nothing."""
         ...
 
 
@@ -112,8 +127,11 @@ class DataItemAssembledDataSink(AssembledDataSink):
 
     def finish(self) -> None:
         if self.__transaction is not None and self.__data_item is not None:
-            self.__transaction.close()
+            # the sink releases the transaction before closing it, so that a second finish doesn't close it again when
+            # the close raises.
+            transaction = self.__transaction
             self.__transaction = None
+            transaction.close()
             self.__document_model.end_data_item_live(self.__data_item)
             self.__data_item.decrement_data_ref_count()
 
@@ -130,7 +148,7 @@ class TransformNode(ProcessingNode):
 
 
 class ExitNode(ProcessingNode):
-    """A node which writes each update which it receives into its sink, and finishes the sink when the track ends."""
+    """A node which writes each update which it receives into its sink, and finishes the sink when it receives the end of a step or of a track."""
 
     def __init__(self, sink: AssembledDataSink) -> None:
         super().__init__()
@@ -142,6 +160,9 @@ class ExitNode(ProcessingNode):
         dest_slice = channel_update.dest_slice if channel_update.dest_slice is not None else channel_update.data_slice
         self.__sink.update(new_data, (slice(None),) * new_data.ndim, dest_slice, channel_update.metadata, is_frame_complete)
         self._forward(step_id, channel, channel_update, is_frame_complete)
+
+    def _step_finished(self, track_id: str, step_id: str) -> None:
+        self.__sink.finish()
 
     def _track_finished(self, track_id: str) -> None:
         self.__sink.finish()
@@ -247,7 +268,9 @@ class ProcessingNetwork:
     def add_route(self, node: ProcessingNode, channel: AcquisitionExecutor.ExecutorChannel, *, track_id: str | None = None, step_id: str | None = None) -> None:
         """Route the updates of the channel to the node, and the end of each track from which they come.
 
-        The track id limits the route to the updates of that track, and the step id to the updates of that step.
+        The track id limits the route to the updates of that track, and the step id to the updates of that step. A route
+        limited to a step also takes the end of the step to its node and to the nodes connected after it, except to a node
+        which also receives updates through another route.
         """
         self.__routes.append(_Route(channel, track_id, step_id, node))
 
@@ -256,6 +279,7 @@ class ProcessingNetwork:
         self.__orchestrator = orchestrator
         self.__listeners = [
             orchestrator.update_ready_event.listen(self.__handle_update),
+            orchestrator.step_finished_event.listen(self.__handle_step_finished),
             orchestrator.track_finished_event.listen(self.__handle_track_finished),
         ]
 
@@ -280,6 +304,26 @@ class ProcessingNetwork:
                         self.__report_error(exception)
                         return
 
+    def __handle_step_finished(self, track_id: str, step_id: str) -> None:
+        # a node which another route also reaches may receive further updates, so it doesn't receive the end of the
+        # step.
+        step_routes = list[_Route]()
+        other_routes = list[_Route]()
+        for route in self.__routes:
+            if route.step_id == step_id and route.track_id in (None, track_id):
+                step_routes.append(route)
+            else:
+                other_routes.append(route)
+        if not step_routes:
+            return
+        other_nodes = _get_reached_nodes(other_routes)
+        for node in _get_reached_nodes(step_routes):
+            if node not in other_nodes:
+                try:
+                    node.step_finished(track_id, step_id)
+                except Exception as exception:
+                    self.__report_error(exception)
+
     def __handle_track_finished(self, track_id: str) -> None:
         # a node with several routes receives the end of the track once.
         nodes = list[ProcessingNode]()
@@ -291,3 +335,16 @@ class ProcessingNetwork:
                 node.track_finished(track_id)
             except Exception as exception:
                 self.__report_error(exception)
+
+
+# return the node of each route and every node connected after it, each once.
+def _get_reached_nodes(routes: typing.Sequence[_Route]) -> typing.Mapping[ProcessingNode, None]:
+    # a dict, so that the nodes keep the order in which the walk reaches them.
+    reached_nodes = dict[ProcessingNode, None]()
+    pending_nodes = [route.node for route in routes]
+    while pending_nodes:
+        node = pending_nodes.pop()
+        if node not in reached_nodes:
+            reached_nodes[node] = None
+            pending_nodes.extend(node.children)
+    return reached_nodes

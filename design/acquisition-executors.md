@@ -14,7 +14,7 @@ AcquisitionDescription.py         UnitStep, ParameterizedStep, CompositeStep, Ca
         v
 AcquisitionTrack.py               TrackEntry(step_id, build, controls): the entries of a track, run one at a time
 AcquisitionOrchestrator.py        runs tracks side by side on the event loop
-        |  update_ready_event, track_finished_event
+        |  update_ready_event, step_finished_event, track_finished_event
         v
 ProcessingNetwork.py              routes each channel's updates through nodes into sinks
         v
@@ -77,6 +77,8 @@ A `UnitStep` of a scan and a camera with an `AcquisitionDescription.ClockSpec` o
 
 A track holds its entries without copying them, and reads the entry of a step when the step starts. Only the track's own task calls the executor of its current step. An abort is a request, which the track carries out at its next tick, or once the operation of the current tick returns. An abort while an executor prepares therefore aborts it without starting it, and the run ends only once its executors have stopped. A cancel of the run's task or of a track's task, as when the application quits, aborts the tracks in the same way before the task ends.
 
+A track fires its step finished event with the step id after the `finish` of the step's executor returns and before the next step starts, and the orchestrator forwards the event with the track id. The event of the last step comes before the track finished event. The track doesn't fire it for a step which aborts or fails.
+
 A failure reaches the orchestrator, which aborts every track. A track raises the failure of its step from `tick`. `nion.utils.Event` catches the exceptions of its listeners, so the processing network reports a node's failure to the orchestrator through `report_error`, and the failure aborts the run as a track's would.
 
 ## Parameterized and composite steps, and controls
@@ -98,6 +100,8 @@ Each node receives the step id of each update. `StepPlacementNode` places the da
 `SumNode` keeps the sum of each channel's frames in `float32`, and after each update forwards the sum as an update of one frame with the metadata of the channel's frames, as the data stream backend's `AccumulatedDataHandler` sums the frames of a Multiple section. It sums updates of whole frames without a source layout.
 
 From `begin` until `finish`, a `DataItemAssembledDataSink` keeps its data item live, in a transaction, and with its data loaded, as the panel keeps the data item of an acquisition through a data stream from its creation until it releases the acquisition.
+
+When a track ends, every node of a route of the track receives the end of the track and passes it to the nodes connected after it, and each `ExitNode` finishes its sink. When a step finishes, the network sends the end of the step to each node which only the routes limited to that step reach, directly or through the nodes connected before it, so that an `ExitNode` which receives only that step's updates finishes its sink then. A node doesn't pass the end of a step on. The end of the track finishes such a sink again, which does nothing. A route limited to a step but to no track takes the end of that step from every track, in the same way as a route of every track takes the end of each track.
 
 ## The panel's executor backend
 
@@ -125,7 +129,7 @@ For a single camera frame, and for each frame of a Series or a Tableau, the data
 
 Both backends record a single scan frame. The data stream backend gives the result the calibrations of a single frame, which differ from those of a sequence for a subscan or a line scan, and the executor backend gives it those of a sequence. For a synchronized line scan, the data stream backend gives the scan's results and the camera's result the calibrations of a single frame, and the executor backend gives them those of a sequence.
 
-The data stream backend acquires each frame of a Multiple section at the panel's exposure, and the executor backend at the section's exposure. The executor backend sets the energy offset once before each section, where the data stream backend sets it before each frame, with the control's delay each time, and the camera acquires a section as one sequence.
+The data stream backend acquires each frame of a Multiple section at the panel's exposure, and the executor backend at the section's exposure. The executor backend sets the energy offset once before each section, where the data stream backend sets it before each frame, with the control's delay each time, and the camera acquires a section as one sequence. The executor backend finishes the data items of a section, its sequence and its sum, when the section ends, so the document writes them to disk at that moment, and a crash during a later section keeps them. The data stream backend keeps every data item live until the acquisition ends. The data items of a section which aborts or fails, and of the sections after it, finish when the acquisition ends.
 
 `AcquisitionPanelExecutor_test.py` runs copies of most of the panel's camera sequence, camera Basic, camera Series and camera Multiple tests, and of its tests which acquire or estimate a synchronized scan or a scan of the Basic or the Sequence method, on the executor backend, with the same expected results, so the copies compare the two backends. Further tests compare the backends' complete results for each of these acquisitions except a Series and a Multiple, and show where they differ.
 
