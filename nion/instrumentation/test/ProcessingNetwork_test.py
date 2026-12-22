@@ -101,6 +101,20 @@ class TestProcessingNetworkClass(unittest.TestCase):
         self.assertTrue(scan_sink.is_finished)
         self.assertTrue(temperature_sink.is_finished)
 
+    def test_processing_network_routes_each_step_to_its_node(self) -> None:
+        sinks = [NumpyAssembledDataSink(), NumpyAssembledDataSink()]
+        processing_network = ProcessingNetwork.ProcessingNetwork()
+        channel = AcquisitionExecutor.ExecutorChannel("camera")
+        for step_id, sink in enumerate(sinks):
+            processing_network.add_route(ProcessingNetwork.ExitNode(sink), channel, step_id=str(step_id))
+        track = AcquisitionTrack.AcquisitionTrack("camera", [AcquisitionTrack.TrackEntry("0", lambda: FakeExecutor("camera", 1)), AcquisitionTrack.TrackEntry("1", lambda: FakeExecutor("camera", 1, 2.0))])
+        orchestrator = AcquisitionOrchestrator.AcquisitionOrchestrator([track], tick_interval=0.001)
+        processing_network.attach(orchestrator)
+        run_with_timeout(orchestrator.run())
+        processing_network.detach()
+        self.assertTrue(numpy.array_equal(numpy.full((2, 2), 1.0), sinks[0].data), "the result of the first step holds the data of another step")
+        self.assertTrue(numpy.array_equal(numpy.full((2, 2), 2.0), sinks[1].data), "the result of the second step holds the data of another step")
+
     def test_processing_node_failure_aborts_every_track(self) -> None:
         # the events of the orchestrator catch the exceptions of their listeners, so a node which fails would otherwise
         # leave the run going.

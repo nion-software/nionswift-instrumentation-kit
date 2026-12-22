@@ -192,11 +192,13 @@ class _Route:
 
     channel: the channel of the updates.
     track_id: the track of the updates, or None for every track.
+    step_id: the step of the updates, or None for every step.
     node: the node which receives the updates.
     """
 
     channel: AcquisitionExecutor.ExecutorChannel
     track_id: str | None
+    step_id: str | None
     node: ProcessingNode
 
 
@@ -208,12 +210,12 @@ class ProcessingNetwork:
         self.__orchestrator: AcquisitionOrchestrator.AcquisitionOrchestrator | None = None
         self.__listeners = list[Event.EventListener]()
 
-    def add_route(self, node: ProcessingNode, channel: AcquisitionExecutor.ExecutorChannel, *, track_id: str | None = None) -> None:
+    def add_route(self, node: ProcessingNode, channel: AcquisitionExecutor.ExecutorChannel, *, track_id: str | None = None, step_id: str | None = None) -> None:
         """Route the updates of the channel to the node, and the end of each track from which they come.
 
-        The track id limits the route to the updates of that track.
+        The track id limits the route to the updates of that track, and the step id to the updates of that step.
         """
-        self.__routes.append(_Route(channel, track_id, node))
+        self.__routes.append(_Route(channel, track_id, step_id, node))
 
     def attach(self, orchestrator: AcquisitionOrchestrator.AcquisitionOrchestrator) -> None:
         """Begin routing the updates of the orchestrator's tracks."""
@@ -237,7 +239,7 @@ class ProcessingNetwork:
     def __handle_update(self, track_id: str, step_id: str, update: AcquisitionExecutor.AcquisitionUpdate) -> None:
         for channel, channel_update in update.channel_updates.items():
             for route in self.__routes:
-                if route.channel == channel and route.track_id in (None, track_id):
+                if route.channel == channel and route.track_id in (None, track_id) and route.step_id in (None, step_id):
                     try:
                         route.node.receive(step_id, channel, channel_update, update.is_frame_complete)
                     except Exception as exception:
