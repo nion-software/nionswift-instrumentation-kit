@@ -234,8 +234,8 @@ def find_control_values(acquisition_configuration: AcquisitionPanel.AcquisitionC
 
 # an acquisition panel, as the workspace makes it, with a configuration and preferences of its own, which replace the
 # global ones until the panel closes. the preferences offer defocus, the energy offset and the exposure as 1D controls,
-# each without a delay, and a Multiple looks up the last two. a camera device id gives the configuration the camera of
-# an earlier session.
+# each without a delay, and a Multiple looks up the last two. they have the drift scan customization which the application
+# sets at launch. a camera device id gives the configuration the camera of an earlier session.
 @contextlib.contextmanager
 def acquisition_panel(document_controller: DocumentController.DocumentController, *, camera_device_id: str | None = None) -> typing.Iterator[AcquisitionPanel.AcquisitionPanel]:
     old_acquisition_configuration = AcquisitionPanel.acquisition_configuration
@@ -251,6 +251,7 @@ def acquisition_panel(document_controller: DocumentController.DocumentController
     for control_id, device_control_id in (("defocus", "C10"), ("energy_offset", "EELS_MagneticShift_Offset"), ("exposure", "exposure_ms")):
         control_customization = AcquisitionPreferences.ControlCustomizationSchema.create(None, {"control_id": control_id, "device_control_id": device_control_id, "delay": 0.0})
         acquisition_preferences._append_item("control_customizations", control_customization)
+    acquisition_preferences._set_field_value("drift_scan_customization", AcquisitionPreferences.DriftFrameParameters.create(None, AcquisitionPreferences.default_drift_frame_parameters))
     AcquisitionPanel.acquisition_configuration = acquisition_configuration
     AcquisitionPreferences.acquisition_preferences = acquisition_preferences
     try:
