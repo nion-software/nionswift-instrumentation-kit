@@ -2653,7 +2653,7 @@ class CameraAcquisitionExecutor(AcquisitionExecutor.AcquisitionExecutor):
                 data_slice = (slice(self.__completed_count, valid_count),) + (slice(None),) * (data.ndim - 1)
                 dest_slice = None
                 is_frame_complete = True
-            channel_update = AcquisitionExecutor.ChannelUpdate(data, data_slice, dest_slice, data_metadata, self.__source_layout)
+            channel_update = AcquisitionExecutor.ChannelUpdate(AcquisitionExecutor.SourceData(data), data_slice, dest_slice, data_metadata, self.__source_layout)
             self._send_update(AcquisitionExecutor.AcquisitionUpdate({self.__channel: channel_update}, is_frame_complete))
             self.__completed_count = completed_count
         if polling_error is not None:

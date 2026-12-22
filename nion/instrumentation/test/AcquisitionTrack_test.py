@@ -71,7 +71,7 @@ class FakeExecutor(AcquisitionExecutor.AcquisitionExecutor):
         self.__delivered_count += 1
         data = numpy.zeros((2, 2))
         metadata = DataAndMetadata.DataMetadata(data_shape=data.shape, data_dtype=data.dtype)
-        channel_update = AcquisitionExecutor.ChannelUpdate(data, (slice(None), slice(None)), None, metadata)
+        channel_update = AcquisitionExecutor.ChannelUpdate(AcquisitionExecutor.SourceData(data), (slice(None), slice(None)), None, metadata)
         self._send_update(AcquisitionExecutor.AcquisitionUpdate({self.__channel: channel_update}, True))
         return self.__delivered_count >= (self.__finish_after if self.__finish_after is not None else self.__count)
 

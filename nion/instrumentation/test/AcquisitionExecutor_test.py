@@ -50,9 +50,9 @@ def run_to_completion(executor: AcquisitionExecutor.AcquisitionExecutor) -> list
 # return the data of the channel, assembled from the new data of each update, with zeros where no update wrote.
 def assemble_data(updates: typing.Sequence[AcquisitionExecutor.AcquisitionUpdate], channel: AcquisitionExecutor.ExecutorChannel) -> numpy.typing.NDArray[typing.Any]:
     channel_updates = [update.channel_updates[channel] for update in updates if channel in update.channel_updates]
-    data = numpy.zeros_like(channel_updates[-1].data)
+    data = numpy.zeros(channel_updates[-1].data.shape, channel_updates[-1].data.dtype)
     for channel_update in channel_updates:
-        data[channel_update.data_slice] = channel_update.data[channel_update.data_slice]
+        data[channel_update.data_slice] = channel_update.get_new_data()
     return data
 
 
@@ -289,7 +289,7 @@ class TestAcquisitionExecutorClass(unittest.TestCase):
             for data_name, data in (("flat, arrived", frames[:frame_count]), ("rows", frames.reshape(3, 6, 2, 5))):
                 with self.subTest(data=data_name, rows=rows, columns=columns):
                     data_slice = (rows, columns, slice(None), slice(None))
-                    channel_update = AcquisitionExecutor.ChannelUpdate(data, data_slice, (slice(0, 1),) + data_slice, data_metadata, source_layout)
+                    channel_update = AcquisitionExecutor.ChannelUpdate(AcquisitionExecutor.SourceData(data), data_slice, (slice(0, 1),) + data_slice, data_metadata, source_layout)
                     new_data = channel_update.get_new_data()
                     expected_data = numpy.broadcast_to(frame_indexes[rows, columns][numpy.newaxis, :, :, numpy.newaxis, numpy.newaxis], new_data.shape)
                     self.assertEqual((1, rows.stop - rows.start, columns.stop - columns.start, 2, 5), new_data.shape)

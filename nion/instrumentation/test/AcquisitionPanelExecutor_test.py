@@ -1111,7 +1111,7 @@ class TestAcquisitionPanelExecutorClass(unittest.TestCase):
             data_metadata = DataAndMetadata.DataMetadata(data_shape=data.shape, data_dtype=data.dtype)
             sink.begin(data_item)
             try:
-                transform_node.receive("0", channel, AcquisitionExecutor.ChannelUpdate(data, (slice(0, 4), slice(None)), None, data_metadata), True)
+                transform_node.receive("0", channel, AcquisitionExecutor.ChannelUpdate(AcquisitionExecutor.SourceData(data), (slice(0, 4), slice(None)), None, data_metadata), True)
                 document_model.perform_data_item_updates()
             finally:
                 sink.finish()
@@ -1137,7 +1137,7 @@ class TestAcquisitionPanelExecutorClass(unittest.TestCase):
                     data_slice = (slice(0, 2), slice(0, 3), slice(None))
                     sink.begin(data_item)
                     try:
-                        channel_update = AcquisitionExecutor.ChannelUpdate(data, data_slice, (slice(0, 1),) + data_slice, data_metadata, AcquisitionExecutor.SourceLayout(4, 1))
+                        channel_update = AcquisitionExecutor.ChannelUpdate(AcquisitionExecutor.SourceData(data), data_slice, (slice(0, 1),) + data_slice, data_metadata, AcquisitionExecutor.SourceLayout(4, 1))
                         transform_node.receive("0", channel, channel_update, True)
                         document_model.perform_data_item_updates()
                     finally:

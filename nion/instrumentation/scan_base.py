@@ -2865,7 +2865,7 @@ class ScanSequenceAcquisitionExecutor(_ScanAcquisitionExecutor):
                 frame_slice = slice(first_frame_rows.frame_index, first_frame_rows.frame_index + frame_count)
                 data_slice = (slice(0, frame_count), slice(0, row_count)) + (slice(None),) * (data.ndim - 2)
                 dest_slice = (frame_slice, slice(first_frame_rows.row_start, first_frame_rows.row_start + row_count)) + (slice(None),) * (data.ndim - 2)
-                channel_updates[channel] = AcquisitionExecutor.ChannelUpdate(data, data_slice, dest_slice, first_frame_rows.data_metadata)
+                channel_updates[channel] = AcquisitionExecutor.ChannelUpdate(AcquisitionExecutor.SourceData(data), data_slice, dest_slice, first_frame_rows.data_metadata)
                 sent_rows = self.__sent_rows[channel]
                 for frame_rows in next_frame_rows:
                     row_stop = frame_rows.row_start + row_count
@@ -3083,7 +3083,7 @@ class ScanFrameAcquisitionExecutor(_ScanAcquisitionExecutor):
         for channel, sent_rows in self.__sent_rows.items():
             if received_rows[channel] > sent_rows:
                 data_slice = (slice(0, 1), slice(sent_rows, received_rows[channel]), slice(None))
-                channel_updates[channel] = AcquisitionExecutor.ChannelUpdate(frames[channel], data_slice, None, frame_data_metadata[channel])
+                channel_updates[channel] = AcquisitionExecutor.ChannelUpdate(AcquisitionExecutor.SourceData(frames[channel]), data_slice, None, frame_data_metadata[channel])
                 self.__sent_rows[channel] = received_rows[channel]
         if channel_updates:
             is_frame_complete = all(sent_rows == self._scan_size.height for sent_rows in self.__sent_rows.values())
