@@ -1542,6 +1542,181 @@ class TestCameraControlClass(unittest.TestCase):
                 self.assertTrue(run_periodic_until(document_controller, acquire_task.done, 5.0), "the failure wasn't reported")
                 self.assertFalse(acquire_task.result().success)
 
+    def test_synchronized_scan_sequence_puts_each_scan_at_its_index(self) -> None:
+        test_context, _ = self.__synchronized_test_context(is_eels=True)
+        with test_context:
+            document_controller = test_context.document_controller
+            scan_hardware_source = test_context.scan_hardware_source
+            camera_hardware_source = test_context.camera_hardware_source
+            scan_hardware_source.set_channel_enabled(1, True)
+            with acquisition_panel(document_controller) as panel:
+                panel._activate_synchronized_acquire(scan_hardware_source.hardware_source_id, 6, camera_hardware_source.hardware_source_id, "eels_spectrum", 0.005)
+                panel._activate_sequence_acquire(3)
+                acquire_task = document_controller.event_loop.create_task(panel._acquire())
+                self.assertTrue(run_periodic_until(document_controller, acquire_task.done), "the Sequence didn't finish")
+                self.assertTrue(acquire_task.result().success, "the Sequence failed")
+                data_item_map = acquire_task.result().data_item_map
+            # the camera frame at pixel (y, x) of scan k is frame 24 k + 8 y + 2 + x, and each spectrum is the sum of the three
+            # rows of its frame. the scan generates HAADF's image of each scan before MAADF's, so scan k of channel c is image
+            # 2 k + c.
+            scan_indexes = numpy.arange(3)
+            frame_indexes = 24 * scan_indexes[:, numpy.newaxis, numpy.newaxis] + 8 * numpy.arange(3)[:, numpy.newaxis] + 2 + numpy.arange(6)
+            spectra = numpy.broadcast_to(3 * frame_indexes[..., numpy.newaxis], (3, 3, 6, 11))
+            haadf_images = numpy.arange(18, dtype=numpy.float32).reshape((1, 3, 6)) + 1000 * 2 * scan_indexes[:, numpy.newaxis, numpy.newaxis]
+            maadf_images = haadf_images + 1000
+            scan_id = scan_hardware_source.hardware_source_id
+            camera_id = camera_hardware_source.hardware_source_id
+            scan_calibrations = [Calibration.Calibration(-25.0, 100 / 6, "nm"), Calibration.Calibration(-50.0, 100 / 6, "nm")]
+            spectrum_image_calibrations = scan_calibrations + [Calibration.Calibration(scale=1.0, units="eV")]
+            expected_results = {
+                Acquisition.Channel(scan_id, "0"):
+                    ("Sequence Synchronized HAADF 1", DataAndMetadata.DataDescriptor(True, 0, 2), haadf_images, Calibration.Calibration(), [Calibration.Calibration()] + scan_calibrations),
+                Acquisition.Channel(scan_id, "1"):
+                    ("Sequence Synchronized MAADF 1", DataAndMetadata.DataDescriptor(True, 0, 2), maadf_images, Calibration.Calibration(), [Calibration.Calibration()] + scan_calibrations),
+                Acquisition.Channel(camera_id):
+                    ("Sequence Synchronized EELS 1", DataAndMetadata.DataDescriptor(True, 2, 1), spectra, Calibration.Calibration(units="counts"),
+                     [Calibration.Calibration()] + spectrum_image_calibrations),
+            }
+            self.assertEqual(set(expected_results), set(data_item_map), "the Sequence didn't make one result for each channel")
+            for channel, (expected_title, expected_data_descriptor, expected_data, expected_intensity_calibration, expected_calibrations) in expected_results.items():
+                data_item = data_item_map[channel]
+                self.assertEqual(expected_title, data_item.title)
+                xdata = data_item.xdata
+                assert xdata
+                self.assertEqual(expected_data_descriptor, xdata.data_descriptor, f"{expected_title} isn't a sequence of its scans")
+                self.assertTrue(numpy.array_equal(expected_data, xdata._data_ex), f"a scan of {expected_title} is wrong or missing")
+                self.assertEqual(expected_intensity_calibration, xdata.intensity_calibration, f"{expected_title} has the wrong intensity calibration")
+                for calibration, expected_calibration in zip(xdata.dimensional_calibrations, expected_calibrations, strict=True):
+                    self.assertAlmostEqual(expected_calibration.scale, calibration.scale, msg=f"{expected_title} has the wrong calibrations")
+                    self.assertAlmostEqual(expected_calibration.offset, calibration.offset, msg=f"{expected_title} has the wrong calibrations")
+                    self.assertEqual(expected_calibration.units, calibration.units, f"{expected_title} has the wrong calibrations")
+                self.assertFalse(data_item.is_live, f"{expected_title} is still live after the Sequence")
+
+    def test_synchronized_scan_measures_drift_before_each_section(self) -> None:
+        test_context, _ = self.__synchronized_test_context(is_eels=True)
+        with test_context:
+            document_controller = test_context.document_controller
+            scan_hardware_source = test_context.scan_hardware_source
+            camera_hardware_source = test_context.camera_hardware_source
+            drift_tracker = scan_hardware_source.drift_tracker
+            assert drift_tracker
+            scan_hardware_source.set_channel_enabled(1, True)
+            # a drift interval of one line makes a section of each line of the scan.
+            scan_hardware_source.drift_enabled = True
+            scan_hardware_source.drift_settings = stem_controller.DriftCorrectionSettings(1, stem_controller.DriftIntervalUnit.LINE)
+            with acquisition_panel(document_controller) as panel:
+                panel._activate_synchronized_acquire(scan_hardware_source.hardware_source_id, 6, camera_hardware_source.hardware_source_id, "eels_spectrum", 0.005)
+                acquire_task = document_controller.event_loop.create_task(panel._acquire())
+                self.assertTrue(run_periodic_until(document_controller, acquire_task.done), "the acquisition didn't finish")
+                self.assertTrue(acquire_task.result().success, "the acquisition failed")
+                data_item_map = acquire_task.result().data_item_map
+            haadf_channel = Acquisition.Channel(scan_hardware_source.hardware_source_id, "0")
+            maadf_channel = Acquisition.Channel(scan_hardware_source.hardware_source_id, "1")
+            camera_channel = Acquisition.Channel(camera_hardware_source.hardware_source_id)
+            self.assertEqual({haadf_channel, maadf_channel, camera_channel}, set(data_item_map), "a drift scan became a result of the acquisition")
+            # each drift scan generates an image of the drift channel, HAADF, alone, and each section then generates HAADF's
+            # image and MAADF's. the pixels of a section count from 0, so line j of channel c is image 3 j + 1 + c.
+            for channel_index, channel in enumerate((haadf_channel, maadf_channel)):
+                expected_data = numpy.arange(6, dtype=numpy.float32) + 1000 * (3 * numpy.arange(3) + 1 + channel_index).reshape((3, 1))
+                self.assertTrue(numpy.array_equal(expected_data, data_item_map[channel].data), "a section of the scan didn't follow a drift scan of the drift channel alone")
+            # each spectrum is the sum of the three rows of its frame.
+            frame_indexes = 8 * numpy.arange(3)[:, numpy.newaxis] + 2 + numpy.arange(6)
+            expected_camera_data = numpy.broadcast_to(3 * frame_indexes[..., numpy.newaxis], (3, 6, 11))
+            self.assertTrue(numpy.array_equal(expected_camera_data, data_item_map[camera_channel].data), "a camera frame is missing or at the wrong scan pixel")
+            # each result takes the calibrations of the whole scan.
+            for channel in (haadf_channel, camera_channel):
+                for calibration, expected_offset in zip(data_item_map[channel].dimensional_calibrations[:2], (-25.0, -50.0)):
+                    self.assertAlmostEqual(100 / 6, calibration.scale, msg="a result has the calibrations of a section")
+                    self.assertAlmostEqual(expected_offset, calibration.offset, msg="a result has the calibrations of a section")
+                    self.assertEqual("nm", calibration.units, "a result has the calibrations of a section")
+            # the tracker takes the first drift scan as its reference, and measures the drift of each later one.
+            self.assertEqual(2, drift_tracker.measurement_count, "the drift tracker didn't measure each drift scan after the first")
+            # the drift region is a quarter of the context on each side, so it is twice as wide as it is high, and a drift
+            # scan of it has the width and the dwell time of the drift scan customization.
+            reference_xdata = drift_tracker._first_xdata
+            assert reference_xdata
+            self.assertEqual((32, 64), reference_xdata.data_shape, "the drift scan doesn't have the shape of the drift region")
+            self.assertEqual(16.0, reference_xdata.metadata["hardware_source"]["pixel_time_us"], "the drift scan doesn't have the dwell time of the drift scan customization")
+            data_items_by_title = {data_item.title: data_item for data_item in test_context.document_model.data_items}
+            self.assertIn("Scan (Drift)", data_items_by_title, "the scan didn't write Scan (Drift)")
+            self.assertIn("Drift Log", data_items_by_title, "the acquisition didn't log the drift")
+            # the drift log has a row for each of the drift's two components and one for its magnitude, and a column for each
+            # measurement.
+            self.assertEqual((3, 2), data_items_by_title["Drift Log"].data_shape, "the drift log doesn't show each measurement")
+            self.assertEqual([0, 1], list(scan_hardware_source.get_enabled_channel_indexes()), "the drift scans changed the scan's enabled channels")
+
+    def test_synchronized_scan_sequence_measures_drift_before_each_section(self) -> None:
+        test_context, _ = self.__synchronized_test_context(is_eels=True)
+        with test_context:
+            document_controller = test_context.document_controller
+            scan_hardware_source = test_context.scan_hardware_source
+            camera_hardware_source = test_context.camera_hardware_source
+            drift_tracker = scan_hardware_source.drift_tracker
+            assert drift_tracker
+            # a drift interval of two lines makes a section of the first two lines of each scan, and one of its last line.
+            scan_hardware_source.drift_enabled = True
+            scan_hardware_source.drift_settings = stem_controller.DriftCorrectionSettings(2, stem_controller.DriftIntervalUnit.LINE)
+            with acquisition_panel(document_controller) as panel:
+                panel._activate_synchronized_acquire(scan_hardware_source.hardware_source_id, 6, camera_hardware_source.hardware_source_id, "eels_spectrum", 0.005)
+                panel._activate_sequence_acquire(3)
+                acquire_task = document_controller.event_loop.create_task(panel._acquire())
+                self.assertTrue(run_periodic_until(document_controller, acquire_task.done), "the Sequence didn't finish")
+                self.assertTrue(acquire_task.result().success, "the Sequence failed")
+                data_item_map = acquire_task.result().data_item_map
+            # the scan generates an image for each drift scan and for each section in turn, and the pixels of a section count
+            # from 0, so the first section of scan k of the HAADF result is image 4 k + 1 and its second section is image 4 k + 3.
+            scan_indexes = numpy.arange(3)[:, numpy.newaxis, numpy.newaxis]
+            line_indexes = numpy.arange(3)[:, numpy.newaxis]
+            first_sections = numpy.arange(12, dtype=numpy.float32).reshape((1, 2, 6)) + 1000 * (4 * scan_indexes + 1)
+            second_sections = numpy.arange(6, dtype=numpy.float32).reshape((1, 1, 6)) + 1000 * (4 * scan_indexes + 3)
+            expected_haadf_data = numpy.concatenate([first_sections, second_sections], axis=1)
+            haadf_data_item = data_item_map[Acquisition.Channel(scan_hardware_source.hardware_source_id, "0")]
+            self.assertTrue(numpy.array_equal(expected_haadf_data, haadf_data_item.data), "a section of a scan is at the wrong place, or didn't follow a drift scan")
+            # the camera frame at pixel x of line j of scan k is frame 24 k + 8 j + 2 + x, and each spectrum is the sum of the
+            # three rows of its frame.
+            frame_indexes = 24 * scan_indexes + 8 * line_indexes + 2 + numpy.arange(6)
+            camera_data_item = data_item_map[Acquisition.Channel(camera_hardware_source.hardware_source_id)]
+            self.assertTrue(numpy.array_equal(numpy.broadcast_to(3 * frame_indexes[..., numpy.newaxis], (3, 3, 6, 11)), camera_data_item.data), "a camera frame is missing or at the wrong place")
+            # the tracker takes the first drift scan of the Sequence as its reference, and measures each of the 5 later ones.
+            self.assertEqual(5, drift_tracker.measurement_count, "the drift tracker didn't measure each drift scan after the first")
+
+    def test_synchronized_scan_tracks_the_drift_of_each_scan(self) -> None:
+        # the tracker takes the HAADF image of the first scan as its reference.
+        for method_component_id, expected_measurement_count in (("basic-acquire", 0), ("sequence-acquire", 2)):
+            with self.subTest(method_component_id=method_component_id):
+                test_context, _ = self.__synchronized_test_context(is_eels=True)
+                with test_context:
+                    document_controller = test_context.document_controller
+                    scan_hardware_source = test_context.scan_hardware_source
+                    camera_hardware_source = test_context.camera_hardware_source
+                    drift_tracker = scan_hardware_source.drift_tracker
+                    assert drift_tracker
+                    scan_hardware_source.set_channel_enabled(1, True)
+                    # a drift interval of one scan tracks the drift of whole scans, and makes no sections.
+                    scan_hardware_source.drift_enabled = True
+                    scan_hardware_source.drift_settings = stem_controller.DriftCorrectionSettings(1, stem_controller.DriftIntervalUnit.SCAN)
+                    with acquisition_panel(document_controller) as panel:
+                        panel._activate_synchronized_acquire(scan_hardware_source.hardware_source_id, 6, camera_hardware_source.hardware_source_id, "eels_spectrum", 0.01)
+                        if method_component_id == "sequence-acquire":
+                            panel._activate_sequence_acquire(3)
+                        else:
+                            panel._activate_basic_acquire()
+                        acquire_task = document_controller.event_loop.create_task(panel._acquire())
+                        self.assertTrue(run_periodic_until(document_controller, acquire_task.done), "the acquisition didn't finish")
+                        self.assertTrue(acquire_task.result().success, "the acquisition failed")
+                    reference_xdata = drift_tracker._first_xdata
+                    self.assertIsNotNone(reference_xdata, "the drift tracker has no reference")
+                    assert reference_xdata
+                    self.assertTrue(numpy.array_equal(numpy.arange(18, dtype=numpy.float32).reshape((3, 6)), reference_xdata.data), "the drift tracker's reference isn't the first HAADF image")
+                    # each scan takes 24 camera frames of 10 ms, or 240 ms, which outlasts the 50 ms wait of the tracker before it
+                    # measures the latest image, so the tracker measures each scan after the first.
+                    self.assertEqual(expected_measurement_count, drift_tracker.measurement_count, "the drift tracker didn't measure each scan after the first")
+                    data_item_titles = [data_item.title for data_item in test_context.document_model.data_items]
+                    self.assertNotIn("Scan (Drift)", data_item_titles, "the acquisition scanned the drift region")
+                    # the logger makes the drift log at the first measurement, so a Basic has none.
+                    drift_log_shapes = [data_item.data_shape for data_item in test_context.document_model.data_items if data_item.title == "Drift Log"]
+                    self.assertEqual([(3, expected_measurement_count)] if expected_measurement_count else [], drift_log_shapes, "the drift log doesn't show each measurement")
+
     def test_restored_configuration_shows_the_earlier_settings(self) -> None:
         with self.__test_context(is_both_cameras=True) as test_context:
             ronchigram_camera_id = test_context.camera_hardware_source.hardware_source_id
