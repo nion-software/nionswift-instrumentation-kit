@@ -65,7 +65,8 @@ class AssembledDataSink(typing.Protocol):
                data_metadata: DataAndMetadata.DataMetadata, is_complete: bool) -> None:
         """Write the source slice of the data into the destination slice of the result.
 
-        The data metadata describes the whole result. is_complete is whether the update completes the current frame.
+        The data metadata describes the whole result, and the sink writes the data with the data type of the result.
+        is_complete is whether the update completes the current frame.
         """
         ...
 
@@ -100,6 +101,11 @@ class DataItemAssembledDataSink(AssembledDataSink):
     def update(self, data: _NDArray, src_slice: AcquisitionExecutor.SliceType, dest_slice: AcquisitionExecutor.SliceType,
                data_metadata: DataAndMetadata.DataMetadata, is_complete: bool) -> None:
         assert self.__data_item is not None
+        # the data item accepts only data of its own data type, so the sink converts the source slice of other data,
+        # which copies it.
+        if data.dtype != data_metadata.data_dtype:
+            data = data[src_slice].astype(data_metadata.data_dtype)
+            src_slice = (slice(None),) * data.ndim
         source_data_and_metadata = DataAndMetadata.new_data_and_metadata(data, data_descriptor=data_metadata.data_descriptor)
         self.__document_model.update_data_item_partial(self.__data_item, data_metadata, source_data_and_metadata, src_slice, dest_slice)
 

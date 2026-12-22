@@ -2662,14 +2662,7 @@ def _make_result_update(frames_shape: tuple[int, ...], channel_update: Acquisiti
         if source_layout is None:
             data = data[0][(numpy.newaxis,) * len(frames_shape)]
             data_slice = (slice(None),) * len(frames_shape) + tuple(data_slice[1:])
-    result_update = AcquisitionExecutor.ChannelUpdate(data, data_slice, dest_slice, data_metadata, source_layout)
-    # the result is float32, so the new data of a device of another data type is converted. the rest of the data isn't,
-    # since the device may go on writing it.
-    if data.dtype != numpy.float32:
-        new_data = result_update.get_new_data().astype(numpy.float32)
-        dest_slice = dest_slice if dest_slice is not None else data_slice
-        result_update = AcquisitionExecutor.ChannelUpdate(new_data, (slice(None),) * new_data.ndim, dest_slice, data_metadata)
-    return result_update
+    return AcquisitionExecutor.ChannelUpdate(data, data_slice, dest_slice, data_metadata, source_layout)
 
 
 class ExecutorPanelAcquisition(PanelAcquisition):
