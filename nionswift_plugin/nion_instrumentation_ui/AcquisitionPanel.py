@@ -2653,15 +2653,15 @@ def _make_result_update(frames_shape: tuple[int, ...], channel_update: Acquisiti
     dest_slice = channel_update.dest_slice
     source_layout = channel_update.source_layout
     # the frames of a sequence keep their axis. otherwise, each update holds one frame, whose index along that axis gives its
-    # place on the axes of the frames shape.
+    # place on the axes of the frames shape. get_new_data gives the new data the axes of that place.
     if len(frames_shape) != 1:
+        # an update without a destination has the place of its data slice, whose first axis is the frame axis when the
+        # update has no source layout.
+        if dest_slice is None and source_layout is None:
+            dest_slice = data_slice
         if dest_slice is not None:
             frame_indexes = numpy.unravel_index(dest_slice[0].start or 0, frames_shape)
             dest_slice = tuple(slice(int(index), int(index) + 1) for index in frame_indexes) + tuple(dest_slice[1:])
-        # the data slice of an update with a source layout has no frame axis.
-        if source_layout is None:
-            data = data[0][(numpy.newaxis,) * len(frames_shape)]
-            data_slice = (slice(None),) * len(frames_shape) + tuple(data_slice[1:])
     return AcquisitionExecutor.ChannelUpdate(data, data_slice, dest_slice, data_metadata, source_layout)
 
 

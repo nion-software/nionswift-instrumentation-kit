@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import abc
 import dataclasses
+import math
 import typing
 
 import numpy.typing
@@ -80,41 +81,48 @@ class ChannelUpdate:
         """Return the new data of the update, with the shape of its place in the channel's result.
 
         Without a source layout, the new data is the data slice of the data. With one, it is the frames of the pixels which
-        the data slice selects, without the flyback frames, with an axis of length 1 for each axis of the destination
-        slice before the rows.
+        the data slice selects, without the flyback frames. The new data has the axes of the destination slice: one with
+        more axes than the data slice adds leading axes of length 1, and one with fewer removes leading axes of length 1.
 
         The new data of a NumPy array is a view.
 
-        Raises ValueError for a data slice of several rows of flat data which ends within the last of them.
+        Raises ValueError for a data slice of several rows of flat data which ends within the last of them, and for a
+        destination slice which would remove an axis whose length isn't 1.
         """
         data = self.data
         data_slice = self.data_slice
         source_layout = self.source_layout
         if source_layout is None:
-            return data[data_slice]
-        rows, columns = data_slice[:2]
-        frame_slice = data_slice[2:]
-        row_length = source_layout.row_length
-        flyback_pixels = source_layout.flyback_pixels
-        column_start, column_stop, _ = columns.indices(row_length - flyback_pixels)
-        row_columns = slice(flyback_pixels + column_start, flyback_pixels + column_stop)
-        if data.ndim == len(data_slice):
-            # the data holds its frames in rows.
-            new_data = data[(rows, row_columns) + frame_slice]
+            new_data = data[data_slice]
         else:
-            # the data holds its frames flat. the reshape only splits the leading axis of the sliced frames, so that it doesn't
-            # copy them. a single row takes only the frames of its new pixels, since the data may end within it. several rows
-            # take whole rows, so that the reshape can divide them.
-            row_start, row_stop, _ = rows.indices(-(-data.shape[0] // row_length))
-            if row_stop - row_start == 1:
-                frame_start = row_start * row_length
-                frames = data[(slice(frame_start + row_columns.start, frame_start + row_columns.stop),) + frame_slice]
-                new_data = frames.reshape((1,) + frames.shape)
+            rows, columns = data_slice[:2]
+            frame_slice = data_slice[2:]
+            row_length = source_layout.row_length
+            flyback_pixels = source_layout.flyback_pixels
+            column_start, column_stop, _ = columns.indices(row_length - flyback_pixels)
+            row_columns = slice(flyback_pixels + column_start, flyback_pixels + column_stop)
+            if data.ndim == len(data_slice):
+                # the data holds its frames in rows.
+                new_data = data[(rows, row_columns) + frame_slice]
             else:
-                frames = data[(slice(row_start * row_length, row_stop * row_length),) + frame_slice]
-                new_data = frames.reshape((row_stop - row_start, row_length) + frames.shape[1:])[:, row_columns]
+                # the data holds its frames flat. the reshape only splits the leading axis of the sliced frames, so that it
+                # doesn't copy them. a single row takes only the frames of its new pixels, since the data may end within it.
+                # several rows take whole rows, so that the reshape can divide them.
+                row_start, row_stop, _ = rows.indices(-(-data.shape[0] // row_length))
+                if row_stop - row_start == 1:
+                    frame_start = row_start * row_length
+                    frames = data[(slice(frame_start + row_columns.start, frame_start + row_columns.stop),) + frame_slice]
+                    new_data = frames.reshape((1,) + frames.shape)
+                else:
+                    frames = data[(slice(row_start * row_length, row_stop * row_length),) + frame_slice]
+                    new_data = frames.reshape((row_stop - row_start, row_length) + frames.shape[1:])[:, row_columns]
         dest_slice = self.dest_slice
         leading_axis_count = len(dest_slice) - len(data_slice) if dest_slice is not None else 0
+        if leading_axis_count < 0:
+            removed_shape = new_data.shape[:-leading_axis_count]
+            if math.prod(removed_shape) != 1:
+                raise ValueError(f"The new data has leading axes of the lengths {removed_shape}, which its destination doesn't have.")
+            return new_data.reshape(new_data.shape[-leading_axis_count:])
         return new_data.reshape((1,) * leading_axis_count + new_data.shape)
 
 
