@@ -1717,6 +1717,87 @@ class TestCameraControlClass(unittest.TestCase):
                     drift_log_shapes = [data_item.data_shape for data_item in test_context.document_model.data_items if data_item.title == "Drift Log"]
                     self.assertEqual([(3, expected_measurement_count)] if expected_measurement_count else [], drift_log_shapes, "the drift log doesn't show each measurement")
 
+    def test_synchronized_scan_multiple_acquires_each_section(self) -> None:
+        test_context, _ = self.__synchronized_test_context(is_eels=True)
+        with test_context:
+            document_controller = test_context.document_controller
+            scan_hardware_source = test_context.scan_hardware_source
+            camera_hardware_source = test_context.camera_hardware_source
+            scan_hardware_source.set_channel_enabled(1, True)
+            with acquisition_panel(document_controller) as panel:
+                panel._activate_synchronized_acquire(scan_hardware_source.hardware_source_id, 6, camera_hardware_source.hardware_source_id, "eels_spectrum", 0.005)
+                # the first section has one scan, and the second has two scans and the sum of each channel.
+                panel._activate_multiple_acquire([AcquisitionPanel.MultipleAcquireEntry(5.0, 0.005, 1, False), AcquisitionPanel.MultipleAcquireEntry(10.0, 0.005, 2, True)])
+                acquire_task = document_controller.event_loop.create_task(panel._acquire())
+                self.assertTrue(run_periodic_until(document_controller, acquire_task.done), "the sections didn't finish")
+                self.assertTrue(acquire_task.result().success, "the sections failed")
+                data_item_map = acquire_task.result().data_item_map
+            # the sections take scans 0, 1 and 2 in turn. the camera frame at pixel (y, x) of scan k is frame 24 k + 8 y + 2 + x,
+            # and each spectrum is the sum of the three rows of its frame. the scan generates HAADF's image of each scan before
+            # MAADF's, so scan k of channel c is image 2 k + c.
+            scan_indexes = numpy.arange(3)
+            frame_indexes = 24 * scan_indexes[:, numpy.newaxis, numpy.newaxis] + 8 * numpy.arange(3)[:, numpy.newaxis] + 2 + numpy.arange(6)
+            spectra = numpy.broadcast_to(3 * frame_indexes[..., numpy.newaxis], (3, 3, 6, 11))
+            haadf_images = numpy.arange(18, dtype=numpy.float32).reshape((1, 3, 6)) + 1000 * 2 * scan_indexes[:, numpy.newaxis, numpy.newaxis]
+            maadf_images = haadf_images + 1000
+            scan_id = scan_hardware_source.hardware_source_id
+            camera_id = camera_hardware_source.hardware_source_id
+            scan_calibrations = [Calibration.Calibration(-25.0, 100 / 6, "nm"), Calibration.Calibration(-50.0, 100 / 6, "nm")]
+            spectrum_image_calibrations = scan_calibrations + [Calibration.Calibration(scale=1.0, units="eV")]
+            image_sequence_descriptor = DataAndMetadata.DataDescriptor(True, 0, 2)
+            spectrum_image_sequence_descriptor = DataAndMetadata.DataDescriptor(True, 2, 1)
+            image_descriptor = DataAndMetadata.DataDescriptor(False, 0, 2)
+            spectrum_image_descriptor = DataAndMetadata.DataDescriptor(False, 2, 1)
+            # each section's results are sequences of its scans, even of one scan. the data stream backend titles the sums of a
+            # section alike, whatever their channel.
+            expected_results = {
+                Acquisition.Channel("0", scan_id, "0"): ("Multiple 1 / 2 Synchronized HAADF 1", image_sequence_descriptor, haadf_images[:1], scan_calibrations),
+                Acquisition.Channel("0", scan_id, "1"): ("Multiple 1 / 2 Synchronized MAADF 1", image_sequence_descriptor, maadf_images[:1], scan_calibrations),
+                Acquisition.Channel("0", camera_id): ("Multiple 1 / 2 Synchronized EELS 1", spectrum_image_sequence_descriptor, spectra[:1], spectrum_image_calibrations),
+                Acquisition.Channel("1", scan_id, "0"): ("Multiple 2 / 2 Synchronized HAADF 1", image_sequence_descriptor, haadf_images[1:], scan_calibrations),
+                Acquisition.Channel("1", scan_id, "1"): ("Multiple 2 / 2 Synchronized MAADF 1", image_sequence_descriptor, maadf_images[1:], scan_calibrations),
+                Acquisition.Channel("1", camera_id): ("Multiple 2 / 2 Synchronized EELS 1", spectrum_image_sequence_descriptor, spectra[1:], spectrum_image_calibrations),
+                Acquisition.Channel("1", scan_id, "0", "sum"): ("Multiple 2 / 2 Sum 1", image_descriptor, haadf_images[1:].sum(axis=0), scan_calibrations),
+                Acquisition.Channel("1", scan_id, "1", "sum"): ("Multiple 2 / 2 Sum 1", image_descriptor, maadf_images[1:].sum(axis=0), scan_calibrations),
+                Acquisition.Channel("1", camera_id, "sum"): ("Multiple 2 / 2 Sum 1", spectrum_image_descriptor, spectra[1:].sum(axis=0), spectrum_image_calibrations),
+            }
+            self.assertEqual(set(expected_results), set(data_item_map), "the sections didn't make one result for each channel and sum")
+            for channel, (expected_title, expected_data_descriptor, expected_data, expected_calibrations) in expected_results.items():
+                data_item = data_item_map[channel]
+                self.assertEqual(expected_title, data_item.title)
+                xdata = data_item.xdata
+                assert xdata
+                self.assertEqual(expected_data_descriptor, xdata.data_descriptor, f"{expected_title} of {channel} has the wrong shape")
+                self.assertTrue(numpy.array_equal(expected_data, xdata._data_ex), f"{expected_title} of {channel} has the wrong data")
+                expected_intensity_calibration = Calibration.Calibration(units="counts") if expected_data_descriptor.collection_dimension_count else Calibration.Calibration()
+                self.assertEqual(expected_intensity_calibration, xdata.intensity_calibration, f"{expected_title} of {channel} has the wrong intensity calibration")
+                expected_dimensional_calibrations = ([Calibration.Calibration()] if expected_data_descriptor.is_sequence else []) + expected_calibrations
+                for calibration, expected_calibration in zip(xdata.dimensional_calibrations, expected_dimensional_calibrations, strict=True):
+                    self.assertAlmostEqual(expected_calibration.scale, calibration.scale, msg=f"{expected_title} of {channel} has the wrong calibrations")
+                    self.assertAlmostEqual(expected_calibration.offset, calibration.offset, msg=f"{expected_title} of {channel} has the wrong calibrations")
+                    self.assertEqual(expected_calibration.units, calibration.units, f"{expected_title} of {channel} has the wrong calibrations")
+                self.assertFalse(data_item.is_live, f"{expected_title} of {channel} is still live after the sections")
+
+    def test_synchronized_scan_multiple_sets_each_section_offset_and_exposure(self) -> None:
+        test_context, camera = self.__synchronized_test_context()
+        frame_settings = list[tuple[float, float]]()
+        camera.frame_index_simulator.on_frame_begun = lambda exposure: frame_settings.append((test_context.instrument.GetVal("EELS_MagneticShift_Offset"), round(exposure, 6)))
+        with test_context:
+            document_controller = test_context.document_controller
+            scan_hardware_source = test_context.scan_hardware_source
+            with acquisition_panel(document_controller) as panel:
+                # the Multiple sets the energy offset through the instrument whatever the camera, so a ronchigram camera acquires
+                # here.
+                panel._activate_synchronized_acquire(scan_hardware_source.hardware_source_id, 6, test_context.camera_hardware_source.hardware_source_id, "ronchigram", 0.005)
+                panel._activate_multiple_acquire([AcquisitionPanel.MultipleAcquireEntry(5.0, 0.005, 2, False), AcquisitionPanel.MultipleAcquireEntry(10.0, 0.002, 1, False)])
+                acquire_task = document_controller.event_loop.create_task(panel._acquire())
+                self.assertTrue(run_periodic_until(document_controller, acquire_task.done), "the sections didn't finish")
+                self.assertTrue(acquire_task.result().success, "the sections failed")
+            # each scan takes 24 camera frames, and each section adds its offset to the energy offset of -20 eV which the
+            # instrument has when the acquisition starts.
+            self.assertEqual([(-15.0, 0.005)] * 48 + [(-10.0, 0.002)] * 24, frame_settings, "a camera frame didn't have the energy offset and exposure of its section")
+            self.assertEqual(-20.0, test_context.instrument.GetVal("EELS_MagneticShift_Offset"), "the sections didn't restore the energy offset")
+
     def test_restored_configuration_shows_the_earlier_settings(self) -> None:
         with self.__test_context(is_both_cameras=True) as test_context:
             ronchigram_camera_id = test_context.camera_hardware_source.hardware_source_id
