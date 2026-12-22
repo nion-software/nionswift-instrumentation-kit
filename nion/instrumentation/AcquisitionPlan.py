@@ -53,11 +53,11 @@ _PARAMETER_CHANGE_DURATION = 0.2
 def estimate_plan(step: AcquisitionDescription.AcquisitionStep) -> PlanEstimate:
     """Return the estimated time and size of the acquisition of the step.
 
-    The estimate of a unit step is the sum of the estimated durations of its executors. The estimate of a parameterized step
-    includes the time to change the parameter to each value. The estimate builds the executors of the unit step once, and
-    the executors don't call the devices when the estimate builds them.
+    The estimate of a unit step is the estimated duration of its executor. The estimate of a parameterized step includes
+    the time to change the parameter to each value. The estimate builds the executor of the unit step once, and the
+    executor doesn't call the devices when the estimate builds it.
 
-    Raises ValueError if the builder refuses the unit step, or if building one of its executors raises ValueError.
+    Raises ValueError if the builder refuses the unit step, or if building its executor raises ValueError.
     """
     if isinstance(step, AcquisitionDescription.ParameterizedStep):
         value_count = len(step.values)
@@ -76,22 +76,21 @@ def estimate_plan(step: AcquisitionDescription.AcquisitionStep) -> PlanEstimate:
 # estimate_plan.
 def _estimate_unit_step(unit_step: AcquisitionDescription.UnitStep, value_count: int,
                         frame_parameter_values: tuple[AcquisitionDescription.DeviceFrameParameter, typing.Sequence[float]] | None) -> PlanEstimate:
-    duration: float | None = 0.0
+    # a unit step has one track entry.
+    executor = AcquisitionDescriptionBuilder.build_track_entries(dataclasses.replace(unit_step, controls=()))[0].build()
+    duration: float | None
+    if frame_parameter_values:
+        frame_parameter, values = frame_parameter_values
+        duration = executor.estimate_frame_parameter_values(frame_parameter.hardware_source_id, frame_parameter.name, values)
+    else:
+        executor_duration = executor.estimated_duration
+        duration = executor_duration * value_count if executor_duration is not None else None
     storage_bytes = 0
     channel_footprints = dict[AcquisitionExecutor.ExecutorChannel, DataAndMetadata.DataMetadata]()
-    for track_entry in AcquisitionDescriptionBuilder.build_track_entries(dataclasses.replace(unit_step, controls=())):
-        executor = track_entry.build()
-        if frame_parameter_values:
-            frame_parameter, values = frame_parameter_values
-            values_duration = executor.estimate_frame_parameter_values(frame_parameter.hardware_source_id, frame_parameter.name, values)
-        else:
-            executor_duration = executor.estimated_duration
-            values_duration = executor_duration * value_count if executor_duration is not None else None
-        duration = duration + values_duration if duration is not None and values_duration is not None else None
-        for channel, data_metadata in executor.channel_footprints.items():
-            data_shape = (data_metadata.data_shape[0] * value_count,) + tuple(data_metadata.data_shape[1:])
-            channel_footprints[channel] = DataAndMetadata.DataMetadata(data_shape=data_shape, data_dtype=data_metadata.data_dtype, data_descriptor=data_metadata.data_descriptor)
-            storage_bytes += math.prod(data_shape) * numpy.dtype(data_metadata.data_dtype).itemsize
+    for channel, data_metadata in executor.channel_footprints.items():
+        data_shape = (data_metadata.data_shape[0] * value_count,) + tuple(data_metadata.data_shape[1:])
+        channel_footprints[channel] = DataAndMetadata.DataMetadata(data_shape=data_shape, data_dtype=data_metadata.data_dtype, data_descriptor=data_metadata.data_descriptor)
+        storage_bytes += math.prod(data_shape) * numpy.dtype(data_metadata.data_dtype).itemsize
     return PlanEstimate(duration, storage_bytes, channel_footprints)
 
 

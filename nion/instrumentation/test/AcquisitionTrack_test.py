@@ -119,6 +119,30 @@ class FakeControl:
         self.value = value[0]
 
 
+# entries of fake camera steps, which the object makes as the track reads them. the object records the index of each
+# read, and the indexes read so far each time the track builds an executor.
+class EntriesMadeOnRead:
+
+    def __init__(self, count: int) -> None:
+        self.__count = count
+        self.read_indexes = list[int]()
+        self.reads_at_build = list[list[int]]()
+
+    def __len__(self) -> int:
+        return self.__count
+
+    def __getitem__(self, index: int) -> AcquisitionTrack.TrackEntry:
+        # an index past the end raises IndexError, as for a list, so that iterating the entries ends after the last.
+        if not 0 <= index < self.__count:
+            raise IndexError(index)
+        self.read_indexes.append(index)
+        return AcquisitionTrack.TrackEntry(str(index), self.__build)
+
+    def __build(self) -> AcquisitionExecutor.AcquisitionExecutor:
+        self.reads_at_build.append(list(self.read_indexes))
+        return FakeExecutor("camera")
+
+
 class TestAcquisitionTrackClass(unittest.TestCase):
 
     def setUp(self) -> None:
@@ -388,6 +412,18 @@ class TestAcquisitionTrackClass(unittest.TestCase):
         # one step of two is done, and one unit of four of the next.
         self.assertIn(0.625, progress)
         self.assertEqual(1.0, progress[-1])
+
+    def test_track_reads_each_entry_when_its_step_starts(self) -> None:
+        # a track of many steps doesn't read the entries of its later steps before it builds the first.
+        entries = EntriesMadeOnRead(3)
+        track = AcquisitionTrack.AcquisitionTrack("track", entries)
+
+        async def run_track() -> None:
+            while not track.is_finished:
+                await track.tick()
+
+        run_with_timeout(run_track())
+        self.assertEqual([[0], [0, 1], [0, 1, 2]], entries.reads_at_build, "the track read the entry of a later step before it built a step")
 
     def test_track_of_real_camera_steps(self) -> None:
         with AcquisitionTestContext.test_context() as test_context:
