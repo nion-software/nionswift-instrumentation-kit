@@ -3320,7 +3320,6 @@ def make_sequence_data_stream(
         if active_masks and len(active_masks) > 1:
             sequence = Acquisition.FramedDataStream(sequence, operator=Acquisition.MoveAxisDataStreamOperator(
                 processed_camera_data_stream.channels[0]))
-    # SynchronizedDataStream saves and restores the scan parameters; also enters/exits synchronized state
     if count > 1:
         assert include_raw or include_summed
         sequence = Acquisition.AccumulatedDataStream(sequence, include_raw, include_summed)

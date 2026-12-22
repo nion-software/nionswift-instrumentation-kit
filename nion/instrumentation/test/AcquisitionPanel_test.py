@@ -745,6 +745,20 @@ class TestCameraControlClass(unittest.TestCase):
                 self.assertAlmostEqual(0.005, acquisition_controller.time_usage_model.value, msg="the panel shows the wrong time for the frame")
                 self.assertEqual(132, acquisition_controller.space_usage_model.value, "the panel shows the wrong size for the frame")
 
+    def test_camera_basic_leaves_the_record_settings(self) -> None:
+        test_context, _ = self.__frame_index_test_context()
+        with test_context:
+            document_controller = test_context.document_controller
+            camera_hardware_source = test_context.camera_hardware_source
+            # the camera's record settings have an exposure of 25 ms, which differs from the panel's 5 ms.
+            camera_record_frame_parameters = camera_hardware_source.get_record_frame_parameters()
+            with acquisition_controller_in_widget(document_controller, "camera", "basic-acquire") as (acquisition_controller, _):
+                camera_component = typing.cast(AcquisitionPanel.CameraAcquisitionDeviceComponentHandler, acquisition_controller._get_device_component_handler("camera"))
+                camera_component._set_camera_hardware_source(camera_hardware_source.hardware_source_id, "ronchigram", 0.005)
+                acquire_task = document_controller.event_loop.create_task(acquisition_controller._acquire())
+                self.assertTrue(run_periodic_until(document_controller, acquire_task.done), "the acquisition didn't finish")
+            self.assertEqual(camera_record_frame_parameters.as_dict(), camera_hardware_source.get_record_frame_parameters().as_dict(), "the acquisition changed the camera's record settings")
+
     def test_camera_series_estimate_adds_control_time(self) -> None:
         test_context, _ = self.__frame_index_test_context()
         with test_context:
@@ -1102,6 +1116,18 @@ class TestCameraControlClass(unittest.TestCase):
                     self.assertEqual(expected_title, data_item.title)
                     self.assertTrue(numpy.array_equal(expected_data, data_item.data), f"the result of {expected_title} has the wrong data")
                     self.assertFalse(data_item.is_live, f"the result of {expected_title} is still live after the acquisition")
+
+    def test_scan_basic_leaves_the_record_settings(self) -> None:
+        test_context = self.__pixel_index_scan_test_context()
+        with test_context:
+            document_controller = test_context.document_controller
+            scan_hardware_source = test_context.scan_hardware_source
+            # the scan's record settings of 1024 x 1024 pixels differ from the panel's frame of 4 x 6 pixels.
+            scan_record_frame_parameters = scan_hardware_source.get_record_frame_parameters()
+            with contextlib.closing(make_scan_controller(document_controller, scan_hardware_source, "basic-acquire")) as acquisition_controller:
+                acquire_task = document_controller.event_loop.create_task(acquisition_controller._acquire())
+                self.assertTrue(run_periodic_until(document_controller, acquire_task.done), "the acquisition didn't finish")
+            self.assertEqual(scan_record_frame_parameters.as_dict(), scan_hardware_source.get_record_frame_parameters().as_dict(), "the acquisition changed the scan's record settings")
 
     def test_scan_result_key_is_the_channel_index(self) -> None:
         test_context = self.__pixel_index_scan_test_context()
@@ -1509,6 +1535,27 @@ class TestCameraControlClass(unittest.TestCase):
                     simulator.resume_event.set()
                 self.assertTrue(run_periodic_until(document_controller, lambda: not acquisition_controller.is_acquiring_model.value), "the acquisition didn't finish")
             self.assertFalse(test_context.instrument._is_synchronized, "the instrument is still in its synchronized state after the acquisition")
+
+    def test_synchronized_scan_keeps_an_edit_of_the_record_settings(self) -> None:
+        test_context, camera = self.__synchronized_test_context()
+        with test_context:
+            document_controller = test_context.document_controller
+            scan_hardware_source = test_context.scan_hardware_source
+            simulator = camera.frame_index_simulator
+            # the camera pauses during the second line of the scan, while the user edits the scan's record settings.
+            simulator.pause_frame_index = 10
+            with contextlib.closing(make_synchronized_scan_controller(document_controller, scan_hardware_source, test_context.camera_hardware_source, "ronchigram")) as acquisition_controller:
+                acquisition_controller.handle_button(typing.cast(typing.Any, None))
+                try:
+                    self.assertTrue(run_periodic_until(document_controller, simulator.paused_event.is_set, 10.0), "the camera didn't reach its pause")
+                    record_frame_parameters = scan_hardware_source.get_record_frame_parameters()
+                    record_frame_parameters.pixel_size = Geometry.IntSize(h=12, w=10)
+                    scan_hardware_source.set_record_frame_parameters(record_frame_parameters)
+                    edited_record_frame_parameters = scan_hardware_source.get_record_frame_parameters()
+                finally:
+                    simulator.resume_event.set()
+                self.assertTrue(run_periodic_until(document_controller, lambda: not acquisition_controller.is_acquiring_model.value), "the acquisition didn't finish")
+            self.assertEqual(edited_record_frame_parameters.as_dict(), scan_hardware_source.get_record_frame_parameters().as_dict(), "the acquisition undid the edit of the scan's record settings")
 
     def test_cancelled_synchronized_scan_restores_both_devices(self) -> None:
         test_context, camera = self.__synchronized_test_context()

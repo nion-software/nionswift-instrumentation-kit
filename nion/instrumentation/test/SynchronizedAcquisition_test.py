@@ -358,8 +358,8 @@ class TestSynchronizedAcquisitionClass(unittest.TestCase):
             self.assertEqual((3, 4, 4, 512), spectrum_images[0].data_shape)
 
     def test_grab_synchronized_basic_eels_followed_by_view(self):
-        # perform a synchronized acquisition followed by a record. tests that the record frame parameters are restored
-        # after a synchronized acquisition.
+        # perform a synchronized acquisition followed by a view of the camera. tests that the synchronized acquisition
+        # leaves the camera's current frame parameters as they were.
         with self.__test_context(is_eels=True) as test_context:
             document_controller = test_context.document_controller
             scan_hardware_source = test_context.scan_hardware_source
@@ -379,8 +379,8 @@ class TestSynchronizedAcquisitionClass(unittest.TestCase):
             self.assertEqual("eV", document_controller.document_model.data_items[0].dimensional_calibrations[-1].units)
 
     def test_grab_synchronized_basic_eels_followed_by_record(self):
-        # perform a synchronized acquisition followed by a record. tests that the record frame parameters are restored
-        # after a synchronized acquisition.
+        # perform a synchronized acquisition followed by a record. tests that the record scans with the scan's record
+        # frame parameters after a synchronized acquisition.
         with self.__test_context(is_eels=True) as test_context:
             scan_hardware_source = test_context.scan_hardware_source
             camera_hardware_source = test_context.camera_hardware_source

@@ -2016,9 +2016,10 @@ def record_thread(
     # note: recording_started_or_error_event must be triggered and this method should not throw exceptions.
     recording_task: RecordingTask | None = None
     try:
-        hardware_source.set_record_frame_parameters(acquisition_parameters.frame_parameters)
-        # pass the acquisition_task_parameters, so they can get to _create_acquisition_record_task
-        recording_task = hardware_source.start_recording(acquisition_task_parameters=acquisition_parameters.acquisition_task_parameters)
+        # pass the frame parameters to the record, so that the hardware source's record frame parameters stay as they
+        # were, and pass the acquisition_task_parameters, so that they reach _create_acquisition_record_task.
+        recording_task = hardware_source.start_recording(frame_parameters=acquisition_parameters.frame_parameters,
+                                                         acquisition_task_parameters=acquisition_parameters.acquisition_task_parameters)
         is_error_ref[0] = not recording_task.wait_started(timeout=acquisition_parameters.timeout)
     except Exception as e:
         is_error_ref[0] = True
