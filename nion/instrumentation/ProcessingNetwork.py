@@ -95,7 +95,7 @@ class DataItemAssembledDataSink(AssembledDataSink):
     """The storage of a channel's result in a data item.
 
     The data item is live, and the document writes its changes to disk only once the sink finishes, as for the data item
-    of an acquisition through a data stream.
+    of an acquisition through a data stream. The sink raises RuntimeError for an update after it finishes.
     """
 
     def __init__(self, document_model: DocumentModel.DocumentModel) -> None:
@@ -117,6 +117,8 @@ class DataItemAssembledDataSink(AssembledDataSink):
     def update(self, data: _NDArray, src_slice: AcquisitionExecutor.SliceType, dest_slice: AcquisitionExecutor.SliceType,
                data_metadata: DataAndMetadata.DataMetadata, is_complete: bool) -> None:
         assert self.__data_item is not None
+        if self.__transaction is None:
+            raise RuntimeError("The sink received an update after it finished.")
         # the data item accepts only data of its own data type, so the sink converts the source slice of other data,
         # which copies it.
         if data.dtype != data_metadata.data_dtype:

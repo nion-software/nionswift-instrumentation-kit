@@ -242,6 +242,20 @@ class TestProcessingNetworkClass(unittest.TestCase):
                 # test without this. a second finish has no effect.
                 sink.finish()
 
+    def test_data_item_sink_refuses_an_update_after_it_finishes(self) -> None:
+        with TestContext.create_memory_context() as test_context:
+            document_model = test_context.create_document_model()
+            data_item = DataItem.DataItem()
+            document_model.append_data_item(data_item)
+            data_item.reserve_data(data_shape=(2, 2), data_dtype=numpy.dtype(numpy.float32), data_descriptor=DataAndMetadata.DataDescriptor(False, 0, 2))
+            sink = ProcessingNetwork.DataItemAssembledDataSink(document_model)
+            sink.begin(data_item)
+            sink.finish()
+            data = numpy.ones((2, 2), numpy.float32)
+            data_slice = (slice(None), slice(None))
+            with self.assertRaises(RuntimeError, msg="the data item took an update after it finished, outside its transaction"):
+                sink.update(data, data_slice, data_slice, DataAndMetadata.DataMetadata(data_shape=data.shape, data_dtype=data.dtype), True)
+
 
 if __name__ == "__main__":
     unittest.main()
