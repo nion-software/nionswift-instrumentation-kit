@@ -2665,6 +2665,23 @@ def _make_result_update(frames_shape: tuple[int, ...], channel_update: Acquisiti
     return AcquisitionExecutor.ChannelUpdate(data, data_slice, dest_slice, data_metadata, source_layout)
 
 
+# return the unit steps whose devices an acquisition of the step uses: the unit steps of a composite step, or the unit
+# step of another step, which keeps its devices at every value.
+def _get_device_unit_steps(step: AcquisitionDescription.AcquisitionStep) -> typing.Sequence[AcquisitionDescription.UnitStep]:
+    if isinstance(step, AcquisitionDescription.CompositeStep):
+        return step.steps
+    return (step.unit_step,)
+
+
+# return the offset of the frames of the step id along the leading axis of a result: the count of the frames of the
+# steps before it. every value of a parameterized step has the burst count of its unit step.
+def _get_frame_offset(step: AcquisitionDescription.AcquisitionStep, step_id: str) -> tuple[int]:
+    index = int(step_id)
+    if isinstance(step, AcquisitionDescription.CompositeStep):
+        return (sum(unit_step.burst_count for unit_step in step.steps[:index]),)
+    return (index * step.unit_step.burst_count,)
+
+
 class ExecutorPanelAcquisition(PanelAcquisition):
     """An acquisition which the acquisition executors run, and the data items which it writes."""
 
@@ -2723,7 +2740,7 @@ class ExecutorAcquisitionBackend(AcquisitionBackend):
         document_model = document_controller.document_model
         event_loop = document_controller.event_loop
         step = description.step
-        unit_step = step.unit_step
+        device_unit_steps = _get_device_unit_steps(step)
         title = _("Acquisition") + f" ({description.title_base})"
         logger = logging.getLogger("acquisition")
         logger.debug(f"{title}: the executor backend runs the acquisition.")
@@ -2732,16 +2749,15 @@ class ExecutorAcquisitionBackend(AcquisitionBackend):
         # executors, so that a failure to build raises from start_acquisition before the run starts.
         channel_footprints = AcquisitionPlan.estimate_plan(step).channel_footprints
 
-        # the processing network places the frames at each value after those at the values before it, converts them to
-        # the result of an acquisition, and writes them into the sink of the channel's data item. every value has the
-        # burst count of the unit step, and the step id of a value is its index.
+        # the processing network places the frames of each step after those of the steps before it, converts them to the
+        # result of an acquisition, and writes them into the sink of the channel's data item.
         processing_network = ProcessingNetwork.ProcessingNetwork()
         sinks = dict[AcquisitionExecutor.ExecutorChannel, ProcessingNetwork.DataItemAssembledDataSink]()
         for result in description.results:
             sink = ProcessingNetwork.DataItemAssembledDataSink(document_model)
             transform_node = ProcessingNetwork.TransformNode(functools.partial(_make_result_update, description.frames_shape))
             transform_node.connect(ProcessingNetwork.ExitNode(sink))
-            placement_node = ProcessingNetwork.StepPlacementNode(lambda step_id: (int(step_id) * unit_step.burst_count,), channel_footprints[result.channel].data_shape)
+            placement_node = ProcessingNetwork.StepPlacementNode(functools.partial(_get_frame_offset, step), channel_footprints[result.channel].data_shape)
             placement_node.connect(transform_node)
             processing_network.add_route(placement_node, result.channel)
             sinks[result.channel] = sink
@@ -2752,17 +2768,19 @@ class ExecutorAcquisitionBackend(AcquisitionBackend):
         # stop a playing view of each camera, and restart it with the camera's current frame parameters once the
         # acquisition ends.
         restart_view_fns = list[typing.Callable[[], None]]()
-        for camera_spec in unit_step.cameras:
-            camera_hardware_source = typing.cast(camera_base.CameraHardwareSource, HardwareSource.HardwareSourceManager().get_hardware_source_for_hardware_source_id(camera_spec.hardware_source_id))
+        camera_ids = dict.fromkeys(camera_spec.hardware_source_id for unit_step in device_unit_steps for camera_spec in unit_step.cameras)
+        for camera_id in camera_ids:
+            camera_hardware_source = typing.cast(camera_base.CameraHardwareSource, HardwareSource.HardwareSourceManager().get_hardware_source_for_hardware_source_id(camera_id))
             if camera_hardware_source.is_playing:
                 restart_view_fns.append(camera_hardware_source.start_playing)
                 camera_hardware_source.abort_playing(sync_timeout=60.0)
 
-        # stop a playing view of the scan, and restart it once the acquisition ends. the executor of a sequence lets the view
-        # which the scan's sequence mode starts finish its frame and stop, and start_playing does nothing while that view
-        # still scans, so the restart aborts it first.
-        if unit_step.scan is not None:
-            scan_hardware_source = typing.cast(scan_base.ScanHardwareSource, HardwareSource.HardwareSourceManager().get_hardware_source_for_hardware_source_id(unit_step.scan.hardware_source_id))
+        # stop a playing view of each scan, and restart it once the acquisition ends. the executor of a sequence lets the
+        # view which the scan's sequence mode starts finish its frame and stop, and start_playing does nothing while that
+        # view still scans, so the restart aborts it first.
+        scan_ids = dict.fromkeys(unit_step.scan.hardware_source_id for unit_step in device_unit_steps if unit_step.scan is not None)
+        for scan_id in scan_ids:
+            scan_hardware_source = typing.cast(scan_base.ScanHardwareSource, HardwareSource.HardwareSourceManager().get_hardware_source_for_hardware_source_id(scan_id))
             if scan_hardware_source.is_playing:
                 def restart_scan_view(scan_hardware_source: scan_base.ScanHardwareSource) -> None:
                     scan_hardware_source.abort_playing(sync_timeout=60.0)

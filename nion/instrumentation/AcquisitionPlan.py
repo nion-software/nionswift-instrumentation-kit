@@ -33,7 +33,7 @@ class PlanEstimate:
     duration: the expected duration in seconds, or None if an executor of the acquisition can't estimate its own.
     storage_bytes: the size in bytes of the results which the acquisition keeps.
     channel_footprints: the shape and data type of each channel's data over the acquisition, whose leading axis holds the
-    frames at every value of a parameterized step.
+    frames at every value of a parameterized step, or of every unit step of a composite step, one after another.
     """
 
     duration: float | None
@@ -46,8 +46,9 @@ class PlanEstimate:
 
 
 # the time in seconds which the estimate allows for the track to change the parameter of a parameterized step to a
-# value, as the data stream backend's estimate of a Series or a Tableau allows for each frame.
-_PARAMETER_CHANGE_DURATION = 0.2
+# value, as the data stream backend's estimate of a Series or a Tableau allows for each frame, and to change the
+# controls of a unit step of a composite step.
+_CHANGE_DURATION = 0.2
 
 
 def estimate_plan(step: AcquisitionDescription.AcquisitionStep) -> PlanEstimate:
@@ -55,16 +56,21 @@ def estimate_plan(step: AcquisitionDescription.AcquisitionStep) -> PlanEstimate:
 
     The estimate of a unit step is the estimated duration of its executor. The estimate of a parameterized step includes
     the time to change the parameter to each value. The estimate builds the executor of the unit step once, and the
-    executor doesn't call the devices when the estimate builds it.
+    executor doesn't call the devices when the estimate builds it. The estimate of a composite step is the sum of the
+    estimates of its unit steps, with the time to change the controls of each unit step which has controls.
 
-    Raises ValueError if the builder refuses the unit step, or if building its executor raises ValueError.
+    Raises ValueError if the builder refuses a unit step, if building its executor raises ValueError, or if the frames of
+    a channel differ in shape or data type between the unit steps of a composite step.
     """
     if isinstance(step, AcquisitionDescription.ParameterizedStep):
         value_count = len(step.values)
         parameter = step.parameter
         frame_parameter_values = (parameter, [value[0] for value in step.values]) if isinstance(parameter, AcquisitionDescription.DeviceFrameParameter) else None
         estimate = _estimate_unit_step(step.unit_step, value_count, frame_parameter_values)
-        change_duration = _PARAMETER_CHANGE_DURATION * value_count
+        change_duration = _CHANGE_DURATION * value_count
+    elif isinstance(step, AcquisitionDescription.CompositeStep):
+        estimate = _sum_estimates([_estimate_unit_step(unit_step, 1, None) for unit_step in step.steps])
+        change_duration = _CHANGE_DURATION * sum(1 for unit_step in step.steps if unit_step.controls)
     else:
         estimate = _estimate_unit_step(step, 1, None)
         change_duration = 0.0
@@ -92,6 +98,22 @@ def _estimate_unit_step(unit_step: AcquisitionDescription.UnitStep, value_count:
         channel_footprints[channel] = DataAndMetadata.DataMetadata(data_shape=data_shape, data_dtype=data_metadata.data_dtype, data_descriptor=data_metadata.data_descriptor)
         storage_bytes += math.prod(data_shape) * numpy.dtype(data_metadata.data_dtype).itemsize
     return PlanEstimate(duration, storage_bytes, channel_footprints)
+
+
+# return the estimate of the unit steps of a composite step from the estimate of each. see estimate_plan.
+def _sum_estimates(estimates: typing.Sequence[PlanEstimate]) -> PlanEstimate:
+    durations = [estimate.duration for estimate in estimates]
+    duration = sum(duration for duration in durations if duration is not None) if None not in durations else None
+    channel_footprints = dict[AcquisitionExecutor.ExecutorChannel, DataAndMetadata.DataMetadata]()
+    for estimate in estimates:
+        for channel, data_metadata in estimate.channel_footprints.items():
+            if earlier_data_metadata := channel_footprints.get(channel):
+                if earlier_data_metadata.data_shape[1:] != data_metadata.data_shape[1:] or earlier_data_metadata.data_dtype != data_metadata.data_dtype:
+                    raise ValueError(f"The frames of {channel} differ in shape or data type between the unit steps of the composite step.")
+                data_shape = (earlier_data_metadata.data_shape[0] + data_metadata.data_shape[0],) + tuple(data_metadata.data_shape[1:])
+                data_metadata = DataAndMetadata.DataMetadata(data_shape=data_shape, data_dtype=data_metadata.data_dtype, data_descriptor=data_metadata.data_descriptor)
+            channel_footprints[channel] = data_metadata
+    return PlanEstimate(duration, sum(estimate.storage_bytes for estimate in estimates), channel_footprints)
 
 
 class AcquisitionRunStateError(RuntimeError):

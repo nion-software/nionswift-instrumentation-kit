@@ -261,5 +261,31 @@ class ParameterizedStep:
         self.parameter.apply(self.unit_step, self.values[0])
 
 
+@dataclasses.dataclass(frozen=True)
+class CompositeStep:
+    """Unit steps which an acquisition acquires one after another.
+
+    steps: the unit steps, in order. Each has its own devices, burst count, frame parameters and controls.
+
+    Raises ValueError if there is no unit step.
+    """
+
+    # a tuple, so that the step is immutable.
+    steps: tuple[UnitStep, ...]
+
+    @property
+    def unit_step_count(self) -> int:
+        """Return the count of unit steps."""
+        return len(self.steps)
+
+    def get_unit_step(self, index: int) -> UnitStep:
+        """Return the unit step at the index."""
+        return self.steps[index]
+
+    def __post_init__(self) -> None:
+        if not self.steps:
+            raise ValueError("A composite step needs a unit step.")
+
+
 # a description of an acquisition.
-AcquisitionStep = UnitStep | ParameterizedStep
+AcquisitionStep = UnitStep | ParameterizedStep | CompositeStep
