@@ -2255,6 +2255,28 @@ class TestAcquisitionPanelExecutorClass(unittest.TestCase):
                 self.assertTrue(run_periodic_until(document_controller, lambda: not acquisition_controller.is_acquiring_model.value), "the acquisition didn't finish")
             self.assertFalse(test_context.instrument._is_synchronized, "the instrument is still in its synchronized state after the acquisition")
 
+    def test_synchronized_scan_keeps_an_edit_of_the_record_settings(self) -> None:
+        test_context, camera = self.__synchronized_test_context()
+        with test_context, backend_choice_feature_enabled():
+            document_controller = test_context.document_controller
+            scan_hardware_source = test_context.scan_hardware_source
+            simulator = camera.frame_index_simulator
+            # the camera pauses during the second line of the scan, while the user edits the scan's record settings.
+            simulator.pause_frame_index = 10
+            with contextlib.closing(make_synchronized_scan_controller(document_controller, scan_hardware_source, test_context.camera_hardware_source, "ronchigram",
+                                                                      is_executor_backend=True)) as acquisition_controller:
+                acquisition_controller.handle_button(typing.cast(typing.Any, None))
+                try:
+                    self.assertTrue(run_periodic_until(document_controller, simulator.paused_event.is_set, 10.0), "the camera didn't reach its pause")
+                    record_frame_parameters = scan_hardware_source.get_record_frame_parameters()
+                    record_frame_parameters.pixel_size = Geometry.IntSize(h=12, w=10)
+                    scan_hardware_source.set_record_frame_parameters(record_frame_parameters)
+                    edited_record_frame_parameters = scan_hardware_source.get_record_frame_parameters()
+                finally:
+                    simulator.resume_event.set()
+                self.assertTrue(run_periodic_until(document_controller, lambda: not acquisition_controller.is_acquiring_model.value), "the acquisition didn't finish")
+            self.assertEqual(edited_record_frame_parameters.as_dict(), scan_hardware_source.get_record_frame_parameters().as_dict(), "the acquisition undid the edit of the scan's record settings")
+
     def test_cancelled_synchronized_scan_restores_both_devices(self) -> None:
         test_context, camera = self.__synchronized_test_context()
         with test_context, backend_choice_feature_enabled():

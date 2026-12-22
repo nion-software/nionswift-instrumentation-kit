@@ -750,6 +750,24 @@ class TestAcquisitionExecutorClass(unittest.TestCase):
                 executor.prepare()
             executor.abort()
 
+    def test_scan_frame_leaves_the_record_settings(self) -> None:
+        with AcquisitionTestContext.test_context(ScanDataGeneratorConfiguration(PixelIndexScanDataGenerator())) as test_context:
+            scan_hardware_source = test_context.scan_hardware_source
+            # a script sets the scan's record settings to 4 rows of 6 pixels.
+            record_frame_parameters = scan_hardware_source.get_current_frame_parameters()
+            record_frame_parameters.size = Geometry.IntSize(4, 6)
+            record_frame_parameters.pixel_time_us = 10.0
+            scan_hardware_source.set_record_frame_parameters(record_frame_parameters)
+            scan_frame_parameters = make_scan_frame_parameters(scan_hardware_source, Geometry.IntSize(3, 5), 10.0)
+            run_to_completion(scan_base.make_scan_executor(scan_hardware_source, scan_frame_parameters, 1, (0,)))
+            # the script then records with the record settings.
+            recording_task = scan_hardware_source.start_recording(sync_timeout=5.0)
+            xdatas = recording_task.grab_xdatas(timeout=5.0)
+            scan_hardware_source.stop_recording(sync_timeout=5.0)
+            xdata = xdatas[0]
+            assert xdata is not None
+            self.assertEqual((4, 6), xdata.data_shape, "the record after the frame didn't take the scan's record settings")
+
     def test_scan_frame_delivers_each_channel(self) -> None:
         with AcquisitionTestContext.test_context(ScanDataGeneratorConfiguration(PixelIndexScanDataGenerator())) as test_context:
             scan_hardware_source = test_context.scan_hardware_source
@@ -952,7 +970,7 @@ class TestAcquisitionExecutorClass(unittest.TestCase):
             self.assertGreater(timeout, line_time, "the watchdog would fail a scan which waits for a slow camera")
             self.assertGreater(executor._abort_wait, line_time, "an abort would give up on the scan before it ends its line")
 
-    def test_scan_frame_with_a_camera_clock_restores_record_parameters(self) -> None:
+    def test_scan_frame_with_a_camera_clock_keeps_an_edit_of_the_record_settings(self) -> None:
         for is_aborted in (False, True):
             with self.subTest(is_aborted=is_aborted):
                 with AcquisitionTestContext.test_context(is_eels=True) as test_context:
@@ -960,12 +978,16 @@ class TestAcquisitionExecutorClass(unittest.TestCase):
                     camera_hardware_source = test_context.camera_hardware_source
                     camera_frame_parameters = camera_hardware_source.get_current_frame_parameters()
                     camera_frame_parameters.exposure_ms = 2
-                    record_frame_parameters = scan_hardware_source.get_record_frame_parameters()
                     scan_frame_parameters = make_scan_frame_parameters(scan_hardware_source, Geometry.IntSize(3, 6), 10.0)
                     camera_clock = scan_base.CameraClock(camera_hardware_source.hardware_source_id, camera_frame_parameters.exposure_ms)
                     scan_executor = scan_base.ScanFrameAcquisitionExecutor(scan_hardware_source, scan_frame_parameters, (0,), camera_clock=camera_clock)
                     scan_executor.prepare()
                     scan_executor.start()
+                    # a script edits the scan's record settings while the scan follows the camera.
+                    record_frame_parameters = scan_hardware_source.get_record_frame_parameters()
+                    record_frame_parameters.pixel_size = Geometry.IntSize(h=12, w=10)
+                    scan_hardware_source.set_record_frame_parameters(record_frame_parameters)
+                    edited_record_frame_parameters = scan_hardware_source.get_record_frame_parameters()
                     if is_aborted:
                         scan_executor.abort()
                     else:
@@ -980,8 +1002,8 @@ class TestAcquisitionExecutorClass(unittest.TestCase):
                             scan_executor.abort()
                             camera_executor.abort()
                             raise
-                    self.assertEqual(record_frame_parameters.as_dict(), scan_hardware_source.get_record_frame_parameters().as_dict(),
-                                     "the scan kept the record frame parameters of a scan which followed a camera")
+                    self.assertEqual(edited_record_frame_parameters.as_dict(), scan_hardware_source.get_record_frame_parameters().as_dict(),
+                                     "the scan which followed a camera undid the edit of the scan's record settings")
 
     def test_synchronized_scan_puts_each_frame_at_its_pixel(self) -> None:
         # the context of 3 rows of 6 pixels with two scan channels, and a diagonal line of 6 pixels, whose calibrations
