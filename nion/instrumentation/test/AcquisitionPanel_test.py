@@ -1692,6 +1692,52 @@ class TestCameraControlClass(unittest.TestCase):
             self.assertEqual((3, 2), data_items_by_title["Drift Log"].data_shape, "the drift log doesn't show each measurement")
             self.assertEqual([0, 1], list(scan_hardware_source.get_enabled_channel_indexes()), "the drift scans changed the scan's enabled channels")
 
+    def test_synchronized_scan_drift_scans_match_the_drift_region(self) -> None:
+        # the drift scans of a synchronized scan of a rotated subscan have the center and size of the drift region and the drift rotation.
+        test_context, _ = self.__synchronized_test_context(is_eels=True)
+        with test_context:
+            document_controller = test_context.document_controller
+            scan_hardware_source = test_context.scan_hardware_source
+            camera_hardware_source = test_context.camera_hardware_source
+            scan_hardware_source.subscan_region = Geometry.FloatRect.from_tlhw(0.25, 0.25, 0.5, 0.5)
+            scan_hardware_source.subscan_rotation = 0.3
+            scan_hardware_source.subscan_enabled = True
+            scan_hardware_source.drift_enabled = True
+            scan_hardware_source.drift_region = Geometry.FloatRect.from_tlhw(0.1, 0.5, 0.4, 0.2)
+            scan_hardware_source.drift_rotation = 0.5
+            scan_hardware_source.drift_settings = stem_controller.DriftCorrectionSettings(1, stem_controller.DriftIntervalUnit.LINE)
+            with acquisition_panel(document_controller) as panel:
+                panel._activate_synchronized_acquire(scan_hardware_source.hardware_source_id, 6, camera_hardware_source.hardware_source_id, "eels_spectrum", 0.005)
+                acquire_task = document_controller.event_loop.create_task(panel._acquire())
+                self.assertTrue(run_periodic_until(document_controller, acquire_task.done), "the acquisition didn't finish")
+                self.assertTrue(acquire_task.result().success, "the acquisition failed")
+            data_items_by_title = {data_item.title: data_item for data_item in test_context.document_model.data_items}
+            self.assertIn("Scan (Drift)", data_items_by_title, "the scan made no drift scan")
+            scan_metadata = data_items_by_title["Scan (Drift)"].metadata["scan"]
+            for expected, actual in zip((0.3, 0.6), scan_metadata["subscan_fractional_center"]):
+                self.assertAlmostEqual(expected, actual, msg="the drift scan isn't at the drift region")
+            for expected, actual in zip((0.4, 0.2), scan_metadata["subscan_fractional_size"]):
+                self.assertAlmostEqual(expected, actual, msg="the drift scan doesn't have the size of the drift region")
+            self.assertEqual(0.5, scan_metadata["subscan_rotation"], "the drift scan doesn't have the rotation of the drift region")
+
+    def test_synchronized_scan_skips_a_tiny_drift_scan(self) -> None:
+        test_context, _ = self.__synchronized_test_context(is_eels=True)
+        with test_context:
+            document_controller = test_context.document_controller
+            scan_hardware_source = test_context.scan_hardware_source
+            camera_hardware_source = test_context.camera_hardware_source
+            scan_hardware_source.drift_enabled = True
+            scan_hardware_source.drift_settings = stem_controller.DriftCorrectionSettings(1, stem_controller.DriftIntervalUnit.LINE)
+            with acquisition_panel(document_controller) as panel:
+                # a drift scan customization width of 4 pixels gives a drift scan of the drift region with fewer than 8 pixels on each side.
+                AcquisitionPreferences.acquisition_preferences.drift_scan_customization.scan_width_pixels = 4
+                panel._activate_synchronized_acquire(scan_hardware_source.hardware_source_id, 6, camera_hardware_source.hardware_source_id, "eels_spectrum", 0.005)
+                acquire_task = document_controller.event_loop.create_task(panel._acquire())
+                self.assertTrue(run_periodic_until(document_controller, acquire_task.done), "the acquisition didn't finish")
+                self.assertTrue(acquire_task.result().success, "the acquisition failed")
+            data_items_by_title = {data_item.title: data_item for data_item in test_context.document_model.data_items}
+            self.assertNotIn("Scan (Drift)", data_items_by_title, "the scan made a drift scan with fewer than 8 pixels on each side")
+
     def test_synchronized_scan_sequence_measures_drift_before_each_section(self) -> None:
         test_context, _ = self.__synchronized_test_context(is_eels=True)
         with test_context:
