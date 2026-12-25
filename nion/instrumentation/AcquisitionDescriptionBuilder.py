@@ -26,8 +26,8 @@ from nion.utils import Registry
 def build_track_entries(step: AcquisitionDescription.AcquisitionStep) -> AcquisitionTrack.TrackEntries:
     """Return the track entries which run the step.
 
-    When the step is a unit step, its track entry has the step id "0". A parameterized step has a track entry for each of its
-    values, and a composite step for each of its unit steps, in order, and the entry at index k has the step id str(k).
+    When the step is a unit step, its track entry has the step path (). A parameterized step has a track entry for each of its
+    values, and a composite step for each of its unit steps, in order, and the entry at index k has the step path (k,).
 
     The returned entries make the track entry of each value of a parameterized step as the track reads it, and resolve the
     devices of the value's unit step as they make the entry. The builder makes the entry of the first value at once, so that
@@ -52,7 +52,7 @@ class _TrackEntries:
         # every value of a parameterized step has the same devices, so the entry of the first value shows whether the
         # builder refuses the step. the unit steps of a composite step differ, and the builder makes each entry here.
         entry_count = step.unit_step_count if isinstance(step, AcquisitionDescription.CompositeStep) else 1
-        self.__entries = [_build_track_entry(step.get_unit_step(index), str(index)) for index in range(entry_count)]
+        self.__entries = [_build_track_entry(step.get_unit_step(index), self.__get_step_path(index)) for index in range(entry_count)]
 
     def __len__(self) -> int:
         return self.__step.unit_step_count
@@ -63,11 +63,15 @@ class _TrackEntries:
             raise IndexError(index)
         if index < len(self.__entries):
             return self.__entries[index]
-        return _build_track_entry(self.__step.get_unit_step(index), str(index))
+        return _build_track_entry(self.__step.get_unit_step(index), self.__get_step_path(index))
+
+    # return the step path of the entry at the index. the entry of a unit step is the whole step.
+    def __get_step_path(self, index: int) -> AcquisitionTrack.StepPath:
+        return () if isinstance(self.__step, AcquisitionDescription.UnitStep) else (index,)
 
 
-# return the track entry of the unit step, with the step id. see build_track_entries.
-def _build_track_entry(step: AcquisitionDescription.UnitStep, step_id: str) -> AcquisitionTrack.TrackEntry:
+# return the track entry of the unit step, with the step path. see build_track_entries.
+def _build_track_entry(step: AcquisitionDescription.UnitStep, step_path: AcquisitionTrack.StepPath) -> AcquisitionTrack.TrackEntry:
     control_changes = _get_control_changes(step.controls)
     scan_spec = step.scan
     clock_spec = step.clock
@@ -83,16 +87,16 @@ def _build_track_entry(step: AcquisitionDescription.UnitStep, step_id: str) -> A
         if step.burst_count != 1:
             raise ValueError(f"The unit step has a camera and a scan with a burst count of {step.burst_count}. The builder builds a camera and a scan with a burst count of one.")
         build_synchronized_executor = functools.partial(scan_base.make_camera_clock_synchronized_executor, _get_scan(scan_spec), scan_spec, _get_camera(camera_spec), camera_spec)
-        return AcquisitionTrack.TrackEntry(step_id, build_synchronized_executor, control_changes)
+        return AcquisitionTrack.TrackEntry(step_path, build_synchronized_executor, control_changes)
     # the step has a scan or cameras, and not both.
     if scan_spec is not None:
         build_scan_executor = functools.partial(scan_base.make_scan_executor, _get_scan(scan_spec), scan_spec, step.burst_count)
-        return AcquisitionTrack.TrackEntry(step_id, build_scan_executor, control_changes)
+        return AcquisitionTrack.TrackEntry(step_path, build_scan_executor, control_changes)
     if len(step.cameras) != 1:
         raise ValueError(f"The unit step has {len(step.cameras)} cameras, and the builder takes a step of one camera.")
     camera_spec = step.cameras[0]
     build = functools.partial(camera_base.make_camera_sequence_executor, _get_camera(camera_spec), camera_spec, step.burst_count)
-    return AcquisitionTrack.TrackEntry(step_id, build, control_changes)
+    return AcquisitionTrack.TrackEntry(step_path, build, control_changes)
 
 
 # a control of the instrument, which a track changes on a worker thread.

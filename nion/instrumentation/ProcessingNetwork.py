@@ -21,6 +21,7 @@ import numpy.typing
 from nion.data import DataAndMetadata
 from nion.instrumentation import AcquisitionExecutor
 from nion.instrumentation import AcquisitionOrchestrator
+from nion.instrumentation import AcquisitionTrack
 from nion.swift.model import DataItem
 from nion.swift.model import DocumentModel
 from nion.utils import Event
@@ -44,29 +45,29 @@ class ProcessingNode(abc.ABC):
         """Connect the child node, so that it receives what this node forwards."""
         self.__children.append(child)
 
-    def receive(self, step_id: str, channel: AcquisitionExecutor.ExecutorChannel, channel_update: AcquisitionExecutor.ChannelUpdate, is_frame_complete: bool) -> None:
+    def receive(self, step_path: AcquisitionTrack.StepPath, channel: AcquisitionExecutor.ExecutorChannel, channel_update: AcquisitionExecutor.ChannelUpdate, is_frame_complete: bool) -> None:
         """Receive the update of the channel from the step."""
-        self._receive(step_id, channel, channel_update, is_frame_complete)
+        self._receive(step_path, channel, channel_update, is_frame_complete)
 
-    def step_finished(self, track_id: str, step_id: str) -> None:
+    def step_finished(self, track_id: str, step_path: AcquisitionTrack.StepPath) -> None:
         """Receive the end of the step of the track, after the last update of the step.
 
         The node doesn't forward it, since the network calls it on each node which receives it.
         """
-        self._step_finished(track_id, step_id)
+        self._step_finished(track_id, step_path)
 
     def track_finished(self, track_id: str) -> None:
         """Receive the end of the track, whether it completed, aborted, or failed."""
         self._track_finished(track_id)
 
-    def _forward(self, step_id: str, channel: AcquisitionExecutor.ExecutorChannel, channel_update: AcquisitionExecutor.ChannelUpdate, is_frame_complete: bool) -> None:
+    def _forward(self, step_path: AcquisitionTrack.StepPath, channel: AcquisitionExecutor.ExecutorChannel, channel_update: AcquisitionExecutor.ChannelUpdate, is_frame_complete: bool) -> None:
         for child in self.__children:
-            child.receive(step_id, channel, channel_update, is_frame_complete)
+            child.receive(step_path, channel, channel_update, is_frame_complete)
 
     @abc.abstractmethod
-    def _receive(self, step_id: str, channel: AcquisitionExecutor.ExecutorChannel, channel_update: AcquisitionExecutor.ChannelUpdate, is_frame_complete: bool) -> None: ...
+    def _receive(self, step_path: AcquisitionTrack.StepPath, channel: AcquisitionExecutor.ExecutorChannel, channel_update: AcquisitionExecutor.ChannelUpdate, is_frame_complete: bool) -> None: ...
 
-    def _step_finished(self, track_id: str, step_id: str) -> None:
+    def _step_finished(self, track_id: str, step_path: AcquisitionTrack.StepPath) -> None:
         pass
 
     def _track_finished(self, track_id: str) -> None:
@@ -145,8 +146,8 @@ class TransformNode(ProcessingNode):
         super().__init__()
         self.__transform = transform
 
-    def _receive(self, step_id: str, channel: AcquisitionExecutor.ExecutorChannel, channel_update: AcquisitionExecutor.ChannelUpdate, is_frame_complete: bool) -> None:
-        self._forward(step_id, channel, self.__transform(channel_update), is_frame_complete)
+    def _receive(self, step_path: AcquisitionTrack.StepPath, channel: AcquisitionExecutor.ExecutorChannel, channel_update: AcquisitionExecutor.ChannelUpdate, is_frame_complete: bool) -> None:
+        self._forward(step_path, channel, self.__transform(channel_update), is_frame_complete)
 
 
 class ExitNode(ProcessingNode):
@@ -156,14 +157,14 @@ class ExitNode(ProcessingNode):
         super().__init__()
         self.__sink = sink
 
-    def _receive(self, step_id: str, channel: AcquisitionExecutor.ExecutorChannel, channel_update: AcquisitionExecutor.ChannelUpdate, is_frame_complete: bool) -> None:
+    def _receive(self, step_path: AcquisitionTrack.StepPath, channel: AcquisitionExecutor.ExecutorChannel, channel_update: AcquisitionExecutor.ChannelUpdate, is_frame_complete: bool) -> None:
         # a sink doesn't read a source layout, so it receives only the new data.
         new_data = channel_update.get_new_data()
         dest_slice = channel_update.dest_slice if channel_update.dest_slice is not None else channel_update.data_slice
         self.__sink.update(new_data, (slice(None),) * new_data.ndim, dest_slice, channel_update.metadata, is_frame_complete)
-        self._forward(step_id, channel, channel_update, is_frame_complete)
+        self._forward(step_path, channel, channel_update, is_frame_complete)
 
-    def _step_finished(self, track_id: str, step_id: str) -> None:
+    def _step_finished(self, track_id: str, step_path: AcquisitionTrack.StepPath) -> None:
         self.__sink.finish()
 
     def _track_finished(self, track_id: str) -> None:
@@ -178,7 +179,7 @@ class StepPlacementNode(ProcessingNode):
     step's shape in the update's metadata with the shape of the whole result. It doesn't change the data, the data slice
     or the source layout of the update, or the rest of its metadata.
 
-    get_offset: return the offset of a step's data in the result from the step's id, with one value for each leading
+    get_offset: return the offset of a step's data in the result from the step's path, with one value for each leading
     axis.
     data_shape: the shape of the whole result.
 
@@ -186,18 +187,18 @@ class StepPlacementNode(ProcessingNode):
     leading ones.
     """
 
-    def __init__(self, get_offset: typing.Callable[[str], typing.Sequence[int]], data_shape: DataAndMetadata.ShapeType) -> None:
+    def __init__(self, get_offset: typing.Callable[[AcquisitionTrack.StepPath], typing.Sequence[int]], data_shape: DataAndMetadata.ShapeType) -> None:
         super().__init__()
         self.__get_offset = get_offset
         self.__data_shape = tuple(data_shape)
 
-    def _receive(self, step_id: str, channel: AcquisitionExecutor.ExecutorChannel, channel_update: AcquisitionExecutor.ChannelUpdate, is_frame_complete: bool) -> None:
-        offset = tuple(self.__get_offset(step_id))
+    def _receive(self, step_path: AcquisitionTrack.StepPath, channel: AcquisitionExecutor.ExecutorChannel, channel_update: AcquisitionExecutor.ChannelUpdate, is_frame_complete: bool) -> None:
+        offset = tuple(self.__get_offset(step_path))
         data_metadata = channel_update.metadata
         # the node checks the shape here, since it gives the update the shape of the whole result, and a check further
         # on can't see a step whose frames don't fit.
         if tuple(data_metadata.data_shape[len(offset):]) != self.__data_shape[len(offset):]:
-            raise ValueError(f"The data of step {step_id} has the shape {data_metadata.data_shape}, which doesn't fit in a result of the shape {self.__data_shape}.")
+            raise ValueError(f"The data of {AcquisitionTrack.get_step_name(step_path)} has the shape {data_metadata.data_shape}, which doesn't fit in a result of the shape {self.__data_shape}.")
         dest_slice = list(channel_update.dest_slice if channel_update.dest_slice is not None else channel_update.data_slice)
         for axis, axis_offset in enumerate(offset):
             dest_slice[axis] = slice(dest_slice[axis].start + axis_offset, dest_slice[axis].stop + axis_offset, dest_slice[axis].step)
@@ -207,7 +208,7 @@ class StepPlacementNode(ProcessingNode):
                                                             timestamp=data_metadata.timestamp, data_descriptor=data_metadata.data_descriptor,
                                                             timezone=data_metadata.timezone, timezone_offset=data_metadata.timezone_offset)
         result_update = AcquisitionExecutor.ChannelUpdate(channel_update.data, channel_update.data_slice, tuple(dest_slice), result_data_metadata, channel_update.source_layout)
-        self._forward(step_id, channel, result_update, is_frame_complete)
+        self._forward(step_path, channel, result_update, is_frame_complete)
 
 
 class SumNode(ProcessingNode):
@@ -224,7 +225,7 @@ class SumNode(ProcessingNode):
         # them.
         self.__sums = dict[AcquisitionExecutor.ExecutorChannel, _NDArray]()
 
-    def _receive(self, step_id: str, channel: AcquisitionExecutor.ExecutorChannel, channel_update: AcquisitionExecutor.ChannelUpdate, is_frame_complete: bool) -> None:
+    def _receive(self, step_path: AcquisitionTrack.StepPath, channel: AcquisitionExecutor.ExecutorChannel, channel_update: AcquisitionExecutor.ChannelUpdate, is_frame_complete: bool) -> None:
         new_data = channel_update.get_new_data()
         frame_sum = self.__sums.get(channel)
         if frame_sum is None:
@@ -240,7 +241,7 @@ class SumNode(ProcessingNode):
         # the next update adds into the same array, which is all new data. the nodes and sinks which follow have read it
         # by then, since they receive each update on the thread of the event loop before the next.
         sum_update = AcquisitionExecutor.ChannelUpdate(AcquisitionExecutor.SourceData(frame_sum), (slice(None),) * frame_sum.ndim, None, sum_data_metadata)
-        self._forward(step_id, channel, sum_update, is_frame_complete)
+        self._forward(step_path, channel, sum_update, is_frame_complete)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -249,13 +250,13 @@ class _Route:
 
     channel: the channel of the updates.
     track_id: the track of the updates, or None for every track.
-    step_id: the step of the updates, or None for every step.
+    step_path: the prefix of the step paths of the updates, or () for every step.
     node: the node which receives the updates.
     """
 
     channel: AcquisitionExecutor.ExecutorChannel
     track_id: str | None
-    step_id: str | None
+    step_path: AcquisitionTrack.StepPath
     node: ProcessingNode
 
 
@@ -267,14 +268,14 @@ class ProcessingNetwork:
         self.__orchestrator: AcquisitionOrchestrator.AcquisitionOrchestrator | None = None
         self.__listeners = list[Event.EventListener]()
 
-    def add_route(self, node: ProcessingNode, channel: AcquisitionExecutor.ExecutorChannel, *, track_id: str | None = None, step_id: str | None = None) -> None:
+    def add_route(self, node: ProcessingNode, channel: AcquisitionExecutor.ExecutorChannel, *, track_id: str | None = None, step_path: AcquisitionTrack.StepPath = ()) -> None:
         """Route the updates of the channel to the node, and the end of each track from which they come.
 
-        The track id limits the route to the updates of that track, and the step id to the updates of that step. A route
-        limited to a step also takes the end of the step to its node and to the nodes connected after it, except to a node
-        which also receives updates through another route.
+        The track id limits the route to the updates of that track, and the step path to the updates of the steps whose
+        paths begin with it. When a track entry has the route's path, the route also takes the end of its step to its node
+        and to the nodes connected after it, except to a node which also receives updates through another route.
         """
-        self.__routes.append(_Route(channel, track_id, step_id, node))
+        self.__routes.append(_Route(channel, track_id, step_path, node))
 
     def attach(self, orchestrator: AcquisitionOrchestrator.AcquisitionOrchestrator) -> None:
         """Begin routing the updates of the orchestrator's tracks."""
@@ -296,23 +297,23 @@ class ProcessingNetwork:
         if self.__orchestrator is not None:
             self.__orchestrator.report_error(exception)
 
-    def __handle_update(self, track_id: str, step_id: str, update: AcquisitionExecutor.AcquisitionUpdate) -> None:
+    def __handle_update(self, track_id: str, step_path: AcquisitionTrack.StepPath, update: AcquisitionExecutor.AcquisitionUpdate) -> None:
         for channel, channel_update in update.channel_updates.items():
             for route in self.__routes:
-                if route.channel == channel and route.track_id in (None, track_id) and route.step_id in (None, step_id):
+                if route.channel == channel and route.track_id in (None, track_id) and step_path[:len(route.step_path)] == route.step_path:
                     try:
-                        route.node.receive(step_id, channel, channel_update, update.is_frame_complete)
+                        route.node.receive(step_path, channel, channel_update, update.is_frame_complete)
                     except Exception as exception:
                         self.__report_error(exception)
                         return
 
-    def __handle_step_finished(self, track_id: str, step_id: str) -> None:
+    def __handle_step_finished(self, track_id: str, step_path: AcquisitionTrack.StepPath) -> None:
         # a node which another route also reaches may receive further updates, so it doesn't receive the end of the
         # step.
         step_routes = list[_Route]()
         other_routes = list[_Route]()
         for route in self.__routes:
-            if route.step_id == step_id and route.track_id in (None, track_id):
+            if route.step_path == step_path and route.track_id in (None, track_id):
                 step_routes.append(route)
             else:
                 other_routes.append(route)
@@ -322,7 +323,7 @@ class ProcessingNetwork:
         for node in _get_reached_nodes(step_routes):
             if node not in other_nodes:
                 try:
-                    node.step_finished(track_id, step_id)
+                    node.step_finished(track_id, step_path)
                 except Exception as exception:
                     self.__report_error(exception)
 

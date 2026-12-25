@@ -578,7 +578,7 @@ class TestAcquisitionExecutorClass(unittest.TestCase):
             exit_node = ProcessingNetwork.ExitNode(sink)
             # the listener writes each update into the data item as it arrives, as the panel's processing network does, until the test
             # ends.
-            listener = executor.update_ready_event.listen(lambda update: exit_node.receive("0", channel, update.channel_updates[channel], update.is_frame_complete))
+            listener = executor.update_ready_event.listen(lambda update: exit_node.receive((), channel, update.channel_updates[channel], update.is_frame_complete))
             frame_indexes = get_scan_frame_indexes(scan_layout)
             sink.begin(data_item)
             executor.prepare()
@@ -1184,7 +1184,7 @@ class TestAcquisitionExecutorClass(unittest.TestCase):
                 return make_synchronized_executor(scan_hardware_source, camera_hardware_source)
 
             # the track aborts the executor of a step which fails, as in the acquisition panel.
-            track = AcquisitionTrack.AcquisitionTrack("synchronized", [AcquisitionTrack.TrackEntry("0", build_step)])
+            track = AcquisitionTrack.AcquisitionTrack("synchronized", [AcquisitionTrack.TrackEntry((), build_step)])
             orchestrator = AcquisitionOrchestrator.AcquisitionOrchestrator([track], tick_interval=0.001)
             with self.assertRaisesRegex(RuntimeError, "The camera failed to begin."):
                 asyncio.run(asyncio.wait_for(orchestrator.run(), 10.0))

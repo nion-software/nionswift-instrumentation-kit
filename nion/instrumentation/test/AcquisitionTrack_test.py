@@ -137,7 +137,7 @@ class EntriesMadeOnRead:
         if not 0 <= index < self.__count:
             raise IndexError(index)
         self.read_indexes.append(index)
-        return AcquisitionTrack.TrackEntry(str(index), self.__build)
+        return AcquisitionTrack.TrackEntry((index,), self.__build)
 
     def __build(self) -> AcquisitionExecutor.AcquisitionExecutor:
         self.reads_at_build.append(list(self.read_indexes))
@@ -158,8 +158,8 @@ class TestAcquisitionTrackClass(unittest.TestCase):
         # the good track doesn't finish, so only the abort ends it.
         good_executor = FakeExecutor("good", 100, stall_after=0)
         bad_executor = FakeExecutor("bad", fail_at="prepare")
-        good_track = AcquisitionTrack.AcquisitionTrack("good", [AcquisitionTrack.TrackEntry("0", lambda: good_executor)])
-        bad_track = AcquisitionTrack.AcquisitionTrack("bad", [AcquisitionTrack.TrackEntry("0", lambda: bad_executor)])
+        good_track = AcquisitionTrack.AcquisitionTrack("good", [AcquisitionTrack.TrackEntry((0,), lambda: good_executor)])
+        bad_track = AcquisitionTrack.AcquisitionTrack("bad", [AcquisitionTrack.TrackEntry((0,), lambda: bad_executor)])
         orchestrator = AcquisitionOrchestrator.AcquisitionOrchestrator([good_track, bad_track], tick_interval=0.001)
         with self.assertRaisesRegex(RuntimeError, "bad failed to prepare."):
             run_with_timeout(orchestrator.run())
@@ -173,8 +173,8 @@ class TestAcquisitionTrackClass(unittest.TestCase):
             raise ValueError("The step failed to build.")
 
         # the good track doesn't finish, so only the abort ends it.
-        good_track = AcquisitionTrack.AcquisitionTrack("good", [AcquisitionTrack.TrackEntry("0", lambda: FakeExecutor("good", 100, stall_after=0))])
-        bad_track = AcquisitionTrack.AcquisitionTrack("bad", [AcquisitionTrack.TrackEntry("0", build_failing_executor)])
+        good_track = AcquisitionTrack.AcquisitionTrack("good", [AcquisitionTrack.TrackEntry((0,), lambda: FakeExecutor("good", 100, stall_after=0))])
+        bad_track = AcquisitionTrack.AcquisitionTrack("bad", [AcquisitionTrack.TrackEntry((0,), build_failing_executor)])
         orchestrator = AcquisitionOrchestrator.AcquisitionOrchestrator([good_track, bad_track], tick_interval=0.001)
         with self.assertRaisesRegex(ValueError, "The step failed to build."):
             run_with_timeout(orchestrator.run())
@@ -182,7 +182,7 @@ class TestAcquisitionTrackClass(unittest.TestCase):
 
     def test_watchdog_fails_a_stalled_track(self) -> None:
         # a device which stops delivering partway through a step fails the run once its timeout passes.
-        stalled_track = AcquisitionTrack.AcquisitionTrack("stalled", [AcquisitionTrack.TrackEntry("0", lambda: FakeExecutor("stalled", 1000, stall_after=1, timeout=0.05))])
+        stalled_track = AcquisitionTrack.AcquisitionTrack("stalled", [AcquisitionTrack.TrackEntry((0,), lambda: FakeExecutor("stalled", 1000, stall_after=1, timeout=0.05))])
         orchestrator = AcquisitionOrchestrator.AcquisitionOrchestrator([stalled_track], tick_interval=0.001)
         with self.assertRaisesRegex(AcquisitionExecutor.AcquisitionTimeoutError, "stalled"):
             run_with_timeout(orchestrator.run())
@@ -194,7 +194,7 @@ class TestAcquisitionTrackClass(unittest.TestCase):
         def build_step() -> AcquisitionExecutor.AcquisitionExecutor:
             return SynchronizedAcquisitionExecutor.SynchronizedAcquisitionExecutor([FakeExecutor("scan", 1, timeout=3.0)], FakeExecutor("camera", 10, stall_after=2, timeout=0.05))
 
-        track = AcquisitionTrack.AcquisitionTrack("synchronized", [AcquisitionTrack.TrackEntry("0", build_step)])
+        track = AcquisitionTrack.AcquisitionTrack("synchronized", [AcquisitionTrack.TrackEntry((0,), build_step)])
         orchestrator = AcquisitionOrchestrator.AcquisitionOrchestrator([track], tick_interval=0.001)
         start_time = time.monotonic()
         with self.assertRaises(AcquisitionExecutor.AcquisitionTimeoutError):
@@ -205,7 +205,7 @@ class TestAcquisitionTrackClass(unittest.TestCase):
     def test_incomplete_executor_fails_its_track(self) -> None:
         # a device which reports that it is finished with fewer frames than it expected, as when it misses a trigger,
         # fails the run.
-        incomplete_track = AcquisitionTrack.AcquisitionTrack("incomplete", [AcquisitionTrack.TrackEntry("0", lambda: FakeExecutor("incomplete", 20, finish_after=19))])
+        incomplete_track = AcquisitionTrack.AcquisitionTrack("incomplete", [AcquisitionTrack.TrackEntry((0,), lambda: FakeExecutor("incomplete", 20, finish_after=19))])
         orchestrator = AcquisitionOrchestrator.AcquisitionOrchestrator([incomplete_track], tick_interval=0.001)
         with self.assertRaisesRegex(AcquisitionExecutor.AcquisitionIncompleteError, "19 of 20"):
             run_with_timeout(orchestrator.run())
@@ -213,7 +213,7 @@ class TestAcquisitionTrackClass(unittest.TestCase):
 
     def test_track_finished_event_fires_once_on_abort(self) -> None:
         track_finished_ids = list[str]()
-        track = AcquisitionTrack.AcquisitionTrack("track", [AcquisitionTrack.TrackEntry("0", lambda: FakeExecutor("camera", 100))])
+        track = AcquisitionTrack.AcquisitionTrack("track", [AcquisitionTrack.TrackEntry((0,), lambda: FakeExecutor("camera", 100))])
         # the listener delivers the events until the test ends.
         listener = track.track_finished_event.listen(track_finished_ids.append)
 
@@ -231,11 +231,11 @@ class TestAcquisitionTrackClass(unittest.TestCase):
     def test_step_finished_event_fires_for_each_finished_step(self) -> None:
         # the third step doesn't finish, so only the abort ends it.
         executors = [FakeExecutor("camera"), FakeExecutor("camera"), FakeExecutor("camera", 100, stall_after=0)]
-        track = AcquisitionTrack.AcquisitionTrack("track", [AcquisitionTrack.TrackEntry(str(index), lambda executor=executor: executor) for index, executor in enumerate(executors)])
+        track = AcquisitionTrack.AcquisitionTrack("track", [AcquisitionTrack.TrackEntry((index,), lambda executor=executor: executor) for index, executor in enumerate(executors)])
         orchestrator = AcquisitionOrchestrator.AcquisitionOrchestrator([track], tick_interval=0.001)
-        finished_steps = list[tuple[str, str]]()
+        finished_steps = list[tuple[str, AcquisitionTrack.StepPath]]()
         # the listener delivers the events until the test ends.
-        listener = orchestrator.step_finished_event.listen(lambda track_id, step_id: finished_steps.append((track_id, step_id)))
+        listener = orchestrator.step_finished_event.listen(lambda track_id, step_path: finished_steps.append((track_id, step_path)))
 
         async def abort_during_the_third_step() -> None:
             run_task = asyncio.ensure_future(orchestrator.run())
@@ -245,13 +245,13 @@ class TestAcquisitionTrackClass(unittest.TestCase):
             await run_task
 
         run_with_timeout(abort_during_the_third_step())
-        self.assertEqual([("track", "0"), ("track", "1")], finished_steps)
+        self.assertEqual([("track", (0,)), ("track", (1,))], finished_steps)
 
     def test_abort_while_a_step_prepares_skips_its_start(self) -> None:
         # a device which is slow to prepare isn't started once the acquisition aborts.
         resume_event = threading.Event()
         executor = FakeExecutor("camera", 100, resume_event=resume_event)
-        track = AcquisitionTrack.AcquisitionTrack("track", [AcquisitionTrack.TrackEntry("0", lambda: executor)])
+        track = AcquisitionTrack.AcquisitionTrack("track", [AcquisitionTrack.TrackEntry((0,), lambda: executor)])
         orchestrator = AcquisitionOrchestrator.AcquisitionOrchestrator([track], tick_interval=0.001)
 
         async def abort_during_prepare() -> None:
@@ -275,7 +275,7 @@ class TestAcquisitionTrackClass(unittest.TestCase):
             values_at_build.append(control.value)
             return FakeExecutor("camera")
 
-        track_entries = [AcquisitionTrack.TrackEntry(str(step_index), build_step, (AcquisitionTrack.ControlChange(control, (offset,)),)) for step_index, offset in enumerate((1.0, 3.0))]
+        track_entries = [AcquisitionTrack.TrackEntry((step_index,), build_step, (AcquisitionTrack.ControlChange(control, (offset,)),)) for step_index, offset in enumerate((1.0, 3.0))]
         track = AcquisitionTrack.AcquisitionTrack("track", track_entries)
         run_with_timeout(AcquisitionOrchestrator.AcquisitionOrchestrator([track], tick_interval=0.001).run())
         # each offset is from the value which the control had before the track first changed it.
@@ -292,10 +292,10 @@ class TestAcquisitionTrackClass(unittest.TestCase):
             return FakeExecutor("camera")
 
         track = AcquisitionTrack.AcquisitionTrack("track", [
-            AcquisitionTrack.TrackEntry("0", build_step, (AcquisitionTrack.ControlChange(control, (1.0,)),)),
-            AcquisitionTrack.TrackEntry("1", build_step),
-            AcquisitionTrack.TrackEntry("2", build_step, (AcquisitionTrack.ControlChange(control, (0.0,)),)),
-            AcquisitionTrack.TrackEntry("3", build_step)
+            AcquisitionTrack.TrackEntry((0,), build_step, (AcquisitionTrack.ControlChange(control, (1.0,)),)),
+            AcquisitionTrack.TrackEntry((1,), build_step),
+            AcquisitionTrack.TrackEntry((2,), build_step, (AcquisitionTrack.ControlChange(control, (0.0,)),)),
+            AcquisitionTrack.TrackEntry((3,), build_step)
         ])
         run_with_timeout(AcquisitionOrchestrator.AcquisitionOrchestrator([track], tick_interval=0.001).run())
         self.assertEqual([11.0, 10.0, 10.0, 10.0], values_at_build, "a step without the control acquired at the value of the step before it")
@@ -308,7 +308,7 @@ class TestAcquisitionTrackClass(unittest.TestCase):
         set_control_ids = list[str]()
         controls = (FakeControl("defocus", 10.0, set_control_ids=set_control_ids), FakeControl("stage_x", 30.0, set_control_ids=set_control_ids))
         track = AcquisitionTrack.AcquisitionTrack("track", [
-            AcquisitionTrack.TrackEntry(str(step_index), lambda: FakeExecutor("camera"), tuple(AcquisitionTrack.ControlChange(control, (offset,)) for control in controls))
+            AcquisitionTrack.TrackEntry((step_index,), lambda: FakeExecutor("camera"), tuple(AcquisitionTrack.ControlChange(control, (offset,)) for control in controls))
             for step_index, offset in enumerate((1.0, 3.0))
         ])
         run_with_timeout(AcquisitionOrchestrator.AcquisitionOrchestrator([track], tick_interval=0.001).run())
@@ -325,7 +325,7 @@ class TestAcquisitionTrackClass(unittest.TestCase):
             executors.append(FakeExecutor("camera"))
             return executors[-1]
 
-        track = AcquisitionTrack.AcquisitionTrack("track", [AcquisitionTrack.TrackEntry("0", build_step, (AcquisitionTrack.ControlChange(control, (1.0,)),))])
+        track = AcquisitionTrack.AcquisitionTrack("track", [AcquisitionTrack.TrackEntry((0,), build_step, (AcquisitionTrack.ControlChange(control, (1.0,)),))])
         orchestrator = AcquisitionOrchestrator.AcquisitionOrchestrator([track], tick_interval=0.001)
 
         async def abort_during_change() -> None:
@@ -347,7 +347,7 @@ class TestAcquisitionTrackClass(unittest.TestCase):
                 # before the track changed it.
                 controls = (FakeControl("defocus", 10.0), FakeControl("energy_offset", 20.0, fail_values=(20.0,)), FakeControl("stage_x", 30.0))
                 executor = FakeExecutor("camera", 2, fail_at="start" if ending == "step failure" else None)
-                track = AcquisitionTrack.AcquisitionTrack("track", [AcquisitionTrack.TrackEntry("0", lambda: executor, tuple(AcquisitionTrack.ControlChange(control, (1.0,)) for control in controls))])
+                track = AcquisitionTrack.AcquisitionTrack("track", [AcquisitionTrack.TrackEntry((0,), lambda: executor, tuple(AcquisitionTrack.ControlChange(control, (1.0,)) for control in controls))])
 
                 async def run_track() -> None:
                     # the first tick starts the step.
@@ -368,7 +368,7 @@ class TestAcquisitionTrackClass(unittest.TestCase):
         # the application cancels every task when it quits, here while a device prepares.
         resume_event = threading.Event()
         executor = FakeExecutor("camera", 100, resume_event=resume_event)
-        track = AcquisitionTrack.AcquisitionTrack("track", [AcquisitionTrack.TrackEntry("0", lambda: executor)])
+        track = AcquisitionTrack.AcquisitionTrack("track", [AcquisitionTrack.TrackEntry((0,), lambda: executor)])
         orchestrator = AcquisitionOrchestrator.AcquisitionOrchestrator([track], tick_interval=0.001)
 
         async def cancel_during_prepare() -> None:
@@ -406,7 +406,7 @@ class TestAcquisitionTrackClass(unittest.TestCase):
                 camera_spec = AcquisitionDescription.CameraSpec(camera_hardware_source.hardware_source_id, camera_frame_parameters.as_dict(), (AcquisitionDescription.ChannelSpec(None),))
                 return camera_base.make_camera_sequence_executor(camera_hardware_source, camera_spec, 2)
 
-            track = AcquisitionTrack.AcquisitionTrack("camera", [AcquisitionTrack.TrackEntry("0", build_step)])
+            track = AcquisitionTrack.AcquisitionTrack("camera", [AcquisitionTrack.TrackEntry((0,), build_step)])
             orchestrator = AcquisitionOrchestrator.AcquisitionOrchestrator([track], tick_interval=0.001)
 
             async def resume_the_camera_after_six_seconds() -> None:
@@ -421,7 +421,7 @@ class TestAcquisitionTrackClass(unittest.TestCase):
             self.assertFalse(track.is_aborted)
 
     def test_track_progress_counts_the_units_of_its_current_step(self) -> None:
-        track = AcquisitionTrack.AcquisitionTrack("track", [AcquisitionTrack.TrackEntry(str(step_index), lambda: FakeExecutor("camera", 4)) for step_index in range(2)])
+        track = AcquisitionTrack.AcquisitionTrack("track", [AcquisitionTrack.TrackEntry((step_index,), lambda: FakeExecutor("camera", 4)) for step_index in range(2)])
         progress = list[float]()
 
         async def run_track() -> None:
@@ -457,19 +457,19 @@ class TestAcquisitionTrackClass(unittest.TestCase):
                 camera_spec = AcquisitionDescription.CameraSpec(camera_hardware_source.hardware_source_id, camera_frame_parameters.as_dict(), (AcquisitionDescription.ChannelSpec(None),))
                 return camera_base.make_camera_sequence_executor(camera_hardware_source, camera_spec, 2)
 
-            track = AcquisitionTrack.AcquisitionTrack("camera", [AcquisitionTrack.TrackEntry("0", build_step), AcquisitionTrack.TrackEntry("1", build_step)])
+            track = AcquisitionTrack.AcquisitionTrack("camera", [AcquisitionTrack.TrackEntry((0,), build_step), AcquisitionTrack.TrackEntry((1,), build_step)])
             orchestrator = AcquisitionOrchestrator.AcquisitionOrchestrator([track], tick_interval=0.001)
-            frame_counts = dict[str, int]()
+            frame_counts = dict[AcquisitionTrack.StepPath, int]()
 
-            def handle_update(track_id: str, step_id: str, update: AcquisitionExecutor.AcquisitionUpdate) -> None:
+            def handle_update(track_id: str, step_path: AcquisitionTrack.StepPath, update: AcquisitionExecutor.AcquisitionUpdate) -> None:
                 data_slice = update.channel_updates[channel].data_slice
-                frame_counts[step_id] = frame_counts.get(step_id, 0) + data_slice[0].stop - data_slice[0].start
+                frame_counts[step_path] = frame_counts.get(step_path, 0) + data_slice[0].stop - data_slice[0].start
 
             # the listener delivers the updates until the test ends.
             listener = orchestrator.update_ready_event.listen(handle_update)
             run_with_timeout(orchestrator.run())
             self.assertFalse(track.is_aborted)
-            self.assertEqual({"0": 2, "1": 2}, frame_counts)
+            self.assertEqual({(0,): 2, (1,): 2}, frame_counts)
 
 
 if __name__ == "__main__":

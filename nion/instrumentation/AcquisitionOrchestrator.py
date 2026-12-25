@@ -32,10 +32,10 @@ class AcquisitionOrchestrator:
         self.__reported_error: Exception | None = None
         self.__error_reported_event: asyncio.Event | None = None
 
-        # fires (track_id, step_id, AcquisitionUpdate) for each update of each track.
+        # fires (track_id, step_path, AcquisitionUpdate) for each update of each track.
         self.update_ready_event = Event.Event()
 
-        # fires (track_id, step_id) once for each step of each track, when the executor of the step finishes.
+        # fires (track_id, step_path) once for each step finished event of each track.
         self.step_finished_event = Event.Event()
 
         # fires (track_id) once for each track, when it ends.
@@ -111,11 +111,11 @@ class AcquisitionOrchestrator:
                 traceback.print_exc()
             raise
 
-    def __handle_update(self, track_id: str, step_id: str, update: AcquisitionExecutor.AcquisitionUpdate) -> None:
-        self.update_ready_event.fire(track_id, step_id, update)
+    def __handle_update(self, track_id: str, step_path: AcquisitionTrack.StepPath, update: AcquisitionExecutor.AcquisitionUpdate) -> None:
+        self.update_ready_event.fire(track_id, step_path, update)
 
-    def __handle_step_finished(self, track_id: str, step_id: str) -> None:
-        self.step_finished_event.fire(track_id, step_id)
+    def __handle_step_finished(self, track_id: str, step_path: AcquisitionTrack.StepPath) -> None:
+        self.step_finished_event.fire(track_id, step_path)
 
     def __handle_track_finished(self, track_id: str) -> None:
         self.track_finished_event.fire(track_id)
