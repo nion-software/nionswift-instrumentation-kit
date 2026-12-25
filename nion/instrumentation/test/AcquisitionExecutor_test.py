@@ -15,6 +15,7 @@ from nion.data import DataAndMetadata
 from nion.device_kit import CameraDevice
 from nion.device_kit import InstrumentDevice
 from nion.device_kit import ScanDevice
+from nion.instrumentation import AcquisitionDescription
 from nion.instrumentation import AcquisitionExecutor
 from nion.instrumentation import AcquisitionOrchestrator
 from nion.instrumentation import AcquisitionTrack
@@ -250,8 +251,9 @@ def make_synchronized_executor(scan_hardware_source: scan_base.ScanHardwareSourc
     camera_frame_parameters.exposure_ms = exposure_ms
     context_frame_parameters = make_scan_frame_parameters(scan_hardware_source, Geometry.IntSize(3, 6), 10.0)
     scan_frame_parameters = scan_hardware_source.apply_scan_context_subscan(context_frame_parameters, (scan_size.height, scan_size.width))
-    return scan_base.make_camera_clock_synchronized_executor(scan_hardware_source, scan_frame_parameters, channel_indexes, camera_hardware_source, camera_frame_parameters,
-                                                             scan_data_wait=scan_data_wait)
+    scan_spec = AcquisitionDescription.ScanSpec(scan_hardware_source.hardware_source_id, scan_frame_parameters.as_dict(), tuple(channel_indexes))
+    camera_spec = AcquisitionDescription.CameraSpec(camera_hardware_source.hardware_source_id, camera_frame_parameters.as_dict(), (AcquisitionDescription.ChannelSpec(None),))
+    return scan_base.make_camera_clock_synchronized_executor(scan_hardware_source, scan_spec, camera_hardware_source, camera_spec, scan_data_wait=scan_data_wait)
 
 
 # advance the started executors together, as the tracks of an acquisition do, until each has finished, and return whether
@@ -301,7 +303,8 @@ class TestAcquisitionExecutorClass(unittest.TestCase):
             camera_hardware_source = test_context.camera_hardware_source
             camera_frame_parameters = camera_hardware_source.get_current_frame_parameters()
             height, width = camera_hardware_source.get_expected_dimensions(camera_frame_parameters)
-            executor = camera_base.make_camera_sequence_executor(camera_hardware_source, camera_frame_parameters, 4)
+            camera_spec = AcquisitionDescription.CameraSpec(camera_hardware_source.hardware_source_id, camera_frame_parameters.as_dict(), (AcquisitionDescription.ChannelSpec(None),))
+            executor = camera_base.make_camera_sequence_executor(camera_hardware_source, camera_spec, 4)
             data = assemble_data(run_to_completion(executor), AcquisitionExecutor.ExecutorChannel(camera_hardware_source.hardware_source_id))
             self.assertEqual((4, height, width), data.shape)
             self.assertTrue(numpy.all(data != 0), "a frame of the sequence is missing")
@@ -311,7 +314,8 @@ class TestAcquisitionExecutorClass(unittest.TestCase):
             camera_hardware_source = test_context.camera_hardware_source
             camera_frame_parameters = camera_hardware_source.get_current_frame_parameters()
             height, width = camera_hardware_source.get_expected_dimensions(camera_frame_parameters)
-            executor = camera_base.make_camera_sequence_executor(camera_hardware_source, camera_frame_parameters, 4, processing="sum_project")
+            camera_spec = AcquisitionDescription.CameraSpec(camera_hardware_source.hardware_source_id, camera_frame_parameters.as_dict(), (AcquisitionDescription.ChannelSpec("sum_project"),))
+            executor = camera_base.make_camera_sequence_executor(camera_hardware_source, camera_spec, 4)
             data = assemble_data(run_to_completion(executor), AcquisitionExecutor.ExecutorChannel(camera_hardware_source.hardware_source_id))
             self.assertEqual((4, width), data.shape)
             self.assertTrue(numpy.all(data != 0), "a spectrum of the sequence is missing")
@@ -322,7 +326,8 @@ class TestAcquisitionExecutorClass(unittest.TestCase):
             camera_hardware_source = test_context.camera_hardware_source
             camera_frame_parameters = camera_hardware_source.get_current_frame_parameters()
             camera_frame_parameters.exposure_ms = 1000
-            executor = camera_base.make_camera_sequence_executor(camera_hardware_source, camera_frame_parameters, 3)
+            camera_spec = AcquisitionDescription.CameraSpec(camera_hardware_source.hardware_source_id, camera_frame_parameters.as_dict(), (AcquisitionDescription.ChannelSpec(None),))
+            executor = camera_base.make_camera_sequence_executor(camera_hardware_source, camera_spec, 3)
             executor.prepare()
             executor.start()
             try:
@@ -337,7 +342,8 @@ class TestAcquisitionExecutorClass(unittest.TestCase):
         with AcquisitionTestContext.test_context(ReadoutFailureConfiguration(), is_eels=True) as test_context:
             camera_hardware_source = test_context.camera_hardware_source
             camera_frame_parameters = camera_hardware_source.get_current_frame_parameters()
-            executor = camera_base.make_camera_sequence_executor(camera_hardware_source, camera_frame_parameters, 3)
+            camera_spec = AcquisitionDescription.CameraSpec(camera_hardware_source.hardware_source_id, camera_frame_parameters.as_dict(), (AcquisitionDescription.ChannelSpec(None),))
+            executor = camera_base.make_camera_sequence_executor(camera_hardware_source, camera_spec, 3)
             executor.prepare()
             executor.start()
             try:
@@ -356,7 +362,8 @@ class TestAcquisitionExecutorClass(unittest.TestCase):
             threads_before_acquisition = set(threading.enumerate())
             aborted_frame_parameters = copy.deepcopy(camera_frame_parameters)
             aborted_frame_parameters.exposure_ms = 1000
-            executor = camera_base.make_camera_sequence_executor(camera_hardware_source, aborted_frame_parameters, 3)
+            camera_spec = AcquisitionDescription.CameraSpec(camera_hardware_source.hardware_source_id, aborted_frame_parameters.as_dict(), (AcquisitionDescription.ChannelSpec(None),))
+            executor = camera_base.make_camera_sequence_executor(camera_hardware_source, camera_spec, 3)
             executor.prepare()
             executor.start()
             executor.advance()
@@ -364,7 +371,8 @@ class TestAcquisitionExecutorClass(unittest.TestCase):
             self.assertEqual(set(), set(threading.enumerate()) - threads_before_acquisition)
             # five frames of 250 ms arrive in two deliveries, since the camera delivers about a second of frames at a time.
             camera_frame_parameters.exposure_ms = 250
-            executor = camera_base.make_camera_sequence_executor(camera_hardware_source, camera_frame_parameters, 5)
+            camera_spec = AcquisitionDescription.CameraSpec(camera_hardware_source.hardware_source_id, camera_frame_parameters.as_dict(), (AcquisitionDescription.ChannelSpec(None),))
+            executor = camera_base.make_camera_sequence_executor(camera_hardware_source, camera_spec, 5)
             data = assemble_data(run_to_completion(executor), AcquisitionExecutor.ExecutorChannel(camera_hardware_source.hardware_source_id))
             self.assertEqual(5, data.shape[0])
             self.assertTrue(numpy.all(data != 0), "a frame of the sequence is missing")
@@ -377,7 +385,8 @@ class TestAcquisitionExecutorClass(unittest.TestCase):
                     current_frame_parameters = camera_hardware_source.get_current_frame_parameters()
                     sequence_frame_parameters = copy.deepcopy(current_frame_parameters)
                     sequence_frame_parameters.exposure_ms = current_frame_parameters.exposure_ms * 2
-                    executor = camera_base.make_camera_sequence_executor(camera_hardware_source, sequence_frame_parameters, 2, processing="sum_project")
+                    camera_spec = AcquisitionDescription.CameraSpec(camera_hardware_source.hardware_source_id, sequence_frame_parameters.as_dict(), (AcquisitionDescription.ChannelSpec("sum_project"),))
+                    executor = camera_base.make_camera_sequence_executor(camera_hardware_source, camera_spec, 2)
                     if is_aborted:
                         executor.prepare()
                         executor.start()
@@ -391,7 +400,8 @@ class TestAcquisitionExecutorClass(unittest.TestCase):
             camera_hardware_source = test_context.camera_hardware_source
             camera_frame_parameters = camera_hardware_source.get_current_frame_parameters()
             camera_frame_parameters.exposure_ms = 5
-            executor = camera_base.make_camera_sequence_executor(camera_hardware_source, camera_frame_parameters, 2)
+            camera_spec = AcquisitionDescription.CameraSpec(camera_hardware_source.hardware_source_id, camera_frame_parameters.as_dict(), (AcquisitionDescription.ChannelSpec(None),))
+            executor = camera_base.make_camera_sequence_executor(camera_hardware_source, camera_spec, 2)
             updates = run_to_completion(executor)
             metadata = updates[-1].channel_updates[AcquisitionExecutor.ExecutorChannel(camera_hardware_source.hardware_source_id)].metadata.metadata
             self.assertEqual(0.005, metadata["hardware_source"]["exposure"])
@@ -404,7 +414,8 @@ class TestAcquisitionExecutorClass(unittest.TestCase):
             camera_frame_parameters = camera_hardware_source.get_current_frame_parameters()
             camera_frame_parameters.exposure_ms = 5
             defocus_m = test_context.instrument.defocus_m
-            executor = camera_base.make_camera_sequence_executor(camera_hardware_source, camera_frame_parameters, 2)
+            camera_spec = AcquisitionDescription.CameraSpec(camera_hardware_source.hardware_source_id, camera_frame_parameters.as_dict(), (AcquisitionDescription.ChannelSpec(None),))
+            executor = camera_base.make_camera_sequence_executor(camera_hardware_source, camera_spec, 2)
             updates = list[AcquisitionExecutor.AcquisitionUpdate]()
             # the listener delivers the updates until the test ends.
             listener = executor.update_ready_event.listen(updates.append)
@@ -427,7 +438,8 @@ class TestAcquisitionExecutorClass(unittest.TestCase):
             camera_hardware_source = test_context.camera_hardware_source
             camera_frame_parameters = camera_hardware_source.get_current_frame_parameters()
             camera_frame_parameters.exposure_ms = 5
-            executor = camera_base.make_camera_sequence_executor(camera_hardware_source, camera_frame_parameters, 4)
+            camera_spec = AcquisitionDescription.CameraSpec(camera_hardware_source.hardware_source_id, camera_frame_parameters.as_dict(), (AcquisitionDescription.ChannelSpec(None),))
+            executor = camera_base.make_camera_sequence_executor(camera_hardware_source, camera_spec, 4)
             self.assertAlmostEqual(0.02, executor.estimated_duration)
             channel = AcquisitionExecutor.ExecutorChannel(camera_hardware_source.hardware_source_id)
             footprint = executor.channel_footprints[channel]
@@ -445,7 +457,8 @@ class TestAcquisitionExecutorClass(unittest.TestCase):
             camera_frame_parameters = camera_hardware_source.get_current_frame_parameters()
             camera_frame_parameters.binning = 1
             camera_frame_parameters.exposure_ms = 5
-            executor = camera_base.make_camera_sequence_executor(camera_hardware_source, camera_frame_parameters, 4)
+            camera_spec = AcquisitionDescription.CameraSpec(camera_hardware_source.hardware_source_id, camera_frame_parameters.as_dict(), (AcquisitionDescription.ChannelSpec(None),))
+            executor = camera_base.make_camera_sequence_executor(camera_hardware_source, camera_spec, 4)
             channel = AcquisitionExecutor.ExecutorChannel(camera_hardware_source.hardware_source_id)
             footprint = executor.channel_footprints[channel]
             data = assemble_data(run_to_completion(executor), channel)
@@ -633,7 +646,8 @@ class TestAcquisitionExecutorClass(unittest.TestCase):
             scan_hardware_source.set_channel_enabled(1, True)
             # a slow pixel time makes the view report rows of a frame before the sequence buffer has it.
             scan_frame_parameters = make_scan_frame_parameters(scan_hardware_source, Geometry.IntSize(4, 6), 2000.0)
-            executor = scan_base.make_scan_executor(scan_hardware_source, scan_frame_parameters, 3, (0, 1))
+            scan_spec = AcquisitionDescription.ScanSpec(scan_hardware_source.hardware_source_id, scan_frame_parameters.as_dict(), (0, 1))
+            executor = scan_base.make_scan_executor(scan_hardware_source, scan_spec, 3)
             updates = run_to_completion(executor)
             for channel_index in (0, 1):
                 data = assemble_result(updates, AcquisitionExecutor.ExecutorChannel(scan_hardware_source.hardware_source_id, channel_index), (3, 4, 6))
@@ -649,7 +663,8 @@ class TestAcquisitionExecutorClass(unittest.TestCase):
             scan_hardware_source = test_context.scan_hardware_source
             # each row of two pixels takes 0.5 s.
             scan_frame_parameters = make_scan_frame_parameters(scan_hardware_source, Geometry.IntSize(4, 2), 250000.0)
-            executor = scan_base.make_scan_executor(scan_hardware_source, scan_frame_parameters, 2, (0,))
+            scan_spec = AcquisitionDescription.ScanSpec(scan_hardware_source.hardware_source_id, scan_frame_parameters.as_dict(), (0,))
+            executor = scan_base.make_scan_executor(scan_hardware_source, scan_spec, 2)
             updates = list[AcquisitionExecutor.AcquisitionUpdate]()
             # the listener delivers the updates until the test ends.
             listener = executor.update_ready_event.listen(updates.append)
@@ -677,7 +692,8 @@ class TestAcquisitionExecutorClass(unittest.TestCase):
         with AcquisitionTestContext.test_context(ScanDataGeneratorConfiguration(PixelIndexScanDataGenerator())) as test_context:
             scan_hardware_source = test_context.scan_hardware_source
             scan_frame_parameters = make_scan_frame_parameters(scan_hardware_source, Geometry.IntSize(4, 6), 10.0)
-            executor = scan_base.make_scan_executor(scan_hardware_source, scan_frame_parameters, 5, (0,))
+            scan_spec = AcquisitionDescription.ScanSpec(scan_hardware_source.hardware_source_id, scan_frame_parameters.as_dict(), (0,))
+            executor = scan_base.make_scan_executor(scan_hardware_source, scan_spec, 5)
             updates = list[AcquisitionExecutor.AcquisitionUpdate]()
             # the listener delivers the updates until the test ends.
             listener = executor.update_ready_event.listen(updates.append)
@@ -714,7 +730,8 @@ class TestAcquisitionExecutorClass(unittest.TestCase):
             scan_hardware_source = test_context.scan_hardware_source
             # each frame takes 12 s, so the abort comes during the first.
             scan_frame_parameters = make_scan_frame_parameters(scan_hardware_source, Geometry.IntSize(4, 6), 500000.0)
-            executor = scan_base.make_scan_executor(scan_hardware_source, scan_frame_parameters, 3, (0,))
+            scan_spec = AcquisitionDescription.ScanSpec(scan_hardware_source.hardware_source_id, scan_frame_parameters.as_dict(), (0,))
+            executor = scan_base.make_scan_executor(scan_hardware_source, scan_spec, 3)
             executor.prepare()
             executor.start()
             executor.advance()
@@ -727,7 +744,8 @@ class TestAcquisitionExecutorClass(unittest.TestCase):
         with AcquisitionTestContext.test_context(ScanDataGeneratorConfiguration(ReadoutFailureScanDataGenerator())) as test_context:
             scan_hardware_source = test_context.scan_hardware_source
             scan_frame_parameters = make_scan_frame_parameters(scan_hardware_source, Geometry.IntSize(4, 6), 10.0)
-            executor = scan_base.make_scan_executor(scan_hardware_source, scan_frame_parameters, 3, (0,))
+            scan_spec = AcquisitionDescription.ScanSpec(scan_hardware_source.hardware_source_id, scan_frame_parameters.as_dict(), (0,))
+            executor = scan_base.make_scan_executor(scan_hardware_source, scan_spec, 3)
             executor.prepare()
             executor.start()
             try:
@@ -744,7 +762,8 @@ class TestAcquisitionExecutorClass(unittest.TestCase):
         with AcquisitionTestContext.test_context() as test_context:
             scan_hardware_source = test_context.scan_hardware_source
             scan_frame_parameters = make_scan_frame_parameters(scan_hardware_source, Geometry.IntSize(4, 6), 10.0)
-            executor = scan_base.make_scan_executor(scan_hardware_source, scan_frame_parameters, 3, (0,))
+            scan_spec = AcquisitionDescription.ScanSpec(scan_hardware_source.hardware_source_id, scan_frame_parameters.as_dict(), (0,))
+            executor = scan_base.make_scan_executor(scan_hardware_source, scan_spec, 3)
             scan_hardware_source.set_channel_enabled(1, True)
             with self.assertRaisesRegex(ValueError, "the channels \\[0, 1\\] enabled"):
                 executor.prepare()
@@ -759,7 +778,8 @@ class TestAcquisitionExecutorClass(unittest.TestCase):
             record_frame_parameters.pixel_time_us = 10.0
             scan_hardware_source.set_record_frame_parameters(record_frame_parameters)
             scan_frame_parameters = make_scan_frame_parameters(scan_hardware_source, Geometry.IntSize(3, 5), 10.0)
-            run_to_completion(scan_base.make_scan_executor(scan_hardware_source, scan_frame_parameters, 1, (0,)))
+            scan_spec = AcquisitionDescription.ScanSpec(scan_hardware_source.hardware_source_id, scan_frame_parameters.as_dict(), (0,))
+            run_to_completion(scan_base.make_scan_executor(scan_hardware_source, scan_spec, 1))
             # the script then records with the record settings.
             recording_task = scan_hardware_source.start_recording(sync_timeout=5.0)
             xdatas = recording_task.grab_xdatas(timeout=5.0)
@@ -773,7 +793,8 @@ class TestAcquisitionExecutorClass(unittest.TestCase):
             scan_hardware_source = test_context.scan_hardware_source
             scan_hardware_source.set_channel_enabled(1, True)
             scan_frame_parameters = make_scan_frame_parameters(scan_hardware_source, Geometry.IntSize(4, 6), 10.0)
-            executor = scan_base.make_scan_executor(scan_hardware_source, scan_frame_parameters, 1, (0, 1))
+            scan_spec = AcquisitionDescription.ScanSpec(scan_hardware_source.hardware_source_id, scan_frame_parameters.as_dict(), (0, 1))
+            executor = scan_base.make_scan_executor(scan_hardware_source, scan_spec, 1)
             updates = run_to_completion(executor)
             for channel_index in (0, 1):
                 data = assemble_result(updates, AcquisitionExecutor.ExecutorChannel(scan_hardware_source.hardware_source_id, channel_index), (1, 4, 6))
@@ -786,7 +807,8 @@ class TestAcquisitionExecutorClass(unittest.TestCase):
             scan_hardware_source = test_context.scan_hardware_source
             # each row of two pixels takes 0.5 s.
             scan_frame_parameters = make_scan_frame_parameters(scan_hardware_source, Geometry.IntSize(4, 2), 250000.0)
-            executor = scan_base.make_scan_executor(scan_hardware_source, scan_frame_parameters, 1, (0,))
+            scan_spec = AcquisitionDescription.ScanSpec(scan_hardware_source.hardware_source_id, scan_frame_parameters.as_dict(), (0,))
+            executor = scan_base.make_scan_executor(scan_hardware_source, scan_spec, 1)
             updates = list[AcquisitionExecutor.AcquisitionUpdate]()
             # the listener delivers the updates until the test ends.
             listener = executor.update_ready_event.listen(updates.append)
@@ -815,7 +837,8 @@ class TestAcquisitionExecutorClass(unittest.TestCase):
             # the frame takes 16 s, longer than the abort waits for the scan, so a record which the abort didn't end would
             # still be recording afterwards.
             scan_frame_parameters = make_scan_frame_parameters(scan_hardware_source, Geometry.IntSize(16, 2), 500000.0)
-            executor = scan_base.make_scan_executor(scan_hardware_source, scan_frame_parameters, 1, (0,))
+            scan_spec = AcquisitionDescription.ScanSpec(scan_hardware_source.hardware_source_id, scan_frame_parameters.as_dict(), (0,))
+            executor = scan_base.make_scan_executor(scan_hardware_source, scan_spec, 1)
             executor.prepare()
             executor.start()
             executor.advance()
@@ -828,7 +851,8 @@ class TestAcquisitionExecutorClass(unittest.TestCase):
         with AcquisitionTestContext.test_context(ScanDataGeneratorConfiguration(scan_data_generator)) as test_context:
             scan_hardware_source = test_context.scan_hardware_source
             scan_frame_parameters = make_scan_frame_parameters(scan_hardware_source, Geometry.IntSize(4, 6), 10.0)
-            executor = scan_base.ScanFrameAcquisitionExecutor(scan_hardware_source, scan_frame_parameters, (0,), abort_wait=0.1)
+            scan_spec = AcquisitionDescription.ScanSpec(scan_hardware_source.hardware_source_id, scan_frame_parameters.as_dict(), (0,))
+            executor = scan_base.ScanFrameAcquisitionExecutor(scan_hardware_source, scan_spec, abort_wait=0.1)
             executor.prepare()
             executor.start()
             try:
@@ -846,7 +870,8 @@ class TestAcquisitionExecutorClass(unittest.TestCase):
         with AcquisitionTestContext.test_context(ScanDataGeneratorConfiguration(ReadoutFailureScanDataGenerator())) as test_context:
             scan_hardware_source = test_context.scan_hardware_source
             scan_frame_parameters = make_scan_frame_parameters(scan_hardware_source, Geometry.IntSize(4, 6), 10.0)
-            executor = scan_base.make_scan_executor(scan_hardware_source, scan_frame_parameters, 1, (0,))
+            scan_spec = AcquisitionDescription.ScanSpec(scan_hardware_source.hardware_source_id, scan_frame_parameters.as_dict(), (0,))
+            executor = scan_base.make_scan_executor(scan_hardware_source, scan_spec, 1)
             executor.prepare()
             executor.start()
             try:
@@ -874,7 +899,8 @@ class TestAcquisitionExecutorClass(unittest.TestCase):
             # a single frame moves its center with the sample, and a sequence doesn't.
             for count, expected_center_x_nm in ((1, 2.0), (3, 0.0)):
                 with self.subTest(count=count):
-                    executor = scan_base.make_scan_executor(scan_hardware_source, scan_frame_parameters, count, (0,))
+                    scan_spec = AcquisitionDescription.ScanSpec(scan_hardware_source.hardware_source_id, scan_frame_parameters.as_dict(), (0,))
+                    executor = scan_base.make_scan_executor(scan_hardware_source, scan_spec, count)
                     updates = run_to_completion(executor)
                     metadata = updates[-1].channel_updates[AcquisitionExecutor.ExecutorChannel(scan_hardware_source.hardware_source_id)].metadata.metadata
                     self.assertAlmostEqual(expected_center_x_nm, metadata["scan"]["center_x_nm"], delta=0.1)
@@ -888,14 +914,16 @@ class TestAcquisitionExecutorClass(unittest.TestCase):
             # at its own pixel time, the scan would scan its frame within a few milliseconds.
             scan_frame_parameters = make_scan_frame_parameters(scan_hardware_source, Geometry.IntSize(3, 6), 10.0)
             camera_clock = scan_base.CameraClock(camera_hardware_source.hardware_source_id, camera_frame_parameters.exposure_ms)
-            scan_executor = scan_base.ScanFrameAcquisitionExecutor(scan_hardware_source, scan_frame_parameters, (0,), camera_clock=camera_clock)
+            scan_spec = AcquisitionDescription.ScanSpec(scan_hardware_source.hardware_source_id, scan_frame_parameters.as_dict(), (0,))
+            scan_executor = scan_base.ScanFrameAcquisitionExecutor(scan_hardware_source, scan_spec, camera_clock=camera_clock)
             scan_channel = AcquisitionExecutor.ExecutorChannel(scan_hardware_source.hardware_source_id)
             updates = list[AcquisitionExecutor.AcquisitionUpdate]()
             # the listener delivers the updates until the test ends.
             listener = scan_executor.update_ready_event.listen(updates.append)
             scan_executor.prepare()
             # the camera takes a frame at each pixel of the scan, flyback included.
-            camera_executor = camera_base.make_camera_sequence_executor(camera_hardware_source, camera_frame_parameters, 3 * (6 + scan_executor.flyback_pixels), processing="sum_project")
+            camera_spec = AcquisitionDescription.CameraSpec(camera_hardware_source.hardware_source_id, camera_frame_parameters.as_dict(), (AcquisitionDescription.ChannelSpec("sum_project"),))
+            camera_executor = camera_base.make_camera_sequence_executor(camera_hardware_source, camera_spec, 3 * (6 + scan_executor.flyback_pixels))
             scan_executor.start()
             try:
                 time.sleep(0.2)
@@ -924,12 +952,14 @@ class TestAcquisitionExecutorClass(unittest.TestCase):
             camera_frame_parameters.exposure_ms = 2
             scan_frame_parameters = make_scan_frame_parameters(scan_hardware_source, Geometry.IntSize(3, 6), 10.0)
             camera_clock = scan_base.CameraClock(eels_hardware_source.hardware_source_id, camera_frame_parameters.exposure_ms)
-            scan_executor = scan_base.ScanFrameAcquisitionExecutor(scan_hardware_source, scan_frame_parameters, (0,), camera_clock=camera_clock)
+            scan_spec = AcquisitionDescription.ScanSpec(scan_hardware_source.hardware_source_id, scan_frame_parameters.as_dict(), (0,))
+            scan_executor = scan_base.ScanFrameAcquisitionExecutor(scan_hardware_source, scan_spec, camera_clock=camera_clock)
             scan_executor.prepare()
             scan_executor.start()
             try:
                 # the other camera takes a frame at each pixel of the scan, flyback included.
-                camera_executor = camera_base.make_camera_sequence_executor(camera_hardware_source, camera_frame_parameters, 3 * (6 + scan_executor.flyback_pixels), processing="sum_project")
+                camera_spec = AcquisitionDescription.CameraSpec(camera_hardware_source.hardware_source_id, camera_frame_parameters.as_dict(), (AcquisitionDescription.ChannelSpec("sum_project"),))
+                camera_executor = camera_base.make_camera_sequence_executor(camera_hardware_source, camera_spec, 3 * (6 + scan_executor.flyback_pixels))
                 run_to_completion(camera_executor)
                 time.sleep(0.2)
                 scan_executor.advance()
@@ -947,7 +977,8 @@ class TestAcquisitionExecutorClass(unittest.TestCase):
             scan_frame_parameters = make_scan_frame_parameters(scan_hardware_source, Geometry.IntSize(3, 6), 10.0)
             scan_frame_parameters.ac_line_sync = True
             camera_clock = scan_base.CameraClock(camera_hardware_source.hardware_source_id, camera_frame_parameters.exposure_ms)
-            scan_executor = scan_base.ScanFrameAcquisitionExecutor(scan_hardware_source, scan_frame_parameters, (0,), camera_clock=camera_clock)
+            scan_spec = AcquisitionDescription.ScanSpec(scan_hardware_source.hardware_source_id, scan_frame_parameters.as_dict(), (0,))
+            scan_executor = scan_base.ScanFrameAcquisitionExecutor(scan_hardware_source, scan_spec, camera_clock=camera_clock)
             camera_executor = camera_base.make_camera_scan_executor(camera_hardware_source, camera_frame_parameters, make_scan_layout(), processing="sum_project")
             # the layout has the scan's pixels and flyback, and the scan waits at each of them for a frame of the camera which
             # clocks it, so the two take the same time.
@@ -962,7 +993,8 @@ class TestAcquisitionExecutorClass(unittest.TestCase):
             camera_hardware_source = test_context.camera_hardware_source
             scan_frame_parameters = make_scan_frame_parameters(scan_hardware_source, Geometry.IntSize(4, 512), 10.0)
             camera_clock = scan_base.CameraClock(camera_hardware_source.hardware_source_id, 250)
-            executor = scan_base.ScanFrameAcquisitionExecutor(scan_hardware_source, scan_frame_parameters, (0,), camera_clock=camera_clock)
+            scan_spec = AcquisitionDescription.ScanSpec(scan_hardware_source.hardware_source_id, scan_frame_parameters.as_dict(), (0,))
+            executor = scan_base.ScanFrameAcquisitionExecutor(scan_hardware_source, scan_spec, camera_clock=camera_clock)
             # a line of 512 pixels and two flyback pixels at a camera frame each.
             line_time = (512 + 2) * 0.25
             timeout = executor.timeout
@@ -980,7 +1012,8 @@ class TestAcquisitionExecutorClass(unittest.TestCase):
                     camera_frame_parameters.exposure_ms = 2
                     scan_frame_parameters = make_scan_frame_parameters(scan_hardware_source, Geometry.IntSize(3, 6), 10.0)
                     camera_clock = scan_base.CameraClock(camera_hardware_source.hardware_source_id, camera_frame_parameters.exposure_ms)
-                    scan_executor = scan_base.ScanFrameAcquisitionExecutor(scan_hardware_source, scan_frame_parameters, (0,), camera_clock=camera_clock)
+                    scan_spec = AcquisitionDescription.ScanSpec(scan_hardware_source.hardware_source_id, scan_frame_parameters.as_dict(), (0,))
+                    scan_executor = scan_base.ScanFrameAcquisitionExecutor(scan_hardware_source, scan_spec, camera_clock=camera_clock)
                     scan_executor.prepare()
                     scan_executor.start()
                     # a script edits the scan's record settings while the scan follows the camera.
@@ -991,7 +1024,8 @@ class TestAcquisitionExecutorClass(unittest.TestCase):
                     if is_aborted:
                         scan_executor.abort()
                     else:
-                        camera_executor = camera_base.make_camera_sequence_executor(camera_hardware_source, camera_frame_parameters, 3 * (6 + scan_executor.flyback_pixels), processing="sum_project")
+                        camera_spec = AcquisitionDescription.CameraSpec(camera_hardware_source.hardware_source_id, camera_frame_parameters.as_dict(), (AcquisitionDescription.ChannelSpec("sum_project"),))
+                        camera_executor = camera_base.make_camera_sequence_executor(camera_hardware_source, camera_spec, 3 * (6 + scan_executor.flyback_pixels))
                         camera_executor.prepare()
                         camera_executor.start()
                         try:

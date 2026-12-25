@@ -27,6 +27,7 @@ import weakref
 from nion.data import Calibration
 from nion.data import DataAndMetadata
 from nion.instrumentation import Acquisition
+from nion.instrumentation import AcquisitionDescription
 from nion.instrumentation import AcquisitionExecutor
 from nion.instrumentation import AcquisitionPreferences
 from nion.instrumentation import camera_base
@@ -2595,15 +2596,14 @@ class _ScanAcquisitionExecutor(AcquisitionExecutor.AcquisitionExecutor):
     With a camera clock, the estimate and the waits take the camera's exposure as the pixel time.
     """
 
-    def __init__(self, scan_hardware_source: ScanHardwareSource, scan_frame_parameters: ScanFrameParameters, count: int, channel_indexes: typing.Sequence[int], *,
-                 camera_clock: CameraClock | None = None) -> None:
+    def __init__(self, scan_hardware_source: ScanHardwareSource, scan_spec: AcquisitionDescription.ScanSpec, count: int, *, camera_clock: CameraClock | None = None) -> None:
         super().__init__()
         self._scan_hardware_source = scan_hardware_source
-        self._scan_frame_parameters = copy.deepcopy(scan_frame_parameters)
+        self._scan_frame_parameters = scan_hardware_source.scan_settings.get_frame_parameters_from_dict(copy.deepcopy(dict(scan_spec.frame_parameters)))
         self._count = count
         self._camera_clock = camera_clock
         self._scan_id = uuid.uuid4()
-        self.__channel_indexes = tuple(channel_indexes)
+        self.__channel_indexes = scan_spec.channel_indexes
         self._channels = {Acquisition.Channel(scan_hardware_source.hardware_source_id, str(channel_index)): AcquisitionExecutor.ExecutorChannel(scan_hardware_source.hardware_source_id, channel_index)
                           for channel_index in self.__channel_indexes}
 
@@ -2724,8 +2724,8 @@ class ScanSequenceAcquisitionExecutor(_ScanAcquisitionExecutor):
     which stops before the last frame.
     """
 
-    def __init__(self, scan_hardware_source: ScanHardwareSource, scan_frame_parameters: ScanFrameParameters, count: int, channel_indexes: typing.Sequence[int]) -> None:
-        super().__init__(scan_hardware_source, scan_frame_parameters, count, channel_indexes)
+    def __init__(self, scan_hardware_source: ScanHardwareSource, scan_spec: AcquisitionDescription.ScanSpec, count: int) -> None:
+        super().__init__(scan_hardware_source, scan_spec, count)
 
         # whether prepare entered the sequence mode, which finish or abort leave.
         self.__is_in_sequence_mode = False
@@ -2956,9 +2956,8 @@ class ScanFrameAcquisitionExecutor(_ScanAcquisitionExecutor):
     at each pixel, flyback included, for a frame of the camera, which the caller acquires.
     """
 
-    def __init__(self, scan_hardware_source: ScanHardwareSource, scan_frame_parameters: ScanFrameParameters, channel_indexes: typing.Sequence[int], *, abort_wait: float | None = None,
-                 camera_clock: CameraClock | None = None) -> None:
-        super().__init__(scan_hardware_source, scan_frame_parameters, 1, channel_indexes, camera_clock=camera_clock)
+    def __init__(self, scan_hardware_source: ScanHardwareSource, scan_spec: AcquisitionDescription.ScanSpec, *, abort_wait: float | None = None, camera_clock: CameraClock | None = None) -> None:
+        super().__init__(scan_hardware_source, scan_spec, 1, camera_clock=camera_clock)
         if abort_wait is not None:
             self._abort_wait = abort_wait
 
@@ -3113,17 +3112,15 @@ class ScanFrameAcquisitionExecutor(_ScanAcquisitionExecutor):
                 threading.Thread(target=_release_record_when_finished, args=(record_task,), name="scan record release", daemon=True).start()
 
 
-def make_scan_executor(scan_hardware_source: ScanHardwareSource, scan_frame_parameters: ScanFrameParameters, count: int,
-                       channel_indexes: typing.Sequence[int]) -> AcquisitionExecutor.AcquisitionExecutor:
-    """Return an executor which acquires count frames of the channels with the frame parameters.
+def make_scan_executor(scan_hardware_source: ScanHardwareSource, scan_spec: AcquisitionDescription.ScanSpec, count: int) -> AcquisitionExecutor.AcquisitionExecutor:
+    """Return an executor which acquires count frames of the channels of the scan spec with its frame parameters.
 
     The executor records a single frame, and acquires several in the scan's sequence mode, as a scan through a data
-    stream does. The channels are the indexes of the scan's channels, which have to be those which the scan has enabled
-    when the executor prepares.
+    stream does. The scan spec's channels have to be those which the scan has enabled when the executor prepares.
     """
     if count == 1:
-        return ScanFrameAcquisitionExecutor(scan_hardware_source, scan_frame_parameters, channel_indexes)
-    return ScanSequenceAcquisitionExecutor(scan_hardware_source, scan_frame_parameters, count, channel_indexes)
+        return ScanFrameAcquisitionExecutor(scan_hardware_source, scan_spec)
+    return ScanSequenceAcquisitionExecutor(scan_hardware_source, scan_spec, count)
 
 
 # return the calibrations which the scan gives the rows and columns of a frame of the frame parameters, when the scan
@@ -3265,26 +3262,28 @@ class _CameraClockSynchronizedExecutor(SynchronizedAcquisitionExecutor.Synchroni
             self.__scan_hardware_source.acquisition_state_changed_event.fire(False)
 
 
-def make_camera_clock_synchronized_executor(scan_hardware_source: ScanHardwareSource, scan_frame_parameters: ScanFrameParameters, channel_indexes: typing.Sequence[int],
-                                            camera_hardware_source: camera_base.CameraHardwareSource, camera_frame_parameters: camera_base.CameraFrameParameters, *,
-                                            processing: str | None = None, scan_data_wait: float | None = None) -> SynchronizedAcquisitionExecutor.SynchronizedAcquisitionExecutor:
+def make_camera_clock_synchronized_executor(scan_hardware_source: ScanHardwareSource, scan_spec: AcquisitionDescription.ScanSpec,
+                                            camera_hardware_source: camera_base.CameraHardwareSource, camera_spec: AcquisitionDescription.CameraSpec, *,
+                                            scan_data_wait: float | None = None) -> SynchronizedAcquisitionExecutor.SynchronizedAcquisitionExecutor:
     """Return an executor which acquires a frame of the camera at each pixel of a frame of the scan, as a synchronized scan through a data stream does.
 
     The scan follows the camera's clock, and waits at each pixel, flyback included, for a frame of the camera. The scan
-    acquires the channels with the scan frame parameters, as for make_scan_executor, and the camera acquires with the
-    camera frame parameters and the processing, as for make_camera_scan_executor. The camera's result has the calibrations
+    acquires the channels of the scan spec with its frame parameters, as for make_scan_executor, and the camera acquires
+    the first channel of the camera spec, as for make_camera_sequence_executor. The camera's result has the calibrations
     which the scan gives the frames of a sequence, and the scan's metadata and the instrument's.
 
     Advance raises AcquisitionError when no data of the scan arrives for the scan data wait, if given, or otherwise for
     the wait of a synchronized scan through a data stream: the scan's partial timeout, or 20 s if that is longer.
 
-    Raises ValueError for no channels, since the scan doesn't scan without a channel enabled.
+    Raises ValueError for a scan spec which lists no channel, since the scan doesn't scan without a channel enabled.
     """
-    if not channel_indexes:
+    if not scan_spec.channel_indexes:
         raise ValueError("A synchronized scan needs a channel of the scan, since the scan doesn't scan without a channel enabled.")
+    scan_frame_parameters = scan_hardware_source.scan_settings.get_frame_parameters_from_dict(copy.deepcopy(dict(scan_spec.frame_parameters)))
+    camera_frame_parameters = camera_hardware_source.get_frame_parameters_from_dict(copy.deepcopy(dict(camera_spec.frame_parameters)))
     camera_clock = CameraClock(camera_hardware_source.hardware_source_id, camera_frame_parameters.exposure_ms)
-    scan_executor = ScanFrameAcquisitionExecutor(scan_hardware_source, scan_frame_parameters, channel_indexes, camera_clock=camera_clock)
-    return _CameraClockSynchronizedExecutor(scan_hardware_source, scan_frame_parameters, scan_executor, camera_hardware_source, camera_frame_parameters, processing, scan_data_wait)
+    scan_executor = ScanFrameAcquisitionExecutor(scan_hardware_source, scan_spec, camera_clock=camera_clock)
+    return _CameraClockSynchronizedExecutor(scan_hardware_source, scan_frame_parameters, scan_executor, camera_hardware_source, camera_frame_parameters, camera_spec.channels[0].processing, scan_data_wait)
 
 
 class ScanFrameSequenceDataStream(Acquisition.DataStream):

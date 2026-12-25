@@ -7,6 +7,7 @@ import unittest
 import numpy
 
 from nion.data import DataAndMetadata
+from nion.instrumentation import AcquisitionDescription
 from nion.instrumentation import AcquisitionExecutor
 from nion.instrumentation import AcquisitionOrchestrator
 from nion.instrumentation import AcquisitionTrack
@@ -402,7 +403,8 @@ class TestAcquisitionTrackClass(unittest.TestCase):
             simulator.pause_frame_index = 0
 
             def build_step() -> AcquisitionExecutor.AcquisitionExecutor:
-                return camera_base.make_camera_sequence_executor(camera_hardware_source, camera_frame_parameters, 2)
+                camera_spec = AcquisitionDescription.CameraSpec(camera_hardware_source.hardware_source_id, camera_frame_parameters.as_dict(), (AcquisitionDescription.ChannelSpec(None),))
+                return camera_base.make_camera_sequence_executor(camera_hardware_source, camera_spec, 2)
 
             track = AcquisitionTrack.AcquisitionTrack("camera", [AcquisitionTrack.TrackEntry("0", build_step)])
             orchestrator = AcquisitionOrchestrator.AcquisitionOrchestrator([track], tick_interval=0.001)
@@ -452,7 +454,8 @@ class TestAcquisitionTrackClass(unittest.TestCase):
             channel = AcquisitionExecutor.ExecutorChannel(camera_hardware_source.hardware_source_id)
 
             def build_step() -> AcquisitionExecutor.AcquisitionExecutor:
-                return camera_base.make_camera_sequence_executor(camera_hardware_source, camera_frame_parameters, 2)
+                camera_spec = AcquisitionDescription.CameraSpec(camera_hardware_source.hardware_source_id, camera_frame_parameters.as_dict(), (AcquisitionDescription.ChannelSpec(None),))
+                return camera_base.make_camera_sequence_executor(camera_hardware_source, camera_spec, 2)
 
             track = AcquisitionTrack.AcquisitionTrack("camera", [AcquisitionTrack.TrackEntry("0", build_step), AcquisitionTrack.TrackEntry("1", build_step)])
             orchestrator = AcquisitionOrchestrator.AcquisitionOrchestrator([track], tick_interval=0.001)
