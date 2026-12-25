@@ -82,21 +82,16 @@ def _build_track_entry(step: AcquisitionDescription.UnitStep, step_id: str) -> A
             raise ValueError("The scan clocks the unit step. The builder builds a camera and a scan only when the camera clocks the scan.")
         if step.burst_count != 1:
             raise ValueError(f"The unit step has a camera and a scan with a burst count of {step.burst_count}. The builder builds a camera and a scan with a burst count of one.")
-        scan_hardware_source, scan_frame_parameters = _get_scan(scan_spec)
-        camera_hardware_source, camera_frame_parameters = _get_camera(camera_spec)
-        build_synchronized_executor = functools.partial(scan_base.make_camera_clock_synchronized_executor, scan_hardware_source, scan_frame_parameters, scan_spec.channel_indexes,
-                                                        camera_hardware_source, camera_frame_parameters, processing=camera_spec.channels[0].processing)
+        build_synchronized_executor = functools.partial(scan_base.make_camera_clock_synchronized_executor, _get_scan(scan_spec), scan_spec, _get_camera(camera_spec), camera_spec)
         return AcquisitionTrack.TrackEntry(step_id, build_synchronized_executor, control_changes)
     # the step has a scan or cameras, and not both.
     if scan_spec is not None:
-        scan_hardware_source, scan_frame_parameters = _get_scan(scan_spec)
-        build_scan_executor = functools.partial(scan_base.make_scan_executor, scan_hardware_source, scan_frame_parameters, step.burst_count, scan_spec.channel_indexes)
+        build_scan_executor = functools.partial(scan_base.make_scan_executor, _get_scan(scan_spec), scan_spec, step.burst_count)
         return AcquisitionTrack.TrackEntry(step_id, build_scan_executor, control_changes)
     if len(step.cameras) != 1:
         raise ValueError(f"The unit step has {len(step.cameras)} cameras, and the builder takes a step of one camera.")
     camera_spec = step.cameras[0]
-    hardware_source, camera_frame_parameters = _get_camera(camera_spec)
-    build = functools.partial(camera_base.make_camera_sequence_executor, hardware_source, camera_frame_parameters, step.burst_count, processing=camera_spec.channels[0].processing)
+    build = functools.partial(camera_base.make_camera_sequence_executor, _get_camera(camera_spec), camera_spec, step.burst_count)
     return AcquisitionTrack.TrackEntry(step_id, build, control_changes)
 
 
@@ -166,20 +161,20 @@ def _get_control_changes(control_values: typing.Sequence[AcquisitionDescription.
     return tuple(AcquisitionTrack.ControlChange(_get_control(instrument, control_value), control_value.offset) for control_value in control_values)
 
 
-# return the scan of the scan spec and its frame parameters. raises ValueError if the scan isn't available.
-def _get_scan(scan_spec: AcquisitionDescription.ScanSpec) -> tuple[scan_base.ScanHardwareSource, scan_base.ScanFrameParameters]:
+# return the scan of the scan spec. raises ValueError if the scan isn't available.
+def _get_scan(scan_spec: AcquisitionDescription.ScanSpec) -> scan_base.ScanHardwareSource:
     scan_hardware_source = HardwareSource.HardwareSourceManager().get_hardware_source_for_hardware_source_id(scan_spec.hardware_source_id)
     if not isinstance(scan_hardware_source, scan_base.ScanHardwareSource):
         raise ValueError(f"The scan {scan_spec.hardware_source_id} isn't available.")
-    return scan_hardware_source, scan_hardware_source.scan_settings.get_frame_parameters_from_dict(dict(scan_spec.frame_parameters))
+    return scan_hardware_source
 
 
-# return the camera of the camera spec and its frame parameters. raises ValueError if the camera spec doesn't list exactly
-# one channel, or if the camera isn't available.
-def _get_camera(camera_spec: AcquisitionDescription.CameraSpec) -> tuple[camera_base.CameraHardwareSource, camera_base.CameraFrameParameters]:
+# return the camera of the camera spec. raises ValueError if the camera spec doesn't list exactly one channel, or if the
+# camera isn't available.
+def _get_camera(camera_spec: AcquisitionDescription.CameraSpec) -> camera_base.CameraHardwareSource:
     if len(camera_spec.channels) != 1:
         raise ValueError(f"The camera {camera_spec.hardware_source_id} has {len(camera_spec.channels)} channels, and the builder takes one.")
     hardware_source = HardwareSource.HardwareSourceManager().get_hardware_source_for_hardware_source_id(camera_spec.hardware_source_id)
     if not isinstance(hardware_source, camera_base.CameraHardwareSource):
         raise ValueError(f"The camera {camera_spec.hardware_source_id} isn't available.")
-    return hardware_source, hardware_source.get_frame_parameters_from_dict(dict(camera_spec.frame_parameters))
+    return hardware_source

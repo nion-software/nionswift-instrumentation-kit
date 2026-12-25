@@ -31,6 +31,7 @@ import numpy.typing
 from nion.data import Calibration
 from nion.data import DataAndMetadata
 from nion.instrumentation import Acquisition
+from nion.instrumentation import AcquisitionDescription
 from nion.instrumentation import AcquisitionExecutor
 from nion.instrumentation import AcquisitionPreferences
 from nion.instrumentation import DriftTracker
@@ -2689,15 +2690,13 @@ class CameraAcquisitionExecutor(AcquisitionExecutor.AcquisitionExecutor):
             self.__camera_hardware_source.acquire_sequence_end()
 
 
-def make_camera_sequence_executor(camera_hardware_source: CameraHardwareSource, camera_frame_parameters: CameraFrameParameters,
-                                  count: int, *, processing: str | None = None) -> CameraAcquisitionExecutor:
-    """Return an executor which acquires a sequence of count frames with the frame parameters.
+def make_camera_sequence_executor(camera_hardware_source: CameraHardwareSource, camera_spec: AcquisitionDescription.CameraSpec, count: int) -> CameraAcquisitionExecutor:
+    """Return an executor which acquires a sequence of count frames of the first channel of the camera spec.
 
-    The processing replaces that of the frame parameters: None for whole frames, or "sum_project" for frames summed into
-    one row by the camera.
+    The processing of the channel replaces that of the camera spec's frame parameters.
     """
-    camera_frame_parameters = copy.deepcopy(camera_frame_parameters)
-    camera_frame_parameters.processing = processing
+    camera_frame_parameters = camera_hardware_source.get_frame_parameters_from_dict(copy.deepcopy(dict(camera_spec.frame_parameters)))
+    camera_frame_parameters.processing = camera_spec.channels[0].processing
     return CameraAcquisitionExecutor(camera_hardware_source, camera_frame_parameters, CameraSequence(count))
 
 
@@ -2706,8 +2705,8 @@ def make_camera_scan_executor(camera_hardware_source: CameraHardwareSource, came
                               scan_metadata: typing.Mapping[str, typing.Any] | None = None) -> CameraAcquisitionExecutor:
     """Return an executor which acquires a frame at each pixel of the scan layout with the frame parameters.
 
-    The processing replaces that of the frame parameters, as for make_camera_sequence_executor. The instrument metadata and
-    the scan metadata are as for CameraAcquisitionExecutor.
+    The processing replaces that of the frame parameters: None for whole frames, or "sum_project" for frames summed into
+    one row by the camera. The instrument metadata and the scan metadata are as for CameraAcquisitionExecutor.
     """
     camera_frame_parameters = copy.deepcopy(camera_frame_parameters)
     camera_frame_parameters.processing = processing
