@@ -1,4 +1,5 @@
 import asyncio
+import functools
 import typing
 import unittest
 
@@ -114,8 +115,8 @@ class TestProcessingNetworkClass(unittest.TestCase):
         processing_network = ProcessingNetwork.ProcessingNetwork()
         processing_network.add_route(ProcessingNetwork.ExitNode(scan_sink), AcquisitionExecutor.ExecutorChannel("scan"), track_id="scan")
         processing_network.add_route(ProcessingNetwork.ExitNode(temperature_sink), AcquisitionExecutor.ExecutorChannel("temperature"), track_id="temperature")
-        scan_track = AcquisitionTrack.AcquisitionTrack("scan", [AcquisitionTrack.TrackEntry("0", lambda: FakeExecutor("scan", 2))])
-        temperature_track = AcquisitionTrack.AcquisitionTrack("temperature", [AcquisitionTrack.TrackEntry("0", lambda: FakeExecutor("temperature", 1, 2.0))])
+        scan_track = AcquisitionTrack.AcquisitionTrack("scan", [AcquisitionTrack.TrackEntry((0,), lambda: FakeExecutor("scan", 2))])
+        temperature_track = AcquisitionTrack.AcquisitionTrack("temperature", [AcquisitionTrack.TrackEntry((0,), lambda: FakeExecutor("temperature", 1, 2.0))])
         orchestrator = AcquisitionOrchestrator.AcquisitionOrchestrator([scan_track, temperature_track], tick_interval=0.001)
         processing_network.attach(orchestrator)
         run_with_timeout(orchestrator.run())
@@ -129,9 +130,9 @@ class TestProcessingNetworkClass(unittest.TestCase):
         sinks = [NumpyAssembledDataSink(), NumpyAssembledDataSink()]
         processing_network = ProcessingNetwork.ProcessingNetwork()
         channel = AcquisitionExecutor.ExecutorChannel("camera")
-        for step_id, sink in enumerate(sinks):
-            processing_network.add_route(ProcessingNetwork.ExitNode(sink), channel, step_id=str(step_id))
-        track = AcquisitionTrack.AcquisitionTrack("camera", [AcquisitionTrack.TrackEntry("0", lambda: FakeExecutor("camera", 1)), AcquisitionTrack.TrackEntry("1", lambda: FakeExecutor("camera", 1, 2.0))])
+        for step_index, sink in enumerate(sinks):
+            processing_network.add_route(ProcessingNetwork.ExitNode(sink), channel, step_path=(step_index,))
+        track = AcquisitionTrack.AcquisitionTrack("camera", [AcquisitionTrack.TrackEntry((0,), lambda: FakeExecutor("camera", 1)), AcquisitionTrack.TrackEntry((1,), lambda: FakeExecutor("camera", 1, 2.0))])
         orchestrator = AcquisitionOrchestrator.AcquisitionOrchestrator([track], tick_interval=0.001)
         processing_network.attach(orchestrator)
         run_with_timeout(orchestrator.run())
@@ -139,15 +140,27 @@ class TestProcessingNetworkClass(unittest.TestCase):
         self.assertTrue(numpy.array_equal(numpy.full((2, 2), 1.0), sinks[0].data), "the result of the first step holds the data of another step")
         self.assertTrue(numpy.array_equal(numpy.full((2, 2), 2.0), sinks[1].data), "the result of the second step holds the data of another step")
 
+    def test_route_takes_the_steps_below_its_path(self) -> None:
+        # the route of the path (1,) takes the two steps under it.
+        sink = NumpyAssembledDataSink()
+        processing_network = ProcessingNetwork.ProcessingNetwork()
+        processing_network.add_route(ProcessingNetwork.ExitNode(sink), CHANNEL, step_path=(1,))
+        entries = [AcquisitionTrack.TrackEntry(step_path, functools.partial(FakeExecutor, "camera", 1, fill_value)) for step_path, fill_value in (((0, 0), 1.0), ((1, 0), 2.0), ((1, 1), 3.0))]
+        orchestrator = AcquisitionOrchestrator.AcquisitionOrchestrator([AcquisitionTrack.AcquisitionTrack("camera", entries)], tick_interval=0.001)
+        processing_network.attach(orchestrator)
+        run_with_timeout(orchestrator.run())
+        processing_network.detach()
+        self.assertEqual([2.0, 3.0], [float(data[0, 0]) for data in sink.updated_data], "the result of the path (1,) holds the data of another step")
+
     def test_result_of_two_steps_finishes_after_both(self) -> None:
         # the result is the sum of the frames of both steps.
         sink = NumpyAssembledDataSink()
         sum_node = ProcessingNetwork.SumNode()
         sum_node.connect(ProcessingNetwork.ExitNode(sink))
         processing_network = ProcessingNetwork.ProcessingNetwork()
-        for step_id in ("0", "1"):
-            processing_network.add_route(sum_node, CHANNEL, step_id=step_id)
-        track = AcquisitionTrack.AcquisitionTrack("camera", [AcquisitionTrack.TrackEntry("0", lambda: FakeExecutor("camera", 1)), AcquisitionTrack.TrackEntry("1", lambda: FakeExecutor("camera", 1, 2.0))])
+        for step_path in ((0,), (1,)):
+            processing_network.add_route(sum_node, CHANNEL, step_path=step_path)
+        track = AcquisitionTrack.AcquisitionTrack("camera", [AcquisitionTrack.TrackEntry((0,), lambda: FakeExecutor("camera", 1)), AcquisitionTrack.TrackEntry((1,), lambda: FakeExecutor("camera", 1, 2.0))])
         orchestrator = AcquisitionOrchestrator.AcquisitionOrchestrator([track], tick_interval=0.001)
         processing_network.attach(orchestrator)
         run_with_timeout(orchestrator.run())
@@ -159,7 +172,7 @@ class TestProcessingNetworkClass(unittest.TestCase):
         sink = NumpyAssembledDataSink()
         processing_network = ProcessingNetwork.ProcessingNetwork()
         processing_network.add_route(ProcessingNetwork.ExitNode(sink), CHANNEL)
-        track = AcquisitionTrack.AcquisitionTrack("camera", [AcquisitionTrack.TrackEntry("0", lambda: FakeExecutor("camera", 1)), AcquisitionTrack.TrackEntry("1", lambda: FakeExecutor("camera", 1, 2.0))])
+        track = AcquisitionTrack.AcquisitionTrack("camera", [AcquisitionTrack.TrackEntry((0,), lambda: FakeExecutor("camera", 1)), AcquisitionTrack.TrackEntry((1,), lambda: FakeExecutor("camera", 1, 2.0))])
         orchestrator = AcquisitionOrchestrator.AcquisitionOrchestrator([track], tick_interval=0.001)
         processing_network.attach(orchestrator)
         run_with_timeout(orchestrator.run())
@@ -172,9 +185,9 @@ class TestProcessingNetworkClass(unittest.TestCase):
         sink = NumpyAssembledDataSink()
         exit_node = ProcessingNetwork.ExitNode(sink)
         processing_network = ProcessingNetwork.ProcessingNetwork()
-        processing_network.add_route(exit_node, CHANNEL, step_id="0")
+        processing_network.add_route(exit_node, CHANNEL, step_path=(0,))
         processing_network.add_route(exit_node, AcquisitionExecutor.ExecutorChannel("scan"))
-        track = AcquisitionTrack.AcquisitionTrack("camera", [AcquisitionTrack.TrackEntry("0", lambda: FakeExecutor("camera", 1)), AcquisitionTrack.TrackEntry("1", lambda: FakeExecutor("scan", 1, 2.0))])
+        track = AcquisitionTrack.AcquisitionTrack("camera", [AcquisitionTrack.TrackEntry((0,), lambda: FakeExecutor("camera", 1)), AcquisitionTrack.TrackEntry((1,), lambda: FakeExecutor("scan", 1, 2.0))])
         orchestrator = AcquisitionOrchestrator.AcquisitionOrchestrator([track], tick_interval=0.001)
         processing_network.attach(orchestrator)
         run_with_timeout(orchestrator.run())
@@ -188,7 +201,7 @@ class TestProcessingNetworkClass(unittest.TestCase):
         processing_network = ProcessingNetwork.ProcessingNetwork()
         processing_network.add_route(ProcessingNetwork.ExitNode(sink), CHANNEL)
         control = SinkStateControl(sink)
-        track = AcquisitionTrack.AcquisitionTrack("camera", [AcquisitionTrack.TrackEntry("0", lambda: FakeExecutor("camera", 1), (AcquisitionTrack.ControlChange(control, (1.0,)),))])
+        track = AcquisitionTrack.AcquisitionTrack("camera", [AcquisitionTrack.TrackEntry((), lambda: FakeExecutor("camera", 1), (AcquisitionTrack.ControlChange(control, (1.0,)),))])
         orchestrator = AcquisitionOrchestrator.AcquisitionOrchestrator([track], tick_interval=0.001)
         processing_network.attach(orchestrator)
         run_with_timeout(orchestrator.run())
@@ -203,7 +216,7 @@ class TestProcessingNetworkClass(unittest.TestCase):
         processing_network = ProcessingNetwork.ProcessingNetwork()
         processing_network.add_route(sum_node, AcquisitionExecutor.ExecutorChannel("camera"))
         # three updates of two frames of two pixels of 1.
-        track = AcquisitionTrack.AcquisitionTrack("camera", [AcquisitionTrack.TrackEntry("0", lambda: FakeExecutor("camera", 3))])
+        track = AcquisitionTrack.AcquisitionTrack("camera", [AcquisitionTrack.TrackEntry((0,), lambda: FakeExecutor("camera", 3))])
         orchestrator = AcquisitionOrchestrator.AcquisitionOrchestrator([track], tick_interval=0.001)
         processing_network.attach(orchestrator)
         run_with_timeout(orchestrator.run())
@@ -215,13 +228,13 @@ class TestProcessingNetworkClass(unittest.TestCase):
         # the events of the orchestrator catch the exceptions of their listeners, so a node which fails would otherwise
         # leave the run going.
         class FailingNode(ProcessingNetwork.ProcessingNode):
-            def _receive(self, step_id: str, channel: AcquisitionExecutor.ExecutorChannel, channel_update: AcquisitionExecutor.ChannelUpdate, is_frame_complete: bool) -> None:
+            def _receive(self, step_path: AcquisitionTrack.StepPath, channel: AcquisitionExecutor.ExecutorChannel, channel_update: AcquisitionExecutor.ChannelUpdate, is_frame_complete: bool) -> None:
                 raise ValueError("The node failed to process.")
 
         processing_network = ProcessingNetwork.ProcessingNetwork()
         processing_network.add_route(FailingNode(), AcquisitionExecutor.ExecutorChannel("scan"))
-        good_track = AcquisitionTrack.AcquisitionTrack("good", [AcquisitionTrack.TrackEntry("0", lambda: FakeExecutor("good", 1000))])
-        scan_track = AcquisitionTrack.AcquisitionTrack("scan", [AcquisitionTrack.TrackEntry("0", lambda: FakeExecutor("scan", 1000))])
+        good_track = AcquisitionTrack.AcquisitionTrack("good", [AcquisitionTrack.TrackEntry((0,), lambda: FakeExecutor("good", 1000))])
+        scan_track = AcquisitionTrack.AcquisitionTrack("scan", [AcquisitionTrack.TrackEntry((0,), lambda: FakeExecutor("scan", 1000))])
         orchestrator = AcquisitionOrchestrator.AcquisitionOrchestrator([good_track, scan_track], tick_interval=0.001)
         processing_network.attach(orchestrator)
         with self.assertRaisesRegex(ValueError, "The node failed to process."):
@@ -241,7 +254,7 @@ class TestProcessingNetworkClass(unittest.TestCase):
         for rows, columns in ((slice(0, 2), slice(0, 3)), (slice(2, 3), slice(0, 2))):
             data_slice = (rows, columns, slice(None))
             channel_update = AcquisitionExecutor.ChannelUpdate(AcquisitionExecutor.SourceData(frames), data_slice, (slice(0, 1),) + data_slice, data_metadata, AcquisitionExecutor.SourceLayout(4, 1))
-            exit_node.receive("0", CHANNEL, channel_update, False)
+            exit_node.receive((0,), CHANNEL, channel_update, False)
         expected_data = numpy.broadcast_to(numpy.array([[1, 2, 3], [5, 6, 7], [9, 10, 0]], numpy.float32)[numpy.newaxis, :, :, numpy.newaxis], (1, 3, 3, 4))
         assert sink.data is not None
         self.assertTrue(numpy.array_equal(expected_data, sink.data), f"the result doesn't hold the new pixels: {sink.data[0, :, :, 0].tolist()}")
@@ -252,17 +265,17 @@ class TestProcessingNetworkClass(unittest.TestCase):
         # start of each row, and reports each row in its own update. the result is a sequence of two scans, each in two
         # sections, and the node places each section at the index of its scan, from the row at which the section begins.
         # each spectrum of 4 channels holds 10 times the index of its step, plus the index of its frame.
-        offsets = {"0": (0, 0, 0), "1": (0, 2, 0), "2": (1, 0, 0), "3": (1, 2, 0)}
+        offsets: dict[AcquisitionTrack.StepPath, tuple[int, ...]] = {(0,): (0, 0, 0), (1,): (0, 2, 0), (2,): (1, 0, 0), (3,): (1, 2, 0)}
         sink = NumpyAssembledDataSink()
         placement_node = ProcessingNetwork.StepPlacementNode(offsets.__getitem__, (2, 4, 3, 4))
         placement_node.connect(ProcessingNetwork.ExitNode(sink))
         data_metadata = DataAndMetadata.DataMetadata(data_shape=(1, 2, 3, 4), data_dtype=numpy.float32, data_descriptor=DataAndMetadata.DataDescriptor(True, 2, 1))
         step_frames = [numpy.zeros((8, 4), numpy.float32) + (10 * step_index + numpy.arange(8, dtype=numpy.float32))[:, numpy.newaxis] for step_index in range(4)]
-        for step_id, frames in zip(offsets, step_frames):
+        for step_path, frames in zip(offsets, step_frames):
             for rows in (slice(0, 1), slice(1, 2)):
                 data_slice = (rows, slice(0, 3), slice(None))
                 channel_update = AcquisitionExecutor.ChannelUpdate(AcquisitionExecutor.SourceData(frames), data_slice, (slice(0, 1),) + data_slice, data_metadata, AcquisitionExecutor.SourceLayout(4, 1))
-                placement_node.receive(step_id, CHANNEL, channel_update, rows.stop == 2)
+                placement_node.receive(step_path, CHANNEL, channel_update, rows.stop == 2)
         pixels = [[[1, 2, 3], [5, 6, 7], [11, 12, 13], [15, 16, 17]], [[21, 22, 23], [25, 26, 27], [31, 32, 33], [35, 36, 37]]]
         expected_data = numpy.broadcast_to(numpy.array(pixels, numpy.float32)[:, :, :, numpy.newaxis], (2, 4, 3, 4))
         assert sink.data is not None
@@ -279,7 +292,7 @@ class TestProcessingNetworkClass(unittest.TestCase):
             sink.begin(data_item)
             try:
                 exit_node = ProcessingNetwork.ExitNode(sink)
-                exit_node.receive("0", CHANNEL, make_channel_update(numpy.ones((2, 2), numpy.float32)), True)
+                exit_node.receive((0,), CHANNEL, make_channel_update(numpy.ones((2, 2), numpy.float32)), True)
                 document_model.perform_data_item_updates()
                 self.assertTrue(data_item.is_live)
                 self.assertTrue(document_model.is_in_transaction_state(data_item))

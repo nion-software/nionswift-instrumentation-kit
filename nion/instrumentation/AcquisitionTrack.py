@@ -28,6 +28,15 @@ from nion.utils import Event
 
 _T = typing.TypeVar("_T")
 
+# the index of a step at each level of the description's step tree, outermost first. a tuple, so that a path compares
+# by value with a slice of another path.
+StepPath = tuple[int, ...]
+
+
+def get_step_name(step_path: StepPath) -> str:
+    """Return the name of the step at the path for a message, such as "step 1/0", or "the step" for the path (), which is the only step of its track."""
+    return f"step {'/'.join(str(index) for index in step_path)}" if step_path else "the step"
+
 
 class AcquisitionControl(typing.Protocol):
     """A control of the instrument, which a track changes before a step and restores when the track ends.
@@ -68,12 +77,12 @@ class ControlChange:
 class TrackEntry:
     """One step of a track.
 
-    step_id: the id of the step, unique within its track.
+    step_path: the path of the step, unique within its track.
     build: a function which returns a new executor for the step each time it is called.
     controls: the changes of controls which the track makes before it builds the step's executor.
     """
 
-    step_id: str
+    step_path: StepPath
     build: typing.Callable[[], AcquisitionExecutor.AcquisitionExecutor]
     # a tuple, so that the entry is immutable.
     controls: tuple[ControlChange, ...] = ()
@@ -108,9 +117,9 @@ class AcquisitionTrack:
         self.__is_aborted = False
         self.__is_finished = False
 
-        # the step id and the executor of the current step, the listener to its updates, and the time of its latest
+        # the step path and the executor of the current step, the listener to its updates, and the time of its latest
         # progress.
-        self.__step_id = str()
+        self.__step_path: StepPath = ()
         self.__executor: AcquisitionExecutor.AcquisitionExecutor | None = None
         self.__executor_listener: Event.EventListener | None = None
         self.__progress_time = 0.0
@@ -121,10 +130,11 @@ class AcquisitionTrack:
         self.__start_values = dict[str, tuple[AcquisitionControl, typing.Sequence[float]]]()
         self.__offsets = dict[str, tuple[float, ...]]()
 
-        # fires (step_id, AcquisitionUpdate) for each update of the executor of a step.
+        # fires (step_path, AcquisitionUpdate) for each update of the executor of a step.
         self.update_ready_event = Event.Event()
 
-        # fires (step_id) once for each step whose executor finishes, after the executor's finish returns.
+        # fires (step_path) once for each step whose executor finishes, after the executor's finish returns. the step at
+        # the path () ends when the track ends, and the event doesn't fire for it.
         self.step_finished_event = Event.Event()
 
         # fires (track_id) once, when the track ends.
@@ -196,20 +206,21 @@ class AcquisitionTrack:
         # between calls to advance, which returns without waiting for the devices.
         timeout = executor.timeout
         if timeout is not None and time.monotonic() - self.__progress_time > timeout:
-            raise AcquisitionExecutor.AcquisitionTimeoutError(f"{self.track_id}: step {self.__step_id} made no progress for {timeout:.1f} s.")
+            raise AcquisitionExecutor.AcquisitionTimeoutError(f"{self.track_id}: {get_step_name(self.__step_path)} made no progress for {timeout:.1f} s.")
         if executor.advance():
             await self.__call_in_worker(executor.finish)
             self.__executor = None
             self.__executor_listener = None
             self.__step_index += 1
-            self.step_finished_event.fire(self.__step_id)
+            if self.__step_path:
+                self.step_finished_event.fire(self.__step_path)
             if self.__step_index == len(self.__steps):
                 await self.__end(is_aborted=False)
 
     async def __start_step(self, step: TrackEntry) -> None:
         # before a step, the track returns each control which the step doesn't list to its start value with an offset of
         # 0, in the reverse order of the first changes, and only if the control's latest offset isn't zero.
-        self.__step_id = step.step_id
+        self.__step_path = step.step_path
         listed_control_ids = {control_change.control.control_id for control_change in step.controls}
         control_changes = [ControlChange(control, (0.0,) * len(start_value)) for control_id, (control, start_value) in reversed(self.__start_values.items())
                            if control_id not in listed_control_ids and any(self.__offsets.get(control_id, ()))]
@@ -221,7 +232,7 @@ class AcquisitionTrack:
                 return
         executor = step.build()
         self.__executor = executor
-        self.__executor_listener = executor.update_ready_event.listen(functools.partial(self.__handle_update, step.step_id))
+        self.__executor_listener = executor.update_ready_event.listen(functools.partial(self.__handle_update, step.step_path))
         await self.__call_in_worker(executor.prepare)
         # an abort during prepare leaves the executor unstarted, and the next tick aborts it.
         if self.__is_abort_requested:
@@ -284,6 +295,6 @@ class AcquisitionTrack:
         if restore_error is not None and not is_step_failed:
             raise restore_error
 
-    def __handle_update(self, step_id: str, update: AcquisitionExecutor.AcquisitionUpdate) -> None:
+    def __handle_update(self, step_path: StepPath, update: AcquisitionExecutor.AcquisitionUpdate) -> None:
         self.__progress_time = time.monotonic()
-        self.update_ready_event.fire(step_id, update)
+        self.update_ready_event.fire(step_path, update)

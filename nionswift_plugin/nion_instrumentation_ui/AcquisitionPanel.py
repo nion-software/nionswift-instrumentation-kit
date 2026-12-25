@@ -44,6 +44,7 @@ from nion.instrumentation import AcquisitionDescription
 from nion.instrumentation import AcquisitionExecutor
 from nion.instrumentation import AcquisitionPlan
 from nion.instrumentation import AcquisitionPreferences
+from nion.instrumentation import AcquisitionTrack
 from nion.instrumentation import camera_base
 from nion.instrumentation import DataChannel
 from nion.instrumentation import DriftTracker
@@ -1032,15 +1033,15 @@ class MultipleAcquisitionMethodComponentHandler(AcquisitionMethodComponentHandle
             unit_steps.append(dataclasses.replace(device_step, cameras=(section_camera_spec,), burst_count=section.count, controls=(energy_offset,)))
             # each section has a sequence of its frames, even of one frame, and the sum of its frames if it asks for
             # one, keyed as the data stream backend keys them.
-            step_id = str(index)
+            section_key = str(index)
             section_name = f"{index + 1} / {len(sections)}"
             for result in device_description.results:
-                results.append(ExecutorResultDescription(result.channel, f"{section_name} {result.name}", Acquisition.Channel(step_id, *result.key.segments),
-                                                         step_id=step_id, frames_shape=(section.count,)))
+                results.append(ExecutorResultDescription(result.channel, f"{section_name} {result.name}", Acquisition.Channel(section_key, *result.key.segments),
+                                                         step_path=(index,), frames_shape=(section.count,)))
             if section.include_sum:
                 for result in device_description.results:
-                    results.append(ExecutorResultDescription(result.channel, f"{section_name} {_('Sum')}", Acquisition.Channel(step_id, *result.key.segments, "sum"),
-                                                             step_id=step_id, is_sum=True))
+                    results.append(ExecutorResultDescription(result.channel, f"{section_name} {_('Sum')}", Acquisition.Channel(section_key, *result.key.segments, "sum"),
+                                                             step_path=(index,), is_sum=True))
         return ExecutorAcquisitionDescription(AcquisitionDescription.CompositeStep(tuple(unit_steps)), _("Multiple"), tuple(results))
 
 
@@ -1147,7 +1148,7 @@ class ExecutorResultDescription:
     frames_shape: the shape of the axes along which the result holds the frames: empty for a single frame, which has no
     such axis; the number of frames for a sequence; or the rows and columns of a grid of single frames. A parameterized
     step acquires the grid row by row.
-    step_id: the step whose data the result holds, or None for the data of every step.
+    step_path: the prefix of the step paths whose data the result holds, or () for the data of every step.
     is_sum: whether the result holds the sum of the frames, as a single frame.
     """
 
@@ -1156,7 +1157,7 @@ class ExecutorResultDescription:
     key: Acquisition.Channel
     # a tuple, so that the description is immutable.
     frames_shape: tuple[int, ...] = dataclasses.field(default=(), kw_only=True)
-    step_id: str | None = dataclasses.field(default=None, kw_only=True)
+    step_path: AcquisitionTrack.StepPath = dataclasses.field(default=(), kw_only=True)
     is_sum: bool = dataclasses.field(default=False, kw_only=True)
 
 
@@ -2725,10 +2726,12 @@ def _get_device_unit_steps(step: AcquisitionDescription.AcquisitionStep) -> typi
     return (step.unit_step,)
 
 
-# return the offset of the frames of the step id along the leading axis of a result: the count of the frames of the
+# return the offset of the frames of the step path along the leading axis of a result: the count of the frames of the
 # steps before it. every value of a parameterized step has the burst count of its unit step.
-def _get_frame_offset(step: AcquisitionDescription.AcquisitionStep, step_id: str) -> tuple[int]:
-    index = int(step_id)
+def _get_frame_offset(step: AcquisitionDescription.AcquisitionStep, step_path: AcquisitionTrack.StepPath) -> tuple[int]:
+    if not step_path:
+        return (0,)
+    index = step_path[0]
     if isinstance(step, AcquisitionDescription.CompositeStep):
         return (sum(unit_step.burst_count for unit_step in step.steps[:index]),)
     return (index * step.unit_step.burst_count,)
@@ -2815,10 +2818,10 @@ class ExecutorAcquisitionBackend(AcquisitionBackend):
             if result.is_sum:
                 route_node = ProcessingNetwork.SumNode()
                 route_node.connect(transform_node)
-            elif result.step_id is None:
+            elif not result.step_path:
                 route_node = ProcessingNetwork.StepPlacementNode(functools.partial(_get_frame_offset, step), channel_footprints[result.channel].data_shape)
                 route_node.connect(transform_node)
-            processing_network.add_route(route_node, result.channel, step_id=result.step_id)
+            processing_network.add_route(route_node, result.channel, step_path=result.step_path)
             sinks.append(sink)
 
         run = AcquisitionPlan.AcquisitionRun(step, processing_network)

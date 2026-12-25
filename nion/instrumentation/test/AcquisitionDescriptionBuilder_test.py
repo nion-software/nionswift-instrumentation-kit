@@ -129,16 +129,16 @@ class TestAcquisitionDescriptionBuilderClass(unittest.TestCase):
             track = AcquisitionTrack.AcquisitionTrack("camera", AcquisitionDescriptionBuilder.build_track_entries(parameterized_step))
             orchestrator = AcquisitionOrchestrator.AcquisitionOrchestrator([track], tick_interval=0.001)
             channel = AcquisitionExecutor.ExecutorChannel(camera_hardware_source.hardware_source_id)
-            frame_counts = dict[str, int]()
+            frame_counts = dict[AcquisitionTrack.StepPath, int]()
 
-            def handle_update(track_id: str, step_id: str, update: AcquisitionExecutor.AcquisitionUpdate) -> None:
+            def handle_update(track_id: str, step_path: AcquisitionTrack.StepPath, update: AcquisitionExecutor.AcquisitionUpdate) -> None:
                 data_slice = update.channel_updates[channel].data_slice
-                frame_counts[step_id] = frame_counts.get(step_id, 0) + data_slice[0].stop - data_slice[0].start
+                frame_counts[step_path] = frame_counts.get(step_path, 0) + data_slice[0].stop - data_slice[0].start
 
             # the listener delivers the updates until the test ends.
             listener = orchestrator.update_ready_event.listen(handle_update)
             asyncio.run(asyncio.wait_for(orchestrator.run(), 10.0))
-            self.assertEqual({"0": 2, "1": 2}, frame_counts, "the frames at a value didn't have the step id of the value")
+            self.assertEqual({(0,): 2, (1,): 2}, frame_counts, "the frames at a value didn't have the step path of the value")
             # the instrument's defocus is 500 nm before the acquisition.
             self.assertEqual([501.0, 501.0, 503.0, 503.0], defocus_values, "a frame didn't have the defocus of its value")
             self.assertEqual(500.0, round(test_context.instrument.GetVal("C10") * 1e9, 6), "the acquisition didn't restore the defocus")
@@ -166,16 +166,16 @@ class TestAcquisitionDescriptionBuilderClass(unittest.TestCase):
             track = AcquisitionTrack.AcquisitionTrack("camera", AcquisitionDescriptionBuilder.build_track_entries(composite_step))
             orchestrator = AcquisitionOrchestrator.AcquisitionOrchestrator([track], tick_interval=0.001)
             channel = AcquisitionExecutor.ExecutorChannel(camera_hardware_source.hardware_source_id)
-            frame_counts = dict[str, int]()
+            frame_counts = dict[AcquisitionTrack.StepPath, int]()
 
-            def handle_update(track_id: str, step_id: str, update: AcquisitionExecutor.AcquisitionUpdate) -> None:
+            def handle_update(track_id: str, step_path: AcquisitionTrack.StepPath, update: AcquisitionExecutor.AcquisitionUpdate) -> None:
                 data_slice = update.channel_updates[channel].data_slice
-                frame_counts[step_id] = frame_counts.get(step_id, 0) + data_slice[0].stop - data_slice[0].start
+                frame_counts[step_path] = frame_counts.get(step_path, 0) + data_slice[0].stop - data_slice[0].start
 
             # the listener delivers the updates until the test ends.
             listener = orchestrator.update_ready_event.listen(handle_update)
             asyncio.run(asyncio.wait_for(orchestrator.run(), 10.0))
-            self.assertEqual({"0": 2, "1": 1}, frame_counts, "the frames of a unit step didn't have the step id of the unit step")
+            self.assertEqual({(0,): 2, (1,): 1}, frame_counts, "the frames of a unit step didn't have the step path of the unit step")
             # the instrument's defocus is 500 nm before the acquisition.
             self.assertEqual([(0.005, 501.0), (0.005, 501.0), (0.01, 503.0)], frame_settings, "a frame didn't have the exposure and the defocus of its unit step")
 
@@ -197,7 +197,7 @@ class TestAcquisitionDescriptionBuilderClass(unittest.TestCase):
             orchestrator = AcquisitionOrchestrator.AcquisitionOrchestrator([track], tick_interval=0.001)
             updates = list[AcquisitionExecutor.AcquisitionUpdate]()
             # the listener records the updates until the test ends.
-            listener = orchestrator.update_ready_event.listen(lambda track_id, step_id, update: updates.append(update))
+            listener = orchestrator.update_ready_event.listen(lambda track_id, step_path, update: updates.append(update))
             with self.assertRaisesRegex(ValueError, "not_a_control"):
                 asyncio.run(asyncio.wait_for(orchestrator.run(), 10.0))
             self.assertEqual([], updates, "the camera acquired without the control")
