@@ -77,6 +77,27 @@ class FakeExecutor(AcquisitionExecutor.AcquisitionExecutor):
         pass
 
 
+# a control which records whether the sink has finished when the track changes it, which the track does on a worker
+# thread while the event loop waits for the change.
+class SinkStateControl:
+
+    def __init__(self, sink: NumpyAssembledDataSink) -> None:
+        self.__sink = sink
+        self.value = 0.0
+        self.is_finished_at_each_change = list[bool]()
+
+    @property
+    def control_id(self) -> str:
+        return "defocus"
+
+    def get_value(self) -> typing.Sequence[float]:
+        return (self.value,)
+
+    def set_value(self, value: typing.Sequence[float]) -> None:
+        self.is_finished_at_each_change.append(self.__sink.is_finished)
+        self.value = value[0]
+
+
 class TestProcessingNetworkClass(unittest.TestCase):
 
     def setUp(self) -> None:
@@ -144,6 +165,35 @@ class TestProcessingNetworkClass(unittest.TestCase):
         run_with_timeout(orchestrator.run())
         processing_network.detach()
         self.assertEqual(2, len(sink.updated_data), "the result didn't receive the data of both steps")
+        self.assertTrue(sink.is_finished)
+
+    def test_result_finishes_at_track_end(self) -> None:
+        # the result takes the camera's data of the first step and the scan's data of every step.
+        sink = NumpyAssembledDataSink()
+        exit_node = ProcessingNetwork.ExitNode(sink)
+        processing_network = ProcessingNetwork.ProcessingNetwork()
+        processing_network.add_route(exit_node, CHANNEL, step_id="0")
+        processing_network.add_route(exit_node, AcquisitionExecutor.ExecutorChannel("scan"))
+        track = AcquisitionTrack.AcquisitionTrack("camera", [AcquisitionTrack.TrackEntry("0", lambda: FakeExecutor("camera", 1)), AcquisitionTrack.TrackEntry("1", lambda: FakeExecutor("scan", 1, 2.0))])
+        orchestrator = AcquisitionOrchestrator.AcquisitionOrchestrator([track], tick_interval=0.001)
+        processing_network.attach(orchestrator)
+        run_with_timeout(orchestrator.run())
+        processing_network.detach()
+        self.assertEqual(2, len(sink.updated_data), "the result finished at the end of the first step, before the data of the second step")
+        self.assertTrue(sink.is_finished)
+
+    def test_result_finishes_after_control_restore(self) -> None:
+        # the track changes the control before its one step and restores it before it ends.
+        sink = NumpyAssembledDataSink()
+        processing_network = ProcessingNetwork.ProcessingNetwork()
+        processing_network.add_route(ProcessingNetwork.ExitNode(sink), CHANNEL)
+        control = SinkStateControl(sink)
+        track = AcquisitionTrack.AcquisitionTrack("camera", [AcquisitionTrack.TrackEntry("0", lambda: FakeExecutor("camera", 1), (AcquisitionTrack.ControlChange(control, (1.0,)),))])
+        orchestrator = AcquisitionOrchestrator.AcquisitionOrchestrator([track], tick_interval=0.001)
+        processing_network.attach(orchestrator)
+        run_with_timeout(orchestrator.run())
+        processing_network.detach()
+        self.assertFalse(control.is_finished_at_each_change[-1], "the result finished before the track restored its control")
         self.assertTrue(sink.is_finished)
 
     def test_sum_node_sums_the_frames_of_every_update(self) -> None:
