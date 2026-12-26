@@ -34,13 +34,15 @@ class PlanEstimate:
     duration: the expected duration in seconds, or None if an executor of the acquisition can't estimate its own.
     storage_bytes: the size in bytes of the results which the acquisition keeps.
     channel_footprints: the shape and data type of each channel's data over the acquisition, whose leading axis holds the
-    frames at every value of a parameterized step, or of every unit step of a composite step, one after another.
+    frames at every value of a parameterized step, of every unit step of a composite step or of every repetition of a
+    repeated step, one after another.
     step_estimates: the estimate of each unit step of a composite step, in order, or the one estimate of the unit step of
     a parameterized step, at the unit step's own frame parameters, without the time to change the unit step's controls.
-    A unit step has none.
-    child_count: the count of the unit steps of a composite step or of the values of a parameterized step, or 0 for a
-    unit step.
-    is_uniform: whether every child has the one estimate of step_estimates, as every value of a parameterized step does.
+    A unit step has none. A repeated step has the one estimate of its step.
+    child_count: the count of the unit steps of a composite step, of the values of a parameterized step or of the
+    repetitions of a repeated step, or 0 for a unit step.
+    is_uniform: whether every child has the one estimate of step_estimates, as every value of a parameterized step and
+    every repetition of a repeated step do.
     """
 
     duration: float | None
@@ -58,7 +60,7 @@ class PlanEstimate:
 
 # the time in seconds which the estimate allows for the track to change the parameter of a parameterized step to a
 # value, as the data stream backend's estimate of a Series or a Tableau allows for each frame, and to change the
-# controls of a unit step of a composite step.
+# controls of a unit step of a composite step, or of the unit step of a repeated step before each repetition.
 _CHANGE_DURATION = 0.2
 
 
@@ -68,7 +70,9 @@ def estimate_plan(step: AcquisitionDescription.AcquisitionStep) -> PlanEstimate:
     The estimate of a unit step is the estimated duration of its executor. The estimate of a parameterized step includes
     the time to change the parameter to each value. The estimate builds the executor of the unit step once, and the
     executor doesn't call the devices when the estimate builds it. The estimate of a composite step is the sum of the
-    estimates of its unit steps, with the time to change the controls of each unit step which has controls.
+    estimates of its unit steps, with the time to change the controls of each unit step which has controls. The estimate
+    of a repeated step is the estimate of its step, made once, for each repetition, with the time to change the controls
+    before each repetition of a unit step which has controls.
 
     Raises ValueError if the builder refuses a unit step, if building its executor raises ValueError, or if the frames of
     a channel differ in shape or data type between the unit steps of a composite step.
@@ -91,6 +95,12 @@ def estimate_plan(step: AcquisitionDescription.AcquisitionStep) -> PlanEstimate:
         change_duration = _CHANGE_DURATION * sum(1 for unit_step in step.steps if unit_step.controls)
         duration = sum(duration for duration in durations if duration is not None) + change_duration if None not in durations else None
         return _make_estimate(duration, _join_footprints(step_estimates), step_estimates, len(step_estimates))
+    if isinstance(step, AcquisitionDescription.RepeatedStep):
+        repetition_estimate = estimate_plan(step.step)
+        change_duration = _CHANGE_DURATION if isinstance(step.step, AcquisitionDescription.UnitStep) and step.step.controls else 0.0
+        duration = (repetition_estimate.duration + change_duration) * step.count if repetition_estimate.duration is not None else None
+        channel_footprints = {channel: _with_frame_count(data_metadata, data_metadata.data_shape[0] * step.count) for channel, data_metadata in repetition_estimate.channel_footprints.items()}
+        return _make_estimate(duration, channel_footprints, (repetition_estimate,), step.count, is_uniform=True)
     return _estimate_executor(_build_executor(step))
 
 
@@ -159,7 +169,8 @@ def get_first_frame_index(estimate: PlanEstimate, channel: AcquisitionExecutor.E
     offset = 0
     for depth, index in enumerate(step_path):
         if depth >= len(result_path):
-            # the steps of a composite step differ, and every value of a parameterized step has the frames of its unit step.
+            # the steps of a composite step differ, and the values of a parameterized step and the repetitions of a repeated
+            # step each have the frames of their step.
             if estimate.is_uniform:
                 offset += index * _get_frame_count(estimate.step_estimates[0], channel)
             else:
@@ -175,8 +186,8 @@ def _get_frame_count(estimate: PlanEstimate, channel: AcquisitionExecutor.Execut
 
 
 # return the estimate of the child at the index of the estimate's step: the estimate of the unit step at the index of a
-# composite step, or the one estimate of the unit step of a parameterized step. raises ValueError for an
-# index out of range, and for a unit step, which has no children.
+# composite step, or the one estimate of the unit step of a parameterized step or of the step of a repeated step. raises
+# ValueError for an index out of range, and for a unit step, which has no children.
 def _get_child_estimate(estimate: PlanEstimate, index: int, step_path: AcquisitionTrack.StepPath) -> PlanEstimate:
     if not 0 <= index < estimate.child_count:
         raise ValueError(f"The step path {step_path} isn't a path of the step.")

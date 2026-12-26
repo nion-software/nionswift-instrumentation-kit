@@ -8,6 +8,7 @@ This module is experimental. Its interface may change from one release to the ne
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import logging
 import time
@@ -28,6 +29,7 @@ def build_track_entries(step: AcquisitionDescription.AcquisitionStep) -> Acquisi
 
     When the step is a unit step, its track entry has the step path (). A parameterized step has a track entry for each of its
     values, and a composite step for each of its unit steps, in order, and the entry at index k has the step path (k,).
+    A repeated step has the entries of its step at each repetition, with the index of the repetition before each path.
 
     The returned entries make the track entry of each value of a parameterized step as the track reads it, and resolve the
     devices of the value's unit step as they make the entry. The builder makes the entry of the first value at once, so that
@@ -41,13 +43,15 @@ def build_track_entries(step: AcquisitionDescription.AcquisitionStep) -> Acquisi
     ValueError for a scan spec which lists no channel. A track fails when it changes a control which the instrument
     doesn't have.
     """
+    if isinstance(step, AcquisitionDescription.RepeatedStep):
+        return _RepeatedStepEntries(step)
     return _TrackEntries(step)
 
 
 # the track entries of a step, made as the track reads them. see build_track_entries.
 class _TrackEntries:
 
-    def __init__(self, step: AcquisitionDescription.AcquisitionStep) -> None:
+    def __init__(self, step: AcquisitionDescription.UnitStep | AcquisitionDescription.ParameterizedStep | AcquisitionDescription.CompositeStep) -> None:
         self.__step = step
         # every value of a parameterized step has the same devices, so the entry of the first value shows whether the
         # builder refuses the step. the unit steps of a composite step differ, and the builder makes each entry here.
@@ -68,6 +72,25 @@ class _TrackEntries:
     # return the step path of the entry at the index. the entry of a unit step is the whole step.
     def __get_step_path(self, index: int) -> AcquisitionTrack.StepPath:
         return () if isinstance(self.__step, AcquisitionDescription.UnitStep) else (index,)
+
+
+# the track entries of the repetitions of a repeated step, which read the entries of its step again for each repetition.
+# see build_track_entries.
+class _RepeatedStepEntries:
+
+    def __init__(self, step: AcquisitionDescription.RepeatedStep) -> None:
+        self.__count = step.count
+        self.__step_entries = build_track_entries(step.step)
+
+    def __len__(self) -> int:
+        return self.__count * len(self.__step_entries)
+
+    def __getitem__(self, index: int) -> AcquisitionTrack.TrackEntry:
+        if not 0 <= index < len(self):
+            raise IndexError(index)
+        repetition_index, step_index = divmod(index, len(self.__step_entries))
+        entry = self.__step_entries[step_index]
+        return dataclasses.replace(entry, step_path=(repetition_index,) + entry.step_path)
 
 
 # return the track entry of the unit step, with the step path. see build_track_entries.
