@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import itertools
 import math
 import types
 import typing
@@ -43,6 +44,9 @@ class PlanEstimate:
     repetitions of a repeated step, or 0 for a unit step.
     is_uniform: whether every child has the one estimate of step_estimates, as every value of a parameterized step and
     every repetition of a repeated step do.
+    child_ends: the estimated time from the start of the step to the end of each unit step of a composite step, with the
+    time to change the unit step's controls. It is empty for a step of another kind, and when an executor can't estimate
+    a unit step.
     """
 
     duration: float | None
@@ -53,6 +57,8 @@ class PlanEstimate:
     step_estimates: tuple[PlanEstimate, ...] = ()
     child_count: int = 0
     is_uniform: bool = False
+    # a tuple, so that the estimate is immutable.
+    child_ends: tuple[float, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "channel_footprints", types.MappingProxyType(dict(self.channel_footprints)))
@@ -94,7 +100,13 @@ def estimate_plan(step: AcquisitionDescription.AcquisitionStep) -> PlanEstimate:
         durations = [step_estimate.duration for step_estimate in step_estimates]
         change_duration = _CHANGE_DURATION * sum(1 for unit_step in step.steps if unit_step.controls)
         duration = sum(duration for duration in durations if duration is not None) + change_duration if None not in durations else None
-        return _make_estimate(duration, _join_footprints(step_estimates), step_estimates, len(step_estimates))
+        # add up the time of each unit step, with the time to change its controls, to give the end of each for its share
+        # of the progress.
+        unit_step_durations = [unit_step_duration for unit_step_duration in durations if unit_step_duration is not None]
+        child_ends: tuple[float, ...] = ()
+        if len(unit_step_durations) == len(step.steps):
+            child_ends = tuple(itertools.accumulate(unit_step_duration + (_CHANGE_DURATION if unit_step.controls else 0.0) for unit_step_duration, unit_step in zip(unit_step_durations, step.steps)))
+        return _make_estimate(duration, _join_footprints(step_estimates), step_estimates, len(step_estimates), child_ends=child_ends)
     if isinstance(step, AcquisitionDescription.RepeatedStep):
         repetition_estimate = estimate_plan(step.step)
         change_duration = _CHANGE_DURATION if isinstance(step.step, AcquisitionDescription.UnitStep) and step.step.controls else 0.0
@@ -123,9 +135,10 @@ def _with_frame_count(data_metadata: DataAndMetadata.DataMetadata, frame_count: 
 
 # return the estimate with the duration and the footprints, and with the size of the footprints as its storage.
 def _make_estimate(duration: float | None, channel_footprints: typing.Mapping[AcquisitionExecutor.ExecutorChannel, DataAndMetadata.DataMetadata],
-                   step_estimates: typing.Sequence[PlanEstimate] = (), child_count: int = 0, *, is_uniform: bool = False) -> PlanEstimate:
+                   step_estimates: typing.Sequence[PlanEstimate] = (), child_count: int = 0, *, is_uniform: bool = False,
+                   child_ends: typing.Sequence[float] = ()) -> PlanEstimate:
     storage_bytes = sum(math.prod(data_metadata.data_shape) * numpy.dtype(data_metadata.data_dtype).itemsize for data_metadata in channel_footprints.values())
-    return PlanEstimate(duration, storage_bytes, channel_footprints, tuple(step_estimates), child_count, is_uniform)
+    return PlanEstimate(duration, storage_bytes, channel_footprints, tuple(step_estimates), child_count, is_uniform, tuple(child_ends))
 
 
 # return the footprints of the unit steps of a composite step, with the frames of each channel one after another. see
@@ -194,16 +207,47 @@ def _get_child_estimate(estimate: PlanEstimate, index: int, step_path: Acquisiti
     return estimate.step_estimates[0 if estimate.is_uniform else index]
 
 
+# return the fraction of the progress of the estimate's step at the start of the child at the index, or at the end of the
+# last child for the child count.
+def _get_progress_boundary(estimate: PlanEstimate, index: int) -> float:
+    child_ends = estimate.child_ends
+    # an estimate without the ends of its children, or whose children take no time, gives each child an equal share.
+    if child_ends and child_ends[-1] > 0.0:
+        return child_ends[index - 1] / child_ends[-1] if index > 0 else 0.0
+    return index / estimate.child_count
+
+
+# return the start and the end of the share of the step path in the progress of the estimate's step, as fractions.
+def _get_progress_span(estimate: PlanEstimate, step_path: AcquisitionTrack.StepPath) -> tuple[float, float]:
+    start = 0.0
+    end = 1.0
+    for index in step_path:
+        child_estimate = _get_child_estimate(estimate, index, step_path)
+        # the end of a child and the start of the next come from one expression, so that the progress doesn't go back
+        # as a step starts, and the first and the last child keep the start and the end of their parent.
+        parent_start, parent_end = start, end
+        if index > 0:
+            start = parent_start + (parent_end - parent_start) * _get_progress_boundary(estimate, index)
+        if index < estimate.child_count - 1:
+            end = parent_start + (parent_end - parent_start) * _get_progress_boundary(estimate, index + 1)
+        estimate = child_estimate
+    return start, end
+
+
 class AcquisitionRunStateError(RuntimeError):
     """An acquisition run was started twice."""
 
 
 class AcquisitionRun:
-    """Runs the acquisition of a step, and routes its updates through the processing network."""
+    """Runs the acquisition of a step, and routes its updates through the processing network.
 
-    def __init__(self, step: AcquisitionDescription.AcquisitionStep, processing_network: ProcessingNetwork.ProcessingNetwork) -> None:
+    The estimate of the step, if given, gives each step of the track its share of the run's progress.
+    """
+
+    def __init__(self, step: AcquisitionDescription.AcquisitionStep, processing_network: ProcessingNetwork.ProcessingNetwork, *, estimate: PlanEstimate | None = None) -> None:
         self.__step = step
         self.__processing_network = processing_network
+        self.__estimate = estimate
         self.__track: AcquisitionTrack.AcquisitionTrack | None = None
         self.__orchestrator: AcquisitionOrchestrator.AcquisitionOrchestrator | None = None
         self.__task: asyncio.Task[None] | None = None
@@ -234,7 +278,17 @@ class AcquisitionRun:
     @property
     def progress(self) -> float:
         """Return the fraction of the run which is done, counting the delivered units of the current step."""
-        return self.__track.progress if self.__track else 0.0
+        track = self.__track
+        if track is None:
+            return 0.0
+        estimate = self.__estimate
+        step_progress = track.step_progress
+        if estimate is None or step_progress is None or track.is_finished:
+            return track.progress
+        step_path, step_fraction = step_progress
+        start, end = _get_progress_span(estimate, step_path)
+        # the weights are exact at both ends, so that a done step ends where the next step starts.
+        return start * (1.0 - step_fraction) + end * step_fraction
 
     def start(self, event_loop: asyncio.AbstractEventLoop) -> None:
         """Build the track entries of the step and start running them in a task on the event loop.

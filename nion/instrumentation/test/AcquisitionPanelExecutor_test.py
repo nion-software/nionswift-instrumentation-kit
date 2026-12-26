@@ -1506,6 +1506,30 @@ class TestAcquisitionPanelExecutorClass(unittest.TestCase):
             expected_is_live_by_title = {"Multiple 1 / 2 Ronchigram 1": False, "Multiple 1 / 2 Sum 1": False, "Multiple 2 / 2 Ronchigram 1": True, "Multiple 2 / 2 Sum 1": True}
             self.assertEqual(expected_is_live_by_title, is_live_by_title, "the first section's data items stayed live after it ended, or the second section's weren't live while it acquired")
 
+    def test_camera_multiple_progress_follows_the_section_durations(self) -> None:
+        test_context, camera = self.__frame_index_test_context()
+        simulator = camera.frame_index_simulator
+        with test_context, backend_choice_feature_enabled():
+            # the camera delivers each frame separately, and pauses after the first two frames of the second section.
+            test_context.camera_hardware_source._update_period_for_testing = 0.001
+            simulator.pause_frame_index = 3
+            document_controller = test_context.document_controller
+            with acquisition_panel(document_controller) as panel:
+                panel._use_executor_backend = True
+                panel._activate_camera_acquire(test_context.camera_hardware_source.hardware_source_id, "ronchigram", 0.005)
+                # the first section takes 0.5 s in one frame, and the second 20 ms in four frames. with 0.2 s to change the
+                # energy offset of each, the first section is 76 % of the time, so half of the second section ends at 88 %.
+                panel._activate_multiple_acquire([AcquisitionPanel.MultipleAcquireEntry(5.0, 0.5, 1, False), AcquisitionPanel.MultipleAcquireEntry(10.0, 0.005, 4, False)])
+                acquisition_controller = panel._acquisition_controller
+                acquisition_controller.handle_button(typing.cast(typing.Any, None))
+                try:
+                    self.assertTrue(run_periodic_until(document_controller, simulator.paused_event.is_set, 10.0), "the camera didn't reach its pause")
+                    self.assertTrue(run_periodic_until(document_controller, lambda: acquisition_controller.progress_value_model.value == 88, 5.0),
+                                    f"the progress bar shows {acquisition_controller.progress_value_model.value} % halfway through the second section, which doesn't follow the times of the sections")
+                finally:
+                    simulator.resume_event.set()
+                self.assertTrue(run_periodic_until(document_controller, lambda: not acquisition_controller.is_acquiring_model.value), "the sections didn't finish")
+
     def test_multiple_exposure_edit_updates_the_estimate(self) -> None:
         test_context, _ = self.__frame_index_test_context()
         with test_context, backend_choice_feature_enabled():

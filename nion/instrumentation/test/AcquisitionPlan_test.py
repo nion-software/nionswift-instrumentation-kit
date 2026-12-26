@@ -172,6 +172,48 @@ class TestAcquisitionPlanClass(unittest.TestCase):
             self.assertEqual((4, height, width), sink.data.shape)
             self.assertTrue(numpy.all(sink.data != 0), "a frame of the sequence is missing")
 
+    def test_progress_span_of_each_section(self) -> None:
+        with AcquisitionTestContext.test_context() as test_context:
+            camera_hardware_source = test_context.camera_hardware_source
+            # sections of one, three and one frames of 100 ms.
+            step = AcquisitionDescription.CompositeStep(tuple(make_camera_sequence_step(camera_hardware_source, 100, count) for count in (1, 3, 1)))
+            estimate = AcquisitionPlan.estimate_plan(step)
+            spans = [tuple(round(fraction, 6) for fraction in AcquisitionPlan._get_progress_span(estimate, (index,))) for index in range(3)]
+            self.assertEqual([(0.0, 0.2), (0.2, 0.8), (0.8, 1.0)], spans, "the progress bar's share of a section doesn't follow its time, so the bar jumps, runs back or passes 100 %")
+
+    def test_progress_span_of_each_control_value(self) -> None:
+        with AcquisitionTestContext.test_context() as test_context:
+            camera_hardware_source = test_context.camera_hardware_source
+            # two frames at each of four values of the defocus.
+            step = AcquisitionDescription.ParameterizedStep(make_camera_sequence_step(camera_hardware_source, 5, 2), AcquisitionDescription.ControlParameter("C10", 0.0),
+                                                            ((1e-9,), (2e-9,), (3e-9,), (4e-9,)))
+            estimate = AcquisitionPlan.estimate_plan(step)
+            self.assertEqual((0.25, 0.5), AcquisitionPlan._get_progress_span(estimate, (1,)), "the second value of a Series doesn't take a quarter of the progress bar")
+
+    def test_progress_spans_of_adjacent_steps_meet(self) -> None:
+        with AcquisitionTestContext.test_context() as test_context:
+            camera_hardware_source = test_context.camera_hardware_source
+            control = AcquisitionDescription.ControlValue("C10", (1e-9,), 0.0)
+            # sections of a Multiple with a control each, and a Sequence of 50 repetitions.
+            sections = AcquisitionDescription.CompositeStep(tuple(dataclasses.replace(make_camera_sequence_step(camera_hardware_source, exposure_ms, count), controls=(control,))
+                                                                  for exposure_ms, count in ((10, 2), (50, 15), (10, 13))))
+            repetitions = AcquisitionDescription.RepeatedStep(make_camera_sequence_step(camera_hardware_source, 5, 1), 50)
+            for step in (sections, repetitions):
+                with self.subTest(step=type(step).__name__):
+                    estimate = AcquisitionPlan.estimate_plan(step)
+                    spans = [AcquisitionPlan._get_progress_span(estimate, (index,)) for index in range(estimate.child_count)]
+                    self.assertEqual([span[1] for span in spans[:-1]], [span[0] for span in spans[1:]], "the progress bar goes back as a step starts")
+                    self.assertEqual(1.0, spans[-1][1], "the progress bar doesn't reach 100 % at the end of the last step")
+
+    def test_progress_span_of_a_repeated_section(self) -> None:
+        with AcquisitionTestContext.test_context() as test_context:
+            camera_hardware_source = test_context.camera_hardware_source
+            # sections of one, three and one frames of 100 ms, twice.
+            step = AcquisitionDescription.CompositeStep(tuple(make_camera_sequence_step(camera_hardware_source, 100, count) for count in (1, 3, 1)))
+            estimate = AcquisitionPlan.estimate_plan(AcquisitionDescription.RepeatedStep(step, 2))
+            span = tuple(round(fraction, 6) for fraction in AcquisitionPlan._get_progress_span(estimate, (1, 1)))
+            self.assertEqual((0.6, 0.9), span, "the second section of the second repetition doesn't take its share of the progress bar")
+
     def test_acquisition_run_abort_reports_no_error(self) -> None:
         configuration = AcquisitionTestContextConfiguration.AcquisitionTestContextConfiguration()
         with AcquisitionTestContext.test_context(configuration) as test_context:

@@ -124,6 +124,11 @@ class AcquisitionTrack:
         self.__executor_listener: Event.EventListener | None = None
         self.__progress_time = 0.0
 
+        # the path of the step which started last, and the fraction of it which is done once its executor is gone, or None
+        # while its executor counts it. it is None before the first step starts. only the track's task sets it, on the
+        # thread of the event loop.
+        self.__step_state: tuple[StepPath, float | None] | None = None
+
         # the value of each control before the track first changed it, keyed by the control's id, in the order of the
         # first changes, and the offset of each control's latest change. only the track's task uses them, on the thread
         # of the event loop or in one worker call at a time.
@@ -151,14 +156,29 @@ class AcquisitionTrack:
         return self.__is_aborted
 
     @property
+    def step_progress(self) -> tuple[StepPath, float] | None:
+        """Return the path of the current step and the fraction of it which is done, counting the delivered units of its executor.
+
+        Between steps, returns the latest step as done. After an abort or a failure, returns the fraction which the step
+        reached. Returns None before the first step starts.
+        """
+        if (step_state := self.__step_state) is None:
+            return None
+        step_path, kept_fraction = step_state
+        return step_path, kept_fraction if kept_fraction is not None else self.__get_executor_fraction()
+
+    @property
     def progress(self) -> float:
         """Return the fraction of the track which is done, counting the delivered units of the current step's executor."""
         if not self.__steps or self.__is_finished:
             return 1.0
+        return (self.__step_index + self.__get_executor_fraction()) / len(self.__steps)
+
+    # return the fraction of the current step's executor which is done, counting its delivered units, or 0 without one.
+    def __get_executor_fraction(self) -> float:
         executor = self.__executor
         expected_count = executor.expected_count if executor else None
-        step_progress = min(1.0, executor.completed_count / expected_count) if executor and expected_count else 0.0
-        return (self.__step_index + step_progress) / len(self.__steps)
+        return min(1.0, executor.completed_count / expected_count) if executor and expected_count else 0.0
 
     def abort(self) -> None:
         """Abort the track. The track aborts its current executor and ends during its next tick.
@@ -212,6 +232,7 @@ class AcquisitionTrack:
             self.__executor = None
             self.__executor_listener = None
             self.__step_index += 1
+            self.__step_state = (self.__step_path, 1.0)
             if self.__step_path:
                 self.step_finished_event.fire(self.__step_path)
             if self.__step_index == len(self.__steps):
@@ -221,6 +242,7 @@ class AcquisitionTrack:
         # before a step, the track returns each control which the step doesn't list to its start value with an offset of
         # 0, in the reverse order of the first changes, and only if the control's latest offset isn't zero.
         self.__step_path = step.step_path
+        self.__step_state = (step.step_path, None)
         listed_control_ids = {control_change.control.control_id for control_change in step.controls}
         control_changes = [ControlChange(control, (0.0,) * len(start_value)) for control_id, (control, start_value) in reversed(self.__start_values.items())
                            if control_id not in listed_control_ids and any(self.__offsets.get(control_id, ()))]
@@ -241,6 +263,9 @@ class AcquisitionTrack:
         self.__progress_time = time.monotonic()
 
     async def __abort_executor(self) -> None:
+        # the step keeps the fraction which its executor reached, so that its progress doesn't fall back as the track ends.
+        if (step_state := self.__step_state) is not None and step_state[1] is None:
+            self.__step_state = (step_state[0], self.__get_executor_fraction())
         executor = self.__executor
         self.__executor = None
         self.__executor_listener = None

@@ -434,6 +434,33 @@ class TestAcquisitionTrackClass(unittest.TestCase):
         self.assertIn(0.625, progress)
         self.assertEqual(1.0, progress[-1])
 
+    def test_track_step_progress_holds_between_steps(self) -> None:
+        track = AcquisitionTrack.AcquisitionTrack("track", [AcquisitionTrack.TrackEntry((step_index,), lambda: FakeExecutor("camera", 4)) for step_index in range(2)])
+        step_progress = list[tuple[AcquisitionTrack.StepPath, float]]()
+
+        async def run_track() -> None:
+            while not track.is_finished:
+                await track.tick()
+                if (current_step_progress := track.step_progress) is not None:
+                    step_progress.append(current_step_progress)
+
+        run_with_timeout(run_track())
+        self.assertIn(((0,), 1.0), step_progress, "the first step isn't done between the steps")
+        self.assertEqual(sorted(step_progress), step_progress, "the step progress goes back between steps")
+
+    def test_track_step_progress_holds_after_an_abort(self) -> None:
+        track = AcquisitionTrack.AcquisitionTrack("track", [AcquisitionTrack.TrackEntry((0,), lambda: FakeExecutor("camera", 4, stall_after=2))])
+
+        async def advance_and_abort() -> None:
+            while track.step_progress != ((0,), 0.5):
+                await track.tick()
+            track.abort()
+            while not track.is_finished:
+                await track.tick()
+
+        run_with_timeout(advance_and_abort())
+        self.assertEqual(((0,), 0.5), track.step_progress, "the step's progress falls back as the track aborts")
+
     def test_track_reads_each_entry_when_its_step_starts(self) -> None:
         # a track of many steps doesn't read the entries of its later steps before it builds the first.
         entries = EntriesMadeOnRead(3)
