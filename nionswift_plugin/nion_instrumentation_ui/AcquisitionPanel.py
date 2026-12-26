@@ -32,6 +32,7 @@ import pathlib
 import pkgutil
 import traceback
 import typing
+import uuid
 import weakref
 
 import numpy.typing
@@ -459,12 +460,15 @@ class SequenceAcquisitionMethodComponentHandler(AcquisitionMethodComponentHandle
 
     def get_executor_description(self, device_description: ExecutorDeviceDescription) -> ExecutorAcquisitionDescription | None:
         device_step = device_description.step
-        # the executors don't run a sequence of synchronized scans.
-        if device_step.clock is not None:
-            return None
         count = max(1, self.configuration.count) if self.configuration.count else 1
         # a sequence of one frame gives a single frame, as on the data stream backend.
-        return ExecutorAcquisitionDescription(dataclasses.replace(device_step, burst_count=count), _("Sequence"), _with_frames_shape(device_description.results, (count,) if count > 1 else ()))
+        results = _with_frames_shape(device_description.results, (count,) if count > 1 else ())
+        # the builder builds a synchronized scan of one frame only, so a synchronized Sequence repeats the scan, and the
+        # scans share one scan id, as on the data stream backend.
+        if device_step.clock is not None and device_step.scan is not None:
+            scan_step = dataclasses.replace(device_step, scan=dataclasses.replace(device_step.scan, scan_id=uuid.uuid4()))
+            return ExecutorAcquisitionDescription(AcquisitionDescription.RepeatedStep(scan_step, count), _("Sequence"), results)
+        return ExecutorAcquisitionDescription(dataclasses.replace(device_step, burst_count=count), _("Sequence"), results)
 
 
 class SeriesControlHandler(Declarative.Handler):
