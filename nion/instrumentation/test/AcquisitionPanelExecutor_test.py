@@ -2616,7 +2616,14 @@ class TestAcquisitionPanelExecutorClass(unittest.TestCase):
             for title in result_titles:
                 calibrations = typing.cast(list[Calibration.Calibration], expected_snapshot[f"data item {title} dimensional calibrations"])
                 expected_snapshot[f"data item {title} dimensional calibrations"] = scan_calibrations + calibrations[2:]
-        # the scan's id and the id of the record which scans the frame are new for each acquisition.
+        # the scan.scan_id and hardware_source.view_id of each acquisition are new ids, so the comparison checks only
+        # whether each result has the ids of the scan's own data items.
+        for compared_snapshot in (expected_snapshot, snapshot):
+            for id_key in ("scan.scan_id", "hardware_source.view_id"):
+                scan_data_item_ids = {value for field, value in compared_snapshot.items() if field.startswith("data item Scan (") and field.endswith(f" metadata {id_key}")}
+                for title in result_titles:
+                    if (result_id := compared_snapshot.get(f"data item {title} metadata {id_key}")) is not None:
+                        compared_snapshot[f"data item {title} metadata {id_key} is that of the scan's own data items"] = result_id in scan_data_item_ids
         for field in list(expected_snapshot.keys() | snapshot.keys()):
             if field.endswith((" metadata scan.scan_id", " metadata hardware_source.view_id")):
                 for compared_snapshot in (expected_snapshot, snapshot):
