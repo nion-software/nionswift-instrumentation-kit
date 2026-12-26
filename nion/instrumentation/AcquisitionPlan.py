@@ -1,7 +1,8 @@
 """Acquisition runs, which run a description of an acquisition, and estimates of the time and size of one.
 
 A run builds the track entries of its step, runs them as a track of an orchestrator on an event loop, and routes
-their updates through a processing network which its caller builds.
+their updates through a processing network which its caller builds. The module also gives the place of a step's frames
+in a result, and the footprint of a result, from the estimate of a step.
 
 This module is experimental. Its interface may change from one release to the next.
 """
@@ -28,18 +29,28 @@ from nion.utils import Event
 
 @dataclasses.dataclass(frozen=True)
 class PlanEstimate:
-    """The time and size of an acquisition, estimated without running it.
+    """The time and size of the acquisition of a step, estimated without running it.
 
     duration: the expected duration in seconds, or None if an executor of the acquisition can't estimate its own.
     storage_bytes: the size in bytes of the results which the acquisition keeps.
     channel_footprints: the shape and data type of each channel's data over the acquisition, whose leading axis holds the
     frames at every value of a parameterized step, or of every unit step of a composite step, one after another.
+    step_estimates: the estimate of each unit step of a composite step, in order, or the one estimate of the unit step of
+    a parameterized step, at the unit step's own frame parameters, without the time to change the unit step's controls.
+    A unit step has none.
+    child_count: the count of the unit steps of a composite step or of the values of a parameterized step, or 0 for a
+    unit step.
+    is_uniform: whether every child has the one estimate of step_estimates, as every value of a parameterized step does.
     """
 
     duration: float | None
     storage_bytes: int
     # a read-only mapping, so that the estimate is immutable.
     channel_footprints: typing.Mapping[AcquisitionExecutor.ExecutorChannel, DataAndMetadata.DataMetadata]
+    # a tuple, so that the estimate is immutable.
+    step_estimates: tuple[PlanEstimate, ...] = ()
+    child_count: int = 0
+    is_uniform: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "channel_footprints", types.MappingProxyType(dict(self.channel_footprints)))
@@ -64,56 +75,112 @@ def estimate_plan(step: AcquisitionDescription.AcquisitionStep) -> PlanEstimate:
     """
     if isinstance(step, AcquisitionDescription.ParameterizedStep):
         value_count = len(step.values)
+        executor = _build_executor(step.unit_step)
+        unit_step_estimate = _estimate_executor(executor)
         parameter = step.parameter
-        frame_parameter_values = (parameter, [value[0] for value in step.values]) if isinstance(parameter, AcquisitionDescription.DeviceFrameParameter) else None
-        estimate = _estimate_unit_step(step.unit_step, value_count, frame_parameter_values)
-        change_duration = _CHANGE_DURATION * value_count
-    elif isinstance(step, AcquisitionDescription.CompositeStep):
-        estimate = _sum_estimates([_estimate_unit_step(unit_step, 1, None) for unit_step in step.steps])
+        duration: float | None
+        if isinstance(parameter, AcquisitionDescription.DeviceFrameParameter):
+            duration = executor.estimate_frame_parameter_values(parameter.hardware_source_id, parameter.name, [value[0] for value in step.values])
+        else:
+            duration = unit_step_estimate.duration * value_count if unit_step_estimate.duration is not None else None
+        channel_footprints = {channel: _with_frame_count(data_metadata, data_metadata.data_shape[0] * value_count) for channel, data_metadata in unit_step_estimate.channel_footprints.items()}
+        return _make_estimate(duration + _CHANGE_DURATION * value_count if duration is not None else None, channel_footprints, (unit_step_estimate,), value_count, is_uniform=True)
+    if isinstance(step, AcquisitionDescription.CompositeStep):
+        step_estimates = tuple(estimate_plan(unit_step) for unit_step in step.steps)
+        durations = [step_estimate.duration for step_estimate in step_estimates]
         change_duration = _CHANGE_DURATION * sum(1 for unit_step in step.steps if unit_step.controls)
-    else:
-        estimate = _estimate_unit_step(step, 1, None)
-        change_duration = 0.0
-    return PlanEstimate(estimate.duration + change_duration if estimate.duration is not None else None, estimate.storage_bytes, estimate.channel_footprints)
+        duration = sum(duration for duration in durations if duration is not None) + change_duration if None not in durations else None
+        return _make_estimate(duration, _join_footprints(step_estimates), step_estimates, len(step_estimates))
+    return _estimate_executor(_build_executor(step))
 
 
-# return the estimate of the unit step, acquired value_count times, without the time to set its controls. the frame
-# parameter values, if given, are the frame parameter and its value at each of the value_count acquisitions. see
-# estimate_plan.
-def _estimate_unit_step(unit_step: AcquisitionDescription.UnitStep, value_count: int,
-                        frame_parameter_values: tuple[AcquisitionDescription.DeviceFrameParameter, typing.Sequence[float]] | None) -> PlanEstimate:
+# return the executor of the unit step without its controls, which the track sets before it builds the executor.
+def _build_executor(unit_step: AcquisitionDescription.UnitStep) -> AcquisitionExecutor.AcquisitionExecutor:
     # a unit step has one track entry.
-    executor = AcquisitionDescriptionBuilder.build_track_entries(dataclasses.replace(unit_step, controls=()))[0].build()
-    duration: float | None
-    if frame_parameter_values:
-        frame_parameter, values = frame_parameter_values
-        duration = executor.estimate_frame_parameter_values(frame_parameter.hardware_source_id, frame_parameter.name, values)
-    else:
-        executor_duration = executor.estimated_duration
-        duration = executor_duration * value_count if executor_duration is not None else None
-    storage_bytes = 0
-    channel_footprints = dict[AcquisitionExecutor.ExecutorChannel, DataAndMetadata.DataMetadata]()
-    for channel, data_metadata in executor.channel_footprints.items():
-        data_shape = (data_metadata.data_shape[0] * value_count,) + tuple(data_metadata.data_shape[1:])
-        channel_footprints[channel] = DataAndMetadata.DataMetadata(data_shape=data_shape, data_dtype=data_metadata.data_dtype, data_descriptor=data_metadata.data_descriptor)
-        storage_bytes += math.prod(data_shape) * numpy.dtype(data_metadata.data_dtype).itemsize
-    return PlanEstimate(duration, storage_bytes, channel_footprints)
+    return AcquisitionDescriptionBuilder.build_track_entries(dataclasses.replace(unit_step, controls=()))[0].build()
 
 
-# return the estimate of the unit steps of a composite step from the estimate of each. see estimate_plan.
-def _sum_estimates(estimates: typing.Sequence[PlanEstimate]) -> PlanEstimate:
-    durations = [estimate.duration for estimate in estimates]
-    duration = sum(duration for duration in durations if duration is not None) if None not in durations else None
+# return the estimate of the executor.
+def _estimate_executor(executor: AcquisitionExecutor.AcquisitionExecutor) -> PlanEstimate:
+    return _make_estimate(executor.estimated_duration, {channel: _with_frame_count(data_metadata, data_metadata.data_shape[0]) for channel, data_metadata in executor.channel_footprints.items()})
+
+
+# return the footprint with the frame count along its leading axis, and only its shape, data type and data descriptor.
+def _with_frame_count(data_metadata: DataAndMetadata.DataMetadata, frame_count: int) -> DataAndMetadata.DataMetadata:
+    data_shape = (frame_count,) + tuple(data_metadata.data_shape[1:])
+    return DataAndMetadata.DataMetadata(data_shape=data_shape, data_dtype=data_metadata.data_dtype, data_descriptor=data_metadata.data_descriptor)
+
+
+# return the estimate with the duration and the footprints, and with the size of the footprints as its storage.
+def _make_estimate(duration: float | None, channel_footprints: typing.Mapping[AcquisitionExecutor.ExecutorChannel, DataAndMetadata.DataMetadata],
+                   step_estimates: typing.Sequence[PlanEstimate] = (), child_count: int = 0, *, is_uniform: bool = False) -> PlanEstimate:
+    storage_bytes = sum(math.prod(data_metadata.data_shape) * numpy.dtype(data_metadata.data_dtype).itemsize for data_metadata in channel_footprints.values())
+    return PlanEstimate(duration, storage_bytes, channel_footprints, tuple(step_estimates), child_count, is_uniform)
+
+
+# return the footprints of the unit steps of a composite step, with the frames of each channel one after another. see
+# estimate_plan.
+def _join_footprints(estimates: typing.Sequence[PlanEstimate]) -> typing.Mapping[AcquisitionExecutor.ExecutorChannel, DataAndMetadata.DataMetadata]:
     channel_footprints = dict[AcquisitionExecutor.ExecutorChannel, DataAndMetadata.DataMetadata]()
     for estimate in estimates:
         for channel, data_metadata in estimate.channel_footprints.items():
             if earlier_data_metadata := channel_footprints.get(channel):
                 if earlier_data_metadata.data_shape[1:] != data_metadata.data_shape[1:] or earlier_data_metadata.data_dtype != data_metadata.data_dtype:
                     raise ValueError(f"The frames of {channel} differ in shape or data type between the unit steps of the composite step.")
-                data_shape = (earlier_data_metadata.data_shape[0] + data_metadata.data_shape[0],) + tuple(data_metadata.data_shape[1:])
-                data_metadata = DataAndMetadata.DataMetadata(data_shape=data_shape, data_dtype=data_metadata.data_dtype, data_descriptor=data_metadata.data_descriptor)
+                data_metadata = _with_frame_count(data_metadata, earlier_data_metadata.data_shape[0] + data_metadata.data_shape[0])
             channel_footprints[channel] = data_metadata
-    return PlanEstimate(duration, sum(estimate.storage_bytes for estimate in estimates), channel_footprints)
+    return channel_footprints
+
+
+def get_result_footprint(estimate: PlanEstimate, channel: AcquisitionExecutor.ExecutorChannel, result_path: AcquisitionTrack.StepPath) -> DataAndMetadata.DataMetadata:
+    """Return the footprint of the channel over the steps whose paths begin with the result path, from the estimate of the step.
+
+    The leading axis of the footprint holds the frames of those steps, one after another.
+
+    Raises ValueError if the result path isn't a path of the step, or if no step under it acquires the channel.
+    """
+    for index in result_path:
+        estimate = _get_child_estimate(estimate, index, result_path)
+    if (data_metadata := estimate.channel_footprints.get(channel)) is None:
+        raise ValueError(f"No step under the result path {result_path} acquires {channel}.")
+    return data_metadata
+
+
+def get_first_frame_index(estimate: PlanEstimate, channel: AcquisitionExecutor.ExecutorChannel, result_path: AcquisitionTrack.StepPath, step_path: AcquisitionTrack.StepPath) -> int:
+    """Return the index of the first frame of the step at the step path, along the leading axis of a result.
+
+    The result holds the frames of the steps whose paths begin with the result path, one after another. The index counts
+    the channel's frames of the earlier ones, from the estimate of the step.
+
+    Raises ValueError if the step path doesn't begin with the result path or isn't a path of the step.
+    """
+    if step_path[:len(result_path)] != result_path:
+        raise ValueError(f"The step path {step_path} doesn't begin with the result path {result_path}.")
+    offset = 0
+    for depth, index in enumerate(step_path):
+        if depth >= len(result_path):
+            # the steps of a composite step differ, and every value of a parameterized step has the frames of its unit step.
+            if estimate.is_uniform:
+                offset += index * _get_frame_count(estimate.step_estimates[0], channel)
+            else:
+                offset += sum(_get_frame_count(step_estimate, channel) for step_estimate in estimate.step_estimates[:index])
+        estimate = _get_child_estimate(estimate, index, step_path)
+    return offset
+
+
+# return the count of the channel's frames in the estimate, or 0 for a step which doesn't acquire the channel.
+def _get_frame_count(estimate: PlanEstimate, channel: AcquisitionExecutor.ExecutorChannel) -> int:
+    data_metadata = estimate.channel_footprints.get(channel)
+    return data_metadata.data_shape[0] if data_metadata else 0
+
+
+# return the estimate of the child at the index of the estimate's step: the estimate of the unit step at the index of a
+# composite step, or the one estimate of the unit step of a parameterized step. raises ValueError for an
+# index out of range, and for a unit step, which has no children.
+def _get_child_estimate(estimate: PlanEstimate, index: int, step_path: AcquisitionTrack.StepPath) -> PlanEstimate:
+    if not 0 <= index < estimate.child_count:
+        raise ValueError(f"The step path {step_path} isn't a path of the step.")
+    return estimate.step_estimates[0 if estimate.is_uniform else index]
 
 
 class AcquisitionRunStateError(RuntimeError):

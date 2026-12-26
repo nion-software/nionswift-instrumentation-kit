@@ -99,6 +99,32 @@ class TestAcquisitionPlanClass(unittest.TestCase):
             self.assertEqual((5, height, width), estimate.channel_footprints[channel].data_shape, "the estimate has the wrong footprint for the unit steps")
             self.assertEqual(5 * height * width * 4, estimate.storage_bytes, "the estimate has the wrong size for the unit steps")
 
+    def test_result_footprint_of_a_section_holds_its_frames(self) -> None:
+        with AcquisitionTestContext.test_context() as test_context:
+            camera_hardware_source = test_context.camera_hardware_source
+            height, width = camera_hardware_source.get_expected_dimensions(camera_hardware_source.get_current_frame_parameters())
+            step = AcquisitionDescription.CompositeStep((make_camera_sequence_step(camera_hardware_source, 5, 2), make_camera_sequence_step(camera_hardware_source, 10, 3)))
+            estimate = AcquisitionPlan.estimate_plan(step)
+            channel = AcquisitionExecutor.ExecutorChannel(camera_hardware_source.hardware_source_id)
+            self.assertEqual((3, height, width), AcquisitionPlan.get_result_footprint(estimate, channel, (1,)).data_shape, "the footprint of the second section doesn't hold its three frames")
+
+    def test_first_frame_index_follows_earlier_sections(self) -> None:
+        with AcquisitionTestContext.test_context() as test_context:
+            camera_hardware_source = test_context.camera_hardware_source
+            step = AcquisitionDescription.CompositeStep(tuple(make_camera_sequence_step(camera_hardware_source, 5, count) for count in (2, 3, 1)))
+            estimate = AcquisitionPlan.estimate_plan(step)
+            channel = AcquisitionExecutor.ExecutorChannel(camera_hardware_source.hardware_source_id)
+            self.assertEqual(5, AcquisitionPlan.get_first_frame_index(estimate, channel, (), (2,)), "the frames of the third section don't follow the five frames of the first two")
+
+    def test_first_frame_index_counts_the_frames_of_each_value(self) -> None:
+        with AcquisitionTestContext.test_context() as test_context:
+            camera_hardware_source = test_context.camera_hardware_source
+            # two frames at each of three values of the defocus.
+            step = AcquisitionDescription.ParameterizedStep(make_camera_sequence_step(camera_hardware_source, 5, 2), AcquisitionDescription.ControlParameter("C10", 0.0), ((1e-9,), (2e-9,), (3e-9,)))
+            estimate = AcquisitionPlan.estimate_plan(step)
+            channel = AcquisitionExecutor.ExecutorChannel(camera_hardware_source.hardware_source_id)
+            self.assertEqual(4, AcquisitionPlan.get_first_frame_index(estimate, channel, (), (2,)), "the frames of the third value don't follow the four frames of the first two")
+
     def test_acquisition_run_acquires_every_frame_and_finishes(self) -> None:
         with AcquisitionTestContext.test_context() as test_context:
             camera_hardware_source = test_context.camera_hardware_source
