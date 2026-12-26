@@ -344,20 +344,22 @@ def make_scan_controller(document_controller: DocumentController.DocumentControl
     return acquisition_controller
 
 
-# return an acquisition controller with a synchronized Basic of the camera channel and exposure, over a scan 6 pixels wide,
-# selected the way the test dialog selects it, with the executor backend checked or not.
+# return an acquisition controller with the method and a synchronized scan of the camera channel and exposure over a scan
+# 6 pixels wide, selected the way the test dialog selects them, with the Sequence method's count set to count, and with
+# the executor backend checked or not.
 def make_synchronized_scan_controller(document_controller: DocumentController.DocumentController, scan_hardware_source: HardwareSource.HardwareSource,
                                       camera_hardware_source: camera_base.CameraHardwareSource, camera_channel_id: str, *, exposure: float = 0.005,
-                                      is_executor_backend: bool = False) -> AcquisitionPanel.AcquisitionController:
+                                      method_component_id: str = "basic-acquire", count: int = 1, is_executor_backend: bool = False) -> AcquisitionPanel.AcquisitionController:
     acquisition_configuration = AcquisitionPanel.AcquisitionConfiguration(ApplicationData.ApplicationData())
     acquisition_preferences = AcquisitionPreferences.AcquisitionPreferences(ApplicationData.ApplicationData())
     acquisition_controller = AcquisitionPanel.AcquisitionController(document_controller, acquisition_configuration, acquisition_preferences)
     acquisition_controller.use_executor_backend_model.value = is_executor_backend
     acquisition_controller._device_component_id = "synchronized-scan"
-    acquisition_controller._method_component_id = "basic-acquire"
+    acquisition_controller._method_component_id = method_component_id
     synchronized_scan_component = typing.cast(AcquisitionPanel.SynchronizedScanAcquisitionDeviceComponentHandler, acquisition_controller._get_device_component_handler("synchronized-scan"))
     synchronized_scan_component._set_scan_hardware_source(scan_hardware_source.hardware_source_id, 6)
     synchronized_scan_component._set_camera_hardware_source(camera_hardware_source.hardware_source_id, camera_channel_id, exposure)
+    AcquisitionPanel.find_component(acquisition_configuration, "acquisition_method_components", "acquisition_method_component_sequence_acquire").count = count
     return acquisition_controller
 
 
@@ -520,7 +522,7 @@ def scan_snapshot(scenario: ScanScenario, *, is_executor_backend: bool) -> dict[
             scan_hardware_source.stop_playing(sync_timeout=3.0)
 
 
-# a synchronized scan of the Basic method, which a comparison runs on each backend. the camera's exposure is 5 ms.
+# a synchronized scan, which a comparison runs on each backend. the camera's exposure is 5 ms.
 @dataclasses.dataclass(frozen=True)
 class SynchronizedScenario:
     # the camera channel of the panel: ronchigram, or eels_spectrum or eels_image of the EELS camera.
@@ -529,6 +531,10 @@ class SynchronizedScenario:
     channel_indexes: tuple[int, ...] = (0,)
     # the area of the scan: frame, subscan for the middle quarter of the frame, or line scan for a diagonal line.
     scan_area: str = "frame"
+    # the method: basic-acquire, or sequence-acquire for a Sequence.
+    method_component_id: str = "basic-acquire"
+    # the count of a Sequence.
+    count: int = 1
 
 
 def synchronized_snapshot(scenario: SynchronizedScenario, *, is_executor_backend: bool) -> dict[str, object]:
@@ -573,6 +579,7 @@ def synchronized_snapshot(scenario: SynchronizedScenario, *, is_executor_backend
             scan_hardware_source.line_scan_vector = ((0.25, 0.25), (0.75, 0.75))
             scan_hardware_source.line_scan_enabled = True
         with contextlib.closing(make_synchronized_scan_controller(document_controller, scan_hardware_source, camera_hardware_source, scenario.camera_channel_id,
+                                                                  method_component_id=scenario.method_component_id, count=scenario.count,
                                                                   is_executor_backend=is_executor_backend)) as acquisition_controller:
             snapshot = flatten_fields("scan record frame parameters before ", scan_hardware_source.get_record_frame_parameters().as_dict())
             snapshot.update(flatten_fields("camera frame parameters before ", camera_hardware_source.get_current_frame_parameters().as_dict()))
@@ -2173,28 +2180,31 @@ class TestAcquisitionPanelExecutorClass(unittest.TestCase):
                     self.assertEqual("nm", line_calibration.units)
 
     def test_synchronized_scan_restarts_playing_views(self) -> None:
-        test_context, _ = self.__synchronized_test_context()
-        with test_context, backend_choice_feature_enabled():
-            document_controller = test_context.document_controller
-            scan_hardware_source = test_context.scan_hardware_source
-            camera_hardware_source = test_context.camera_hardware_source
-            scan_hardware_source.start_playing(sync_timeout=3.0)
-            camera_hardware_source.start_playing(sync_timeout=3.0)
-            try:
-                with contextlib.closing(make_synchronized_scan_controller(document_controller, scan_hardware_source, camera_hardware_source, "ronchigram",
-                                                                          is_executor_backend=True)) as acquisition_controller:
-                    acquisition_controller.handle_button(typing.cast(typing.Any, None))
-                    self.assertFalse(scan_hardware_source.is_playing, "the scan view kept playing during the acquisition")
-                    self.assertFalse(camera_hardware_source.is_playing, "the camera view kept playing during the acquisition")
-                    self.assertTrue(run_periodic_until(document_controller, lambda: not acquisition_controller.is_acquiring_model.value), "the acquisition didn't finish")
-                self.assertTrue(scan_hardware_source.is_playing, "the scan view didn't restart after the acquisition")
-                self.assertTrue(camera_hardware_source.is_playing, "the camera view didn't restart after the acquisition")
-                # each view has to go on playing beyond the frame which it was acquiring when the acquisition ended.
-                self.assertTrue(scan_hardware_source.get_next_xdatas_to_start(5.0), "the scan view stopped after the acquisition")
-                self.assertTrue(camera_hardware_source.get_next_xdatas_to_start(5.0), "the camera view stopped after the acquisition")
-            finally:
-                scan_hardware_source.stop_playing(sync_timeout=3.0)
-                camera_hardware_source.stop_playing(sync_timeout=3.0)
+        for method_component_id, count in (("basic-acquire", 1), ("sequence-acquire", 2)):
+            with self.subTest(method_component_id=method_component_id):
+                test_context, _ = self.__synchronized_test_context()
+                with test_context, backend_choice_feature_enabled():
+                    document_controller = test_context.document_controller
+                    scan_hardware_source = test_context.scan_hardware_source
+                    camera_hardware_source = test_context.camera_hardware_source
+                    scan_hardware_source.start_playing(sync_timeout=3.0)
+                    camera_hardware_source.start_playing(sync_timeout=3.0)
+                    try:
+                        with contextlib.closing(make_synchronized_scan_controller(document_controller, scan_hardware_source, camera_hardware_source, "ronchigram",
+                                                                                  method_component_id=method_component_id, count=count,
+                                                                                  is_executor_backend=True)) as acquisition_controller:
+                            acquisition_controller.handle_button(typing.cast(typing.Any, None))
+                            self.assertFalse(scan_hardware_source.is_playing, "the scan view kept playing during the acquisition")
+                            self.assertFalse(camera_hardware_source.is_playing, "the camera view kept playing during the acquisition")
+                            self.assertTrue(run_periodic_until(document_controller, lambda: not acquisition_controller.is_acquiring_model.value), "the acquisition didn't finish")
+                        self.assertTrue(scan_hardware_source.is_playing, "the scan view didn't restart after the acquisition")
+                        self.assertTrue(camera_hardware_source.is_playing, "the camera view didn't restart after the acquisition")
+                        # each view has to go on playing beyond the frame which it was acquiring when the acquisition ended.
+                        self.assertTrue(scan_hardware_source.get_next_xdatas_to_start(5.0), "the scan view stopped after the acquisition")
+                        self.assertTrue(camera_hardware_source.get_next_xdatas_to_start(5.0), "the camera view stopped after the acquisition")
+                    finally:
+                        scan_hardware_source.stop_playing(sync_timeout=3.0)
+                        camera_hardware_source.stop_playing(sync_timeout=3.0)
 
     def test_synchronized_scan_leaves_the_frame_parameters(self) -> None:
         test_context, _ = self.__synchronized_test_context()
@@ -2298,6 +2308,51 @@ class TestAcquisitionPanelExecutorClass(unittest.TestCase):
             self.assertEqual(scan_record_frame_parameters.as_dict(), scan_hardware_source.get_record_frame_parameters().as_dict(), "the cancelled acquisition changed the scan's record settings")
             self.assertEqual(camera_frame_parameters.as_dict(), camera_hardware_source.get_current_frame_parameters().as_dict(), "the cancelled acquisition changed the camera's settings")
 
+    def test_cancel_stops_a_synchronized_scan_sequence(self) -> None:
+        test_context, camera = self.__synchronized_test_context()
+        simulator = camera.frame_index_simulator
+        exposures = list[float]()
+        simulator.on_frame_begun = exposures.append
+        # each scan takes 24 camera frames, and the camera pauses during the second scan. the exposure is longer than the
+        # camera's update period, so that each update has one frame: the simulated camera waits up to 5 s for the scan to
+        # start before the first frame of an update of several frames, and the abort stops the scan before it aborts the
+        # camera.
+        simulator.pause_frame_index = 30
+        with test_context, backend_choice_feature_enabled():
+            document_controller = test_context.document_controller
+            scan_hardware_source = test_context.scan_hardware_source
+            camera_hardware_source = test_context.camera_hardware_source
+            with contextlib.closing(make_synchronized_scan_controller(document_controller, scan_hardware_source, camera_hardware_source, "ronchigram", exposure=0.05,
+                                                                      method_component_id="sequence-acquire", count=3, is_executor_backend=True)) as acquisition_controller:
+                acquisition_controller.handle_button(typing.cast(typing.Any, None))
+                try:
+                    self.assertTrue(run_periodic_until(document_controller, simulator.paused_event.is_set, 10.0), "the camera didn't reach its pause")
+                    acquisition_controller.handle_button(typing.cast(typing.Any, None))
+                finally:
+                    simulator.resume_event.set()
+                self.assertTrue(run_periodic_until(document_controller, lambda: not acquisition_controller.is_acquiring_model.value, 5.0), "the Sequence didn't stop when the button was pressed again")
+            self.assertLess(len(exposures), 48, "the camera finished the second scan after the button was pressed again")
+
+    def test_synchronized_scan_sequence_names_one_scan(self) -> None:
+        test_context, _ = self.__synchronized_test_context()
+        with test_context, backend_choice_feature_enabled():
+            document_controller = test_context.document_controller
+            document_model = test_context.document_model
+            scan_ids = set[str]()
+
+            # record the scan id of each of the scan's own data items, which show each scan of the Sequence as it arrives.
+            def is_finished() -> bool:
+                for data_item in document_model.data_items:
+                    if data_item.title.startswith("Scan (") and (scan_id := data_item.metadata.get("scan", dict()).get("scan_id")):
+                        scan_ids.add(scan_id)
+                return not acquisition_controller.is_acquiring_model.value
+
+            with contextlib.closing(make_synchronized_scan_controller(document_controller, test_context.scan_hardware_source, test_context.camera_hardware_source, "ronchigram",
+                                                                      method_component_id="sequence-acquire", count=3, is_executor_backend=True)) as acquisition_controller:
+                acquisition_controller.handle_button(typing.cast(typing.Any, None))
+                self.assertTrue(run_periodic_until(document_controller, is_finished), "the Sequence didn't finish")
+            self.assertEqual(1, len(scan_ids), "the scan's own data items didn't name one scan for the whole Sequence")
+
     def test_synchronized_scan_failure_is_reported(self) -> None:
         test_context, _ = self.__synchronized_test_context(camera_class=FailingSynchronizedBeginFrameIndexCamera)
         with test_context, backend_choice_feature_enabled():
@@ -2312,7 +2367,7 @@ class TestAcquisitionPanelExecutorClass(unittest.TestCase):
                 self.assertFalse(acquire_task.result().success)
 
     def test_executor_backend_refuses_unsupported_synchronized_scans(self) -> None:
-        for case in ("with drift correction", "of the Sequence method", "with no scan channel", "with a scan of no lines"):
+        for case in ("with drift correction", "with no scan channel", "with a scan of no lines"):
             with self.subTest(case=case):
                 test_context, _ = self.__synchronized_test_context()
                 with test_context, backend_choice_feature_enabled():
@@ -2320,10 +2375,9 @@ class TestAcquisitionPanelExecutorClass(unittest.TestCase):
                     scan_hardware_source = test_context.scan_hardware_source
                     if case == "with no scan channel":
                         scan_hardware_source.set_channel_enabled(0, False)
-                    method_component_id = "sequence-acquire" if case == "of the Sequence method" else "basic-acquire"
                     # a scan width of 1 gives no lines, since the scan context is twice as wide as it is tall.
                     scan_width = 1 if case == "with a scan of no lines" else 6
-                    with acquisition_controller_in_widget(document_controller, "synchronized-scan", method_component_id) as (acquisition_controller, acquisition_configuration):
+                    with acquisition_controller_in_widget(document_controller, "synchronized-scan", "basic-acquire") as (acquisition_controller, acquisition_configuration):
                         acquisition_controller.use_executor_backend_model.value = True
                         synchronized_scan_component = typing.cast(AcquisitionPanel.SynchronizedScanAcquisitionDeviceComponentHandler,
                                                                   acquisition_controller._get_device_component_handler("synchronized-scan"))
@@ -2601,10 +2655,10 @@ class TestAcquisitionPanelExecutorClass(unittest.TestCase):
         scan_ids = {snapshot[f"data item {title} metadata scan.scan_id"] for title in result_titles}
         self.assertEqual(1, len(scan_ids), "the camera result and the scan results name different scans")
         for title in scan_result_titles:
-            # the data stream backend records the valid rows of the frame's first update, which are fewer than the
-            # frame's rows when the frame arrives in several updates.
+            # the data stream backend records the valid rows of the frame's first update, or of the last scan's first
+            # update for a Sequence, which are fewer than the frame's rows when the frame arrives in several updates.
             for valid_rows_key in ("hardware_source.valid_rows", "scan.valid_rows"):
-                expected_snapshot[f"data item {title} metadata {valid_rows_key}"] = len(typing.cast(list[object], expected_snapshot[f"data item {title} data"]))
+                expected_snapshot[f"data item {title} metadata {valid_rows_key}"] = numpy.shape(expected_snapshot[f"data item {title} data"])[-2]
         # the camera result's scan metadata has the pixel time which the scan prepares for the camera, as the scan
         # results' metadata has, where the data stream backend records the scan's own pixel time.
         pixel_time_key = "metadata scan.scan_device_parameters.pixel_time_us"
@@ -2648,6 +2702,14 @@ class TestAcquisitionPanelExecutorClass(unittest.TestCase):
     def test_backends_agree_on_a_synchronized_subscan_and_line_scan(self) -> None:
         for scan_area in ("subscan", "line scan"):
             scenario = SynchronizedScenario("eels_spectrum", scan_area=scan_area)
+            with self.subTest(scenario=scenario):
+                self.__assert_synchronized_backends_agree(scenario)
+
+    def test_backends_agree_on_a_synchronized_sequence(self) -> None:
+        # a Sequence of 1 is a single scan, and a Sequence of 2 gives the sequence axis a length which differs from the 3
+        # rows of each scan.
+        for count in (1, 2):
+            scenario = SynchronizedScenario("eels_spectrum", channel_indexes=(0, 1), method_component_id="sequence-acquire", count=count)
             with self.subTest(scenario=scenario):
                 self.__assert_synchronized_backends_agree(scenario)
 
