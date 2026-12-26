@@ -227,7 +227,6 @@ class DriftTracker:
                 # calculate adjustment (center_nm). if center_nm positive, data shifts up/left.
                 # rotate back into context reference frame
                 delta_nm = delta_nm.rotate(-rotation)
-                # print(f"measured {delta_nm}")
                 self.__append_drift(delta_nm, delta_time)
                 # add the difference from the last time, but negative since center_nm positive shifts up/left
                 self.__total_delta_nm = self.__total_delta_nm + delta_nm
@@ -243,10 +242,6 @@ class DriftTracker:
             # an acquisition may still submit an image while the STEM controller of the tracker closes.
             if not self.__dispatcher:
                 return
-            global _next_image_index
-            _next_image_index += 1
-            # useful for debugging.
-            # numpy.save(f"/Users/cmeyer/Desktop/n{_next_image_index}.npy", xdata.data)
             if self.__first_xdata and math.isclose(self.__rotation, rotation):
                 self.__current_xdata = copy.deepcopy(xdata)
             else:
@@ -257,10 +252,6 @@ class DriftTracker:
                 self.__calculate()
             else:
                 self.__pending_measurement = self.__dispatcher.dispatch(self.__calculate)
-
-
-# used for debugging
-_next_image_index = 0
 
 
 class DriftCorrectionBehavior:
@@ -288,11 +279,6 @@ class DriftCorrectionBehavior:
         self.__drift_rotation = drift_rotation
         self.__drift_scan_interval_index = 0
         self.__use_prediction = use_prediction
-        # here we convert those frame parameters to the context
-        self.__scan_frame_parameters.subscan_pixel_size = None
-        self.__scan_frame_parameters.subscan_fractional_size = None
-        self.__scan_frame_parameters.subscan_fractional_center = None
-        self.__scan_frame_parameters.subscan_rotation = 0.0
         self.__scan_frame_parameters.channel_variant = "drift"
         self.__drift_tracker.reset()
 
@@ -309,7 +295,7 @@ class DriftCorrectionBehavior:
         # drift correction every n scans.
         if self.__drift_scan_interval == 0 or (self.__drift_scan_interval_index % self.__drift_scan_interval) == 0:
             # this method must be thread safe
-            # start with the context frame parameters and adjust for the drift region
+            # start with the frame parameters of the synchronized scan and adjust them for the drift region
             frame_parameters = copy.deepcopy(self.__scan_frame_parameters)
             context_size = frame_parameters.pixel_size.to_float_size()
             drift_channel_id = self.__drift_channel_id
@@ -345,7 +331,6 @@ class DriftCorrectionBehavior:
                     utc_time = utc_time or DateTime.utcnow()
                     delta_nm = self.__drift_tracker.predict_drift(utc_time) if self.__use_prediction else self.__drift_tracker.total_delta_nm
                     frame_parameters.center_nm = frame_parameters.center_nm - delta_nm
-                    # print(f"measure with center_nm {frame_parameters.center_nm}")
                     frame_parameters.enabled_channel_indexes = [drift_channel_index]
                     xdatas = self.__scan_hardware_source.record_immediate(frame_parameters)
                     xdata0 = xdatas[0]
