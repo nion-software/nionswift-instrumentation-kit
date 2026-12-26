@@ -2718,11 +2718,13 @@ def _make_result_update(frames_shape: tuple[int, ...], channel_update: Acquisiti
     return AcquisitionExecutor.ChannelUpdate(data, data_slice, dest_slice, data_metadata, source_layout)
 
 
-# return the unit steps whose devices an acquisition of the step uses: the unit steps of a composite step, or the unit
-# step of another step, which keeps its devices at every value.
+# return the unit steps whose devices an acquisition of the step uses: the unit steps of a composite step, those of the
+# step of a repeated step, or the unit step of another step, which keeps its devices at every value.
 def _get_device_unit_steps(step: AcquisitionDescription.AcquisitionStep) -> typing.Sequence[AcquisitionDescription.UnitStep]:
     if isinstance(step, AcquisitionDescription.CompositeStep):
         return step.steps
+    if isinstance(step, AcquisitionDescription.RepeatedStep):
+        return _get_device_unit_steps(step.step)
     return (step.unit_step,)
 
 

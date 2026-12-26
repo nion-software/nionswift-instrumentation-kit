@@ -287,5 +287,23 @@ class CompositeStep:
             raise ValueError("A composite step needs a unit step.")
 
 
+@dataclasses.dataclass(frozen=True)
+class RepeatedStep:
+    """A step which an acquisition acquires count times, one repetition after another.
+
+    step: the step of each repetition.
+    count: the count of repetitions.
+
+    Raises ValueError if the count is below one.
+    """
+
+    step: AcquisitionStep
+    count: int
+
+    def __post_init__(self) -> None:
+        if self.count < 1:
+            raise ValueError(f"A repeated step has a count of {self.count}, which is below one.")
+
+
 # a description of an acquisition.
-AcquisitionStep = UnitStep | ParameterizedStep | CompositeStep
+AcquisitionStep = UnitStep | ParameterizedStep | CompositeStep | RepeatedStep

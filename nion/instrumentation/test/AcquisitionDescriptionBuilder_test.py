@@ -179,6 +179,26 @@ class TestAcquisitionDescriptionBuilderClass(unittest.TestCase):
             # the instrument's defocus is 500 nm before the acquisition.
             self.assertEqual([(0.005, 501.0), (0.005, 501.0), (0.01, 503.0)], frame_settings, "a frame didn't have the exposure and the defocus of its unit step")
 
+    def test_repeated_step_paths_start_with_the_repetition(self) -> None:
+        with AcquisitionTestContext.test_context() as test_context:
+            camera_hardware_source = test_context.camera_hardware_source
+            camera_spec = AcquisitionDescription.CameraSpec(camera_hardware_source.hardware_source_id, camera_hardware_source.get_current_frame_parameters().as_dict(), (AcquisitionDescription.ChannelSpec(None),))
+            # two frames and then one frame, twice.
+            composite_step = AcquisitionDescription.CompositeStep((AcquisitionDescription.UnitStep((camera_spec,), 2), AcquisitionDescription.UnitStep((camera_spec,), 1)))
+            track = AcquisitionTrack.AcquisitionTrack("camera", AcquisitionDescriptionBuilder.build_track_entries(AcquisitionDescription.RepeatedStep(composite_step, 2)))
+            orchestrator = AcquisitionOrchestrator.AcquisitionOrchestrator([track], tick_interval=0.001)
+            channel = AcquisitionExecutor.ExecutorChannel(camera_hardware_source.hardware_source_id)
+            frame_counts = dict[AcquisitionTrack.StepPath, int]()
+
+            def handle_update(track_id: str, step_path: AcquisitionTrack.StepPath, update: AcquisitionExecutor.AcquisitionUpdate) -> None:
+                data_slice = update.channel_updates[channel].data_slice
+                frame_counts[step_path] = frame_counts.get(step_path, 0) + data_slice[0].stop - data_slice[0].start
+
+            # the listener delivers the updates until the test ends.
+            listener = orchestrator.update_ready_event.listen(handle_update)
+            asyncio.run(asyncio.wait_for(orchestrator.run(), 10.0))
+            self.assertEqual([((0, 0), 2), ((0, 1), 1), ((1, 0), 2), ((1, 1), 1)], list(frame_counts.items()), "the repetitions didn't follow one another with the step paths of their unit steps")
+
     def test_composite_step_with_a_refused_unit_step_is_refused(self) -> None:
         # the builder takes a unit step of one camera, and refuses the second unit step before the first acquires.
         with AcquisitionTestContext.test_context() as test_context:

@@ -125,6 +125,34 @@ class TestAcquisitionPlanClass(unittest.TestCase):
             channel = AcquisitionExecutor.ExecutorChannel(camera_hardware_source.hardware_source_id)
             self.assertEqual(4, AcquisitionPlan.get_first_frame_index(estimate, channel, (), (2,)), "the frames of the third value don't follow the four frames of the first two")
 
+    def test_estimate_counts_each_repetition(self) -> None:
+        with AcquisitionTestContext.test_context() as test_context:
+            camera_hardware_source = test_context.camera_hardware_source
+            height, width = camera_hardware_source.get_expected_dimensions(camera_hardware_source.get_current_frame_parameters())
+            # two frames at 5 ms, three times.
+            estimate = AcquisitionPlan.estimate_plan(AcquisitionDescription.RepeatedStep(make_camera_sequence_step(camera_hardware_source, 5, 2), 3))
+            self.assertAlmostEqual(0.03, estimate.duration, msg="the estimate has the wrong time for the repetitions")
+            channel = AcquisitionExecutor.ExecutorChannel(camera_hardware_source.hardware_source_id)
+            self.assertEqual((6, height, width), estimate.channel_footprints[channel].data_shape, "the estimate has the wrong footprint for the repetitions")
+
+    def test_estimate_allows_a_control_change_for_each_repetition(self) -> None:
+        with AcquisitionTestContext.test_context() as test_context:
+            camera_hardware_source = test_context.camera_hardware_source
+            # two frames at 5 ms with a defocus, three times, and 0.2 s to set the defocus before each.
+            unit_step = dataclasses.replace(make_camera_sequence_step(camera_hardware_source, 5, 2), controls=(AcquisitionDescription.ControlValue("C10", (1e-9,), 0.0),))
+            estimate = AcquisitionPlan.estimate_plan(AcquisitionDescription.RepeatedStep(unit_step, 3))
+            self.assertAlmostEqual(0.63, estimate.duration, msg="the estimate doesn't allow time to set the controls before each repetition")
+
+    def test_repetitions_of_a_series_follow_one_another(self) -> None:
+        with AcquisitionTestContext.test_context() as test_context:
+            camera_hardware_source = test_context.camera_hardware_source
+            # two frames at each of three values of the defocus, twice.
+            parameterized_step = AcquisitionDescription.ParameterizedStep(make_camera_sequence_step(camera_hardware_source, 5, 2), AcquisitionDescription.ControlParameter("C10", 0.0),
+                                                                          ((1e-9,), (2e-9,), (3e-9,)))
+            estimate = AcquisitionPlan.estimate_plan(AcquisitionDescription.RepeatedStep(parameterized_step, 2))
+            channel = AcquisitionExecutor.ExecutorChannel(camera_hardware_source.hardware_source_id)
+            self.assertEqual(10, AcquisitionPlan.get_first_frame_index(estimate, channel, (), (1, 2)), "the third value of the second repetition doesn't follow the six frames of the first")
+
     def test_acquisition_run_acquires_every_frame_and_finishes(self) -> None:
         with AcquisitionTestContext.test_context() as test_context:
             camera_hardware_source = test_context.camera_hardware_source
