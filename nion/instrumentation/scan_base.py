@@ -2602,7 +2602,7 @@ class _ScanAcquisitionExecutor(AcquisitionExecutor.AcquisitionExecutor):
         self._scan_frame_parameters = scan_hardware_source.scan_settings.get_frame_parameters_from_dict(copy.deepcopy(dict(scan_spec.frame_parameters)))
         self._count = count
         self._camera_clock = camera_clock
-        self._scan_id = uuid.uuid4()
+        self._scan_id = scan_spec.scan_id if scan_spec.scan_id is not None else uuid.uuid4()
         self.__channel_indexes = scan_spec.channel_indexes
         self._channels = {Acquisition.Channel(scan_hardware_source.hardware_source_id, str(channel_index)): AcquisitionExecutor.ExecutorChannel(scan_hardware_source.hardware_source_id, channel_index)
                           for channel_index in self.__channel_indexes}
