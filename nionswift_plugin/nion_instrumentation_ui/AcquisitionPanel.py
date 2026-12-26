@@ -1178,7 +1178,7 @@ class ExecutorDeviceDescription:
 class ExecutorAcquisitionDescription:
     """An acquisition which the executor backend runs, as the panel's method component describes it.
 
-    step: the step of the acquisition. A result of every step holds the frames of the steps one after another.
+    step: the step of the acquisition. A result holds the frames of the steps of its step path one after another.
     title_base: the start of the title of each result, such as "Sequence".
     results: the results of the acquisition, in the order of their data items.
     """
@@ -2726,15 +2726,10 @@ def _get_device_unit_steps(step: AcquisitionDescription.AcquisitionStep) -> typi
     return (step.unit_step,)
 
 
-# return the offset of the frames of the step path along the leading axis of a result: the count of the frames of the
-# steps before it. every value of a parameterized step has the burst count of its unit step.
-def _get_frame_offset(step: AcquisitionDescription.AcquisitionStep, step_path: AcquisitionTrack.StepPath) -> tuple[int]:
-    if not step_path:
-        return (0,)
-    index = step_path[0]
-    if isinstance(step, AcquisitionDescription.CompositeStep):
-        return (sum(unit_step.burst_count for unit_step in step.steps[:index]),)
-    return (index * step.unit_step.burst_count,)
+# return the offset of a step placement node: the index of the step's first frame, which AcquisitionPlan.get_first_frame_index gives.
+def _get_placement_offset(estimate: AcquisitionPlan.PlanEstimate, channel: AcquisitionExecutor.ExecutorChannel, result_path: AcquisitionTrack.StepPath,
+                          step_path: AcquisitionTrack.StepPath) -> tuple[int]:
+    return (AcquisitionPlan.get_first_frame_index(estimate, channel, result_path, step_path),)
 
 
 class ExecutorPanelAcquisition(PanelAcquisition):
@@ -2774,7 +2769,8 @@ class ExecutorAcquisitionBackend(AcquisitionBackend):
             return TimeSpaceUsage(None, None)
         plan_estimate = AcquisitionPlan.estimate_plan(description.step)
         # the processing network makes the sums, so the estimate of the plan doesn't count them. each is one float32 frame.
-        sum_bytes = sum(math.prod(plan_estimate.channel_footprints[result.channel].data_shape[1:]) * numpy.dtype(numpy.float32).itemsize for result in description.results if result.is_sum)
+        sum_bytes = sum(math.prod(AcquisitionPlan.get_result_footprint(plan_estimate, result.channel, result.step_path).data_shape[1:]) * numpy.dtype(numpy.float32).itemsize
+                        for result in description.results if result.is_sum)
         return TimeSpaceUsage(plan_estimate.duration, plan_estimate.storage_bytes + sum_bytes)
 
     def get_unsupported_reason(self, device_component: AcquisitionDeviceComponentHandler, method_component: AcquisitionMethodComponentHandler) -> str | None:
@@ -2802,25 +2798,26 @@ class ExecutorAcquisitionBackend(AcquisitionBackend):
         logger = logging.getLogger("acquisition")
         logger.debug(f"{title}: the executor backend runs the acquisition.")
 
-        # the data item of each result takes the shape of a frame from the footprint of its channel. the estimate builds
-        # the executors, so that a failure to build raises from start_acquisition before the run starts.
-        channel_footprints = AcquisitionPlan.estimate_plan(step).channel_footprints
+        # the data item of each result takes the shape of a frame from the footprint of its channel over its steps. the
+        # estimate builds the executors and get_result_footprint checks the step path of each result, so that a failure of
+        # either raises from start_acquisition before the run starts.
+        plan_estimate = AcquisitionPlan.estimate_plan(step)
+        result_footprints = [AcquisitionPlan.get_result_footprint(plan_estimate, result.channel, result.step_path) for result in description.results]
 
         # the processing network writes the frames of each result into the sink of its data item, placing the frames of
-        # each step after those of the earlier steps for a result of every step, and summing them for a sum.
+        # each of its steps after those of the earlier ones, and summing them for a sum.
         processing_network = ProcessingNetwork.ProcessingNetwork()
         sinks = list[ProcessingNetwork.DataItemAssembledDataSink]()
-        for result in description.results:
+        for result, result_footprint in zip(description.results, result_footprints):
             sink = ProcessingNetwork.DataItemAssembledDataSink(document_model)
             transform_node = ProcessingNetwork.TransformNode(functools.partial(_make_result_update, result.frames_shape))
             transform_node.connect(ProcessingNetwork.ExitNode(sink))
-            route_node: ProcessingNetwork.ProcessingNode = transform_node
+            route_node: ProcessingNetwork.ProcessingNode
             if result.is_sum:
                 route_node = ProcessingNetwork.SumNode()
-                route_node.connect(transform_node)
-            elif not result.step_path:
-                route_node = ProcessingNetwork.StepPlacementNode(functools.partial(_get_frame_offset, step), channel_footprints[result.channel].data_shape)
-                route_node.connect(transform_node)
+            else:
+                route_node = ProcessingNetwork.StepPlacementNode(functools.partial(_get_placement_offset, plan_estimate, result.channel, result.step_path), result_footprint.data_shape)
+            route_node.connect(transform_node)
             processing_network.add_route(route_node, result.channel, step_path=result.step_path)
             sinks.append(sink)
 
@@ -2855,8 +2852,8 @@ class ExecutorAcquisitionBackend(AcquisitionBackend):
         # so that they take its acquisition index, and before the run's task, so that they exist before its first update.
         def create_data_items() -> None:
             acquisition_index = Acquisition.session_manager.get_project_acquisition_index(document_model)
-            for result, sink in zip(description.results, sinks):
-                data_metadata = _make_result_data_metadata(result.frames_shape, channel_footprints[result.channel])
+            for result, result_footprint, sink in zip(description.results, result_footprints, sinks):
+                data_metadata = _make_result_data_metadata(result.frames_shape, result_footprint)
                 large_format = bool(numpy.prod(data_metadata.data_shape, dtype=numpy.int64) > 2048 ** 2 * 10)
                 data_item = DataItem.DataItem(large_format=large_format)
                 data_item.title = f"{description.title_base} {result.name} {acquisition_index}"
