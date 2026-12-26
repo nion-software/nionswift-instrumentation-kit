@@ -2827,7 +2827,7 @@ class ExecutorAcquisitionBackend(AcquisitionBackend):
             processing_network.add_route(route_node, result.channel, step_path=result.step_path)
             sinks.append(sink)
 
-        run = AcquisitionPlan.AcquisitionRun(step, processing_network)
+        run = AcquisitionPlan.AcquisitionRun(step, processing_network, estimate=plan_estimate)
         acquisition = ExecutorPanelAcquisition(run)
 
         # stop a playing view of each camera, and restart it with the camera's current frame parameters once the
