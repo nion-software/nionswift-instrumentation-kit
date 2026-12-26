@@ -13,6 +13,7 @@ import dataclasses
 import enum
 import types
 import typing
+import uuid
 
 
 @dataclasses.dataclass(frozen=True)
@@ -52,6 +53,8 @@ class ScanSpec:
     hardware_source_id: the id of the scan's hardware source.
     frame_parameters: the scan's frame parameters as a dictionary, which the spec holds as a read-only copy.
     channel_indexes: the indexes of the scan's channels, such as its detectors, which the step asks of the scan.
+    scan_id: the scan id which the results of the scan record, so that several steps can share one scan id; or None for
+    an id which the step's executor makes.
     """
 
     hardware_source_id: str
@@ -59,6 +62,7 @@ class ScanSpec:
     frame_parameters: typing.Mapping[str, typing.Any]
     # a tuple, so that the spec is immutable.
     channel_indexes: tuple[int, ...]
+    scan_id: uuid.UUID | None = dataclasses.field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "frame_parameters", types.MappingProxyType(copy.deepcopy(dict(self.frame_parameters))))
