@@ -88,6 +88,7 @@ Feature.FeatureManager().add_feature(backend_choice_feature)
 # define SI units used in this module
 units_multiplier = {
     "": 1,
+    "deg": 1,
     "nm": 1E9,
     "um": 1E6,
     "mm": 1E3,
