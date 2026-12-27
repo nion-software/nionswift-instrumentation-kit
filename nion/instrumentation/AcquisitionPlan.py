@@ -91,17 +91,16 @@ def estimate_plan(step: AcquisitionDescription.AcquisitionStep) -> PlanEstimate:
         duration: float | None
         value_ends: tuple[float, ...] = ()
         if isinstance(parameter, AcquisitionDescription.DeviceFrameParameter):
-            values = [value[0] for value in step.values]
-            duration = executor.estimate_frame_parameter_values(parameter.hardware_source_id, parameter.name, values)
-            # estimate each value alone, for the end of each value.
-            value_durations = [value_duration for value in values if (value_duration := executor.estimate_frame_parameter_values(parameter.hardware_source_id, parameter.name, (value,))) is not None]
-            if len(value_durations) == len(values):
+            # the track acquires each value as its own executor, so the estimate adds the duration of each value alone,
+            # which also gives the end of each value.
+            value_durations = [value_duration for value in step.values if (value_duration := executor.estimate_frame_parameter_values(parameter.hardware_source_id, parameter.name, (value[0],))) is not None]
+            if len(value_durations) == value_count:
                 value_ends = tuple(itertools.accumulate(value_duration + _CHANGE_DURATION for value_duration in value_durations))
+            duration = value_ends[-1] if value_ends else None
         else:
-            duration = unit_step_estimate.duration * value_count if unit_step_estimate.duration is not None else None
+            duration = (unit_step_estimate.duration + _CHANGE_DURATION) * value_count if unit_step_estimate.duration is not None else None
         channel_footprints = {channel: _with_frame_count(data_metadata, data_metadata.data_shape[0] * value_count) for channel, data_metadata in unit_step_estimate.channel_footprints.items()}
-        return _make_estimate(duration + _CHANGE_DURATION * value_count if duration is not None else None, channel_footprints, (unit_step_estimate,), value_count, is_uniform=True,
-                              child_ends=value_ends)
+        return _make_estimate(duration, channel_footprints, (unit_step_estimate,), value_count, is_uniform=True, child_ends=value_ends)
     if isinstance(step, AcquisitionDescription.CompositeStep):
         step_estimates = tuple(estimate_plan(unit_step) for unit_step in step.steps)
         durations = [step_estimate.duration for step_estimate in step_estimates]
