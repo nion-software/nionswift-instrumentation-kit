@@ -1530,6 +1530,29 @@ class TestAcquisitionPanelExecutorClass(unittest.TestCase):
                     simulator.resume_event.set()
                 self.assertTrue(run_periodic_until(document_controller, lambda: not acquisition_controller.is_acquiring_model.value), "the sections didn't finish")
 
+    def test_camera_exposure_series_progress_follows_the_exposures(self) -> None:
+        test_context, camera = self.__frame_index_test_context()
+        simulator = camera.frame_index_simulator
+        # the camera pauses during the frame of the second value.
+        simulator.pause_frame_index = 1
+        with test_context, backend_choice_feature_enabled():
+            document_controller = test_context.document_controller
+            with acquisition_panel(document_controller) as panel:
+                panel._use_executor_backend = True
+                panel._activate_camera_acquire(test_context.camera_hardware_source.hardware_source_id, "ronchigram", 0.005)
+                # exposures of 10 ms, 210 ms and 410 ms. with 0.2 s to change the exposure to each, the first value is 17 %
+                # of the time and a third of the frames.
+                panel._activate_series_acquire("exposure", AcquisitionPanel.ControlValues(3, 0.01, 0.2))
+                acquisition_controller = panel._acquisition_controller
+                acquisition_controller.handle_button(typing.cast(typing.Any, None))
+                try:
+                    self.assertTrue(run_periodic_until(document_controller, simulator.paused_event.is_set, 10.0), "the camera didn't reach its pause")
+                    self.assertTrue(run_periodic_until(document_controller, lambda: acquisition_controller.progress_value_model.value == 17, 5.0),
+                                    f"the progress bar shows {acquisition_controller.progress_value_model.value} % after the first value, which isn't its share of the time")
+                finally:
+                    simulator.resume_event.set()
+                self.assertTrue(run_periodic_until(document_controller, lambda: not acquisition_controller.is_acquiring_model.value), "the series didn't finish")
+
     def test_multiple_exposure_edit_updates_the_estimate(self) -> None:
         test_context, _ = self.__frame_index_test_context()
         with test_context, backend_choice_feature_enabled():
