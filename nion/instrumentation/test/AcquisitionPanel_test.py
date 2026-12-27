@@ -759,6 +759,16 @@ class TestCameraControlClass(unittest.TestCase):
                 self.assertTrue(run_periodic_until(document_controller, acquire_task.done), "the acquisition didn't finish")
             self.assertEqual(camera_record_frame_parameters.as_dict(), camera_hardware_source.get_record_frame_parameters().as_dict(), "the acquisition changed the camera's record settings")
 
+    def test_rotation_series_displays_degrees_and_sends_radians(self) -> None:
+        control = AcquisitionPreferences.ControlCustomizationSchema.create(None, {"control_id": "rotation"})
+        assert isinstance(control, AcquisitionPreferences.ControlCustomization)
+        values = AcquisitionPanel.ControlValuesSchema.create(None, {"control_id": "rotation", "count": 3,
+                                                                     "start_value": -90.0, "step_value": 90.0})
+        handler = AcquisitionPanel.SeriesControlHandler(control, values, None)
+        self.assertEqual("-90.0 deg", handler.value_converter.convert(values.start_value))
+        self.assertEqual(90.0, handler.value_converter.convert_back("90.0 deg"))
+        numpy.testing.assert_allclose(handler.get_control_values()[:, 0], [-math.pi / 2, 0.0, math.pi / 2])
+
     def test_camera_series_estimate_adds_control_time(self) -> None:
         test_context, _ = self.__frame_index_test_context()
         with test_context:
