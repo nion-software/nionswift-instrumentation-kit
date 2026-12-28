@@ -4,6 +4,7 @@ from __future__ import annotations
 import abc
 import asyncio
 import collections
+import contextlib
 import copy
 import dataclasses
 import datetime
@@ -870,6 +871,13 @@ class ScanHardwareSource(HardwareSource.HardwareSource, typing.Protocol):
     @line_scan_vector.setter
     def line_scan_vector(self, value: _VectorType) -> None: ...
 
+    def _hold_scan_profiles_writes(self) -> contextlib.AbstractContextManager[None]:
+        """Return a context manager which holds the writes of the scan profiles file while it is entered.
+
+        The profiles are written when the last hold ends, if the file is behind them.
+        """
+        return contextlib.nullcontext()
+
     @property
     def drift_channel_id(self) -> typing.Optional[str]: raise NotImplementedError()
 
@@ -1417,8 +1425,9 @@ class ConcreteScanHardwareSource(HardwareSource.ConcreteHardwareSource, ScanHard
                 logging.warning(f"Unusable scan profiles file {scan_profiles_file} kept and not saved, since renaming it failed: {scan_profiles_file_error}, {rename_error}")
         self.__scan_profiles_file = scan_profiles_file if is_scan_profiles_file_replaceable else None
 
-        # whether the file is behind the profiles, since a write failed. the profiles are confined to the main thread, where
-        # this scan device also closes, so the flag needs no lock.
+        # the number of holds on writing the profiles, and whether the file is behind the profiles, since a write was held
+        # or failed. the profiles are confined to the main thread, where this scan device also closes, so these need no lock.
+        self.__scan_profiles_write_hold_count = 0
         self.__is_scan_profiles_file_out_of_date = False
 
         if self.__scan_profiles_file:
@@ -1450,6 +1459,8 @@ class ConcreteScanHardwareSource(HardwareSource.ConcreteHardwareSource, ScanHard
                 settings_changed(self.__scan_profiles_file, self.__scan_profiles.write_to_dict())
             except OSError as e:
                 logging.warning(f"Scan profiles not saved to {self.__scan_profiles_file}: {e}")
+        # a hold which ends after this scan device closes doesn't write the profiles.
+        self.__scan_profiles_file = None
         self.__scan_profiles_property_changed_event_listener = None
         self.__scan_profiles.close()
         super().close()
@@ -2282,9 +2293,22 @@ class ConcreteScanHardwareSource(HardwareSource.ConcreteHardwareSource, ScanHard
                 self.__selected_profile_index = selected_profile_index
                 self.profile_changed_event.fire(selected_profile_index)
 
+    @contextlib.contextmanager
+    def _hold_scan_profiles_writes(self) -> typing.Iterator[None]:
+        self.__scan_profiles_write_hold_count += 1
+        try:
+            yield
+        finally:
+            self.__scan_profiles_write_hold_count -= 1
+            if not self.__scan_profiles_write_hold_count and self.__scan_profiles_file and self.__is_scan_profiles_file_out_of_date:
+                self.__write_scan_profiles(self.__scan_profiles.write_to_dict())
+
     def __write_scan_profiles(self, properties: typing.Mapping[str, typing.Any]) -> None:
         # a failed write is logged and not raised, since a later write or closing this scan device saves the profiles again.
         assert self.__scan_profiles_file
+        if self.__scan_profiles_write_hold_count:
+            self.__is_scan_profiles_file_out_of_date = True
+            return
         try:
             settings_changed(self.__scan_profiles_file, properties)
             self.__is_scan_profiles_file_out_of_date = False
