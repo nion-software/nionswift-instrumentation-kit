@@ -13,6 +13,7 @@ This module is experimental. Its interface may change from one release to the ne
 from __future__ import annotations
 
 import abc
+import collections.abc
 import dataclasses
 import math
 import typing
@@ -90,7 +91,7 @@ class ChannelUpdate:
     data_slice: the part of the data which is new in this update. with a source layout, it is the rows and columns of the
     new pixels of the scan, followed by the axes of their frames.
     dest_slice: the place of the new data in the channel's result, or None when it has the place of the data slice.
-    metadata: the shape, data type, calibrations, and metadata of the channel's whole result.
+    metadata: the shape, data type and calibrations of the channel's whole result, and the metadata of the update's frames.
     source_layout: the layout of the data as the device delivers it, or None when the data slice selects the new data
     directly.
     """
@@ -166,6 +167,35 @@ class AcquisitionUpdate:
 
     def __repr__(self) -> str:
         return f"AcquisitionUpdate({self.channel_updates}, {self.is_frame_complete})"
+
+
+# the values of metadata are of several types.
+def get_common_metadata(metadata: typing.Mapping[str, typing.Any], other_metadata: typing.Mapping[str, typing.Any]) -> dict[str, typing.Any]:
+    """Return the metadata which two metadata dictionaries record the same, such as the metadata which several frames share.
+
+    It compares the dictionaries nested within them key by key, and leaves out a nested dictionary which has nothing in
+    common.
+    """
+    common_metadata = dict[str, typing.Any]()
+    for key, value in metadata.items():
+        if key in other_metadata:
+            other_value = other_metadata[key]
+            if isinstance(value, collections.abc.Mapping) and isinstance(other_value, collections.abc.Mapping):
+                if common_value := get_common_metadata(value, other_value):
+                    common_metadata[key] = common_value
+            elif _is_same_metadata_value(value, other_value):
+                common_metadata[key] = value
+    return common_metadata
+
+
+# return whether two values of metadata are the same, treating arrays and NaN as values. the values of metadata are of
+# several types.
+def _is_same_metadata_value(value: typing.Any, other_value: typing.Any) -> bool:
+    if isinstance(value, numpy.ndarray) or isinstance(other_value, numpy.ndarray):
+        return bool(numpy.array_equal(value, other_value, equal_nan=True))
+    if isinstance(value, float) and isinstance(other_value, float) and math.isnan(value) and math.isnan(other_value):
+        return True
+    return bool(value == other_value)
 
 
 class AcquisitionError(Exception):
