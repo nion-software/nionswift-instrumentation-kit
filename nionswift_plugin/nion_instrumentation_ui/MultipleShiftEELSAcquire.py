@@ -241,7 +241,7 @@ class AcquireController(metaclass=Utility.Singleton):
                         _("Summing frame {frame_number}.").format(frame_number=index),
                         (index + 1, number_frames), None)
                 _slice_xdata = DataAndMetadata.new_data_and_metadata(_slice)
-                shifted_slice_data = xd.shift(_slice_xdata, shifts[index])
+                shifted_slice_data = xd.shift(_slice_xdata, tuple(shifts[index]))
                 assert shifted_slice_data
                 sum_image += shifted_slice_data.data
             return sum_image, shifts
