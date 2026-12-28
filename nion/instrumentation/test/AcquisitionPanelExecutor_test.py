@@ -2417,26 +2417,6 @@ class TestAcquisitionPanelExecutorClass(unittest.TestCase):
                 self.assertTrue(run_periodic_until(document_controller, lambda: not acquisition_controller.is_acquiring_model.value, 5.0), "the Sequence didn't stop when the button was pressed again")
             self.assertLess(len(exposures), 48, "the camera finished the second scan after the button was pressed again")
 
-    def test_synchronized_scan_sequence_names_one_scan(self) -> None:
-        test_context, _ = self.__synchronized_test_context()
-        with test_context, backend_choice_feature_enabled():
-            document_controller = test_context.document_controller
-            document_model = test_context.document_model
-            scan_ids = set[str]()
-
-            # record the scan id of each of the scan's own data items, which show each scan of the Sequence as it arrives.
-            def is_finished() -> bool:
-                for data_item in document_model.data_items:
-                    if data_item.title.startswith("Scan (") and (scan_id := data_item.metadata.get("scan", dict()).get("scan_id")):
-                        scan_ids.add(scan_id)
-                return not acquisition_controller.is_acquiring_model.value
-
-            with contextlib.closing(make_synchronized_scan_controller(document_controller, test_context.scan_hardware_source, test_context.camera_hardware_source, "ronchigram",
-                                                                      method_component_id="sequence-acquire", count=3, is_executor_backend=True)) as acquisition_controller:
-                acquisition_controller.handle_button(typing.cast(typing.Any, None))
-                self.assertTrue(run_periodic_until(document_controller, is_finished), "the Sequence didn't finish")
-            self.assertEqual(1, len(scan_ids), "the scan's own data items didn't name one scan for the whole Sequence")
-
     def test_synchronized_scan_failure_is_reported(self) -> None:
         test_context, _ = self.__synchronized_test_context(camera_class=FailingSynchronizedBeginFrameIndexCamera)
         with test_context, backend_choice_feature_enabled():
@@ -2740,16 +2720,16 @@ class TestAcquisitionPanelExecutorClass(unittest.TestCase):
         camera_result_title = typing.cast(str, expected_snapshot["camera result title"])
         scan_result_titles = typing.cast(list[str], expected_snapshot["scan result titles"])
         result_titles = [camera_result_title] + scan_result_titles
-        # the camera's result names the scan of the scan's results.
-        scan_ids = {snapshot[f"data item {title} metadata scan.scan_id"] for title in result_titles}
-        self.assertEqual(1, len(scan_ids), "the camera result and the scan results name different scans")
         if scenario.count > 1:
-            # only the data stream backend's results of a Sequence record the view id, which differs between its scans,
-            # and the valid rows, which differ between the updates of a scan.
+            # only the data stream backend's results of a Sequence record the scan id and the view id, which differ
+            # between its scans, and the valid rows, which differ between the updates of a scan.
             for title in result_titles:
-                for key in ("hardware_source.view_id", "hardware_source.valid_rows", "scan.valid_rows"):
+                for key in ("scan.scan_id", "hardware_source.view_id", "hardware_source.valid_rows", "scan.valid_rows"):
                     expected_snapshot.pop(f"data item {title} metadata {key}", None)
         else:
+            # the camera's result names the scan of the scan's results.
+            scan_ids = {snapshot[f"data item {title} metadata scan.scan_id"] for title in result_titles}
+            self.assertEqual(1, len(scan_ids), "the camera result and the scan results name different scans")
             for title in scan_result_titles:
                 # the data stream backend records the valid rows of the frame's first update, which are fewer than the
                 # frame's rows when the frame arrives in several updates.

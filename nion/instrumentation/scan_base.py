@@ -2976,7 +2976,7 @@ class ScanFrameAcquisitionExecutor(_ScanAcquisitionExecutor):
         super().__init__(scan_hardware_source, scan_spec, 1, camera_clock=camera_clock)
         if abort_wait is not None:
             self._abort_wait = abort_wait
-        self.__scan_id = scan_spec.scan_id if scan_spec.scan_id is not None else uuid.uuid4()
+        self.__scan_id = uuid.uuid4()
 
         # the area of the frame within the scan's context, which the record's section covers.
         subscan_fractional_center = self._scan_frame_parameters.subscan_fractional_center
