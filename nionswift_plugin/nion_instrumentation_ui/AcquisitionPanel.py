@@ -2685,8 +2685,9 @@ class DataStreamAcquisitionBackend(AcquisitionBackend):
 # the result replaces that axis with the axes of the frames shape, which have empty calibrations: no axis for a single
 # frame, a sequence axis for a sequence, or the rows and columns of a grid as collection axes. the result is float32, as
 # the result of a camera or a scan through a data stream is, and keeps the collection axes of data whose frame axis is a
-# sequence axis, such as a camera's frames at the pixels of a scan.
-def _make_result_data_metadata(frames_shape: tuple[int, ...], data_metadata: DataAndMetadata.DataMetadata) -> DataAndMetadata.DataMetadata:
+# sequence axis, such as a camera's frames at the pixels of a scan. the result records the metadata which it is given.
+# the values of metadata are of several types.
+def _make_result_data_metadata(frames_shape: tuple[int, ...], data_metadata: DataAndMetadata.DataMetadata, metadata: typing.Mapping[str, typing.Any]) -> DataAndMetadata.DataMetadata:
     collection_dimension_count = data_metadata.collection_dimension_count if data_metadata.is_sequence else 0
     datum_dimension_count = len(data_metadata.data_shape) - 1 - collection_dimension_count
     data_shape = frames_shape + tuple(data_metadata.data_shape[1:])
@@ -2696,15 +2697,39 @@ def _make_result_data_metadata(frames_shape: tuple[int, ...], data_metadata: Dat
     data_descriptor = DataAndMetadata.DataDescriptor(len(frames_shape) == 1, collection_dimension_count, datum_dimension_count)
     return DataAndMetadata.DataMetadata(data_shape=data_shape, data_dtype=numpy.float32,
                                         intensity_calibration=data_metadata.intensity_calibration,
-                                        dimensional_calibrations=dimensional_calibrations, metadata=data_metadata.metadata,
+                                        dimensional_calibrations=dimensional_calibrations, metadata=metadata,
                                         timestamp=data_metadata.timestamp, data_descriptor=data_descriptor,
                                         timezone=data_metadata.timezone, timezone_offset=data_metadata.timezone_offset)
 
 
-# return the update of the result of an acquisition from an update of the executor's frames. see
+class _ResultMetadata:
+    """Gives each update of a result of an acquisition the result's metadata.
+
+    The result of a single frame takes the metadata of each update. The result of several frames, such as the result of a
+    Sequence, a Series or a Tableau, or a sum, takes only the values which every update so far has recorded the same.
+    """
+
+    def __init__(self, frames_shape: tuple[int, ...], *, is_sum: bool = False) -> None:
+        self.__frames_shape = frames_shape
+        self.__is_several_frames = math.prod(frames_shape) > 1 or is_sum
+
+        # the values which every update so far has recorded the same, or None before the first update. only the
+        # processing network uses them, on the thread of the event loop.
+        self.__common_metadata: dict[str, typing.Any] | None = None
+
+    def make_update(self, channel_update: AcquisitionExecutor.ChannelUpdate) -> AcquisitionExecutor.ChannelUpdate:
+        """Return the update of the result from an update of the executor's frames. See _make_result_update."""
+        metadata = channel_update.metadata.metadata
+        if self.__is_several_frames:
+            self.__common_metadata = AcquisitionExecutor.get_common_metadata(self.__common_metadata, metadata) if self.__common_metadata is not None else dict(metadata)
+            metadata = self.__common_metadata
+        return _make_result_update(self.__frames_shape, channel_update, metadata)
+
+
+# return the update of the result of an acquisition from an update of the executor's frames, with the given metadata. see
 # _make_result_data_metadata.
-def _make_result_update(frames_shape: tuple[int, ...], channel_update: AcquisitionExecutor.ChannelUpdate) -> AcquisitionExecutor.ChannelUpdate:
-    data_metadata = _make_result_data_metadata(frames_shape, channel_update.metadata)
+def _make_result_update(frames_shape: tuple[int, ...], channel_update: AcquisitionExecutor.ChannelUpdate, metadata: typing.Mapping[str, typing.Any]) -> AcquisitionExecutor.ChannelUpdate:
+    data_metadata = _make_result_data_metadata(frames_shape, channel_update.metadata, metadata)
     data = channel_update.data
     data_slice = channel_update.data_slice
     dest_slice = channel_update.dest_slice
@@ -2816,7 +2841,7 @@ class ExecutorAcquisitionBackend(AcquisitionBackend):
         sinks = list[ProcessingNetwork.DataItemAssembledDataSink]()
         for result, result_footprint in zip(description.results, result_footprints):
             sink = ProcessingNetwork.DataItemAssembledDataSink(document_model)
-            transform_node = ProcessingNetwork.TransformNode(functools.partial(_make_result_update, result.frames_shape))
+            transform_node = ProcessingNetwork.TransformNode(_ResultMetadata(result.frames_shape, is_sum=result.is_sum).make_update)
             transform_node.connect(ProcessingNetwork.ExitNode(sink))
             route_node: ProcessingNetwork.ProcessingNode
             if result.is_sum:
@@ -2859,7 +2884,7 @@ class ExecutorAcquisitionBackend(AcquisitionBackend):
         def create_data_items() -> None:
             acquisition_index = Acquisition.session_manager.get_project_acquisition_index(document_model)
             for result, result_footprint, sink in zip(description.results, result_footprints, sinks):
-                data_metadata = _make_result_data_metadata(result.frames_shape, result_footprint)
+                data_metadata = _make_result_data_metadata(result.frames_shape, result_footprint, result_footprint.metadata)
                 large_format = bool(numpy.prod(data_metadata.data_shape, dtype=numpy.int64) > 2048 ** 2 * 10)
                 data_item = DataItem.DataItem(large_format=large_format)
                 data_item.title = f"{description.title_base} {result.name} {acquisition_index}"

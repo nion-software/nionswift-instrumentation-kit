@@ -1,6 +1,5 @@
 import contextlib
 import dataclasses
-import functools
 import math
 import threading
 import time
@@ -1112,7 +1111,7 @@ class TestAcquisitionPanelExecutorClass(unittest.TestCase):
             document_model.append_data_item(data_item)
             data_item.reserve_data(data_shape=(4, 3), data_dtype=numpy.dtype(numpy.float32), data_descriptor=DataAndMetadata.DataDescriptor(True, 0, 1))
             sink = ProcessingNetwork.DataItemAssembledDataSink(document_model)
-            transform_node = ProcessingNetwork.TransformNode(functools.partial(AcquisitionPanel._make_result_update, (4,)))
+            transform_node = ProcessingNetwork.TransformNode(AcquisitionPanel._ResultMetadata((4,)).make_update)
             transform_node.connect(ProcessingNetwork.ExitNode(sink))
             channel = AcquisitionExecutor.ExecutorChannel("camera")
             data = numpy.arange(12, dtype=numpy.uint16).reshape(4, 3)
@@ -1124,6 +1123,25 @@ class TestAcquisitionPanelExecutorClass(unittest.TestCase):
             finally:
                 sink.finish()
             self.assertTrue(numpy.array_equal(data, data_item.data), "the result doesn't have the camera's data")
+
+    def test_sum_records_only_common_metadata(self) -> None:
+        result_metadata = AcquisitionPanel._ResultMetadata((), is_sum=True)
+        data = numpy.zeros((1, 3), numpy.float32)
+        updates = [AcquisitionExecutor.ChannelUpdate(AcquisitionExecutor.SourceData(data), (slice(0, 1), slice(None)), None,
+                                                     DataAndMetadata.DataMetadata(data_shape=data.shape, data_dtype=data.dtype, metadata={"hardware_source": {"hardware_source_id": "camera", "exposure": exposure}}))
+                   for exposure in (0.01, 0.02)]
+        metadata = [result_metadata.make_update(update).metadata.metadata for update in updates]
+        self.assertEqual({"hardware_source": {"hardware_source_id": "camera", "exposure": 0.01}}, metadata[0])
+        self.assertEqual({"hardware_source": {"hardware_source_id": "camera"}}, metadata[1], "the sum records the exposure of one of its frames")
+
+    def test_series_of_one_frame_keeps_latest_metadata(self) -> None:
+        result_metadata = AcquisitionPanel._ResultMetadata((1,))
+        data = numpy.zeros((1, 3), numpy.float32)
+        updates = [AcquisitionExecutor.ChannelUpdate(AcquisitionExecutor.SourceData(data), (slice(0, 1), slice(None)), None,
+                                                     DataAndMetadata.DataMetadata(data_shape=data.shape, data_dtype=data.dtype, metadata={"scan": {"valid_rows": valid_rows}}))
+                   for valid_rows in (1, 2)]
+        metadata = [result_metadata.make_update(update).metadata.metadata for update in updates]
+        self.assertEqual({"scan": {"valid_rows": 2}}, metadata[1], "the result of a Series of one frame drops metadata of its frame")
 
     def test_camera_scan_data_is_written_as_float32(self) -> None:
         # a camera which delivers the spectra of a scan of 2 rows of 3 pixels in rows, with 1 flyback frame at the start of
@@ -1137,7 +1155,7 @@ class TestAcquisitionPanelExecutorClass(unittest.TestCase):
                     document_model.append_data_item(data_item)
                     data_item.reserve_data(data_shape=(2, 3, 4), data_dtype=numpy.dtype(numpy.float32), data_descriptor=DataAndMetadata.DataDescriptor(False, 2, 1))
                     sink = ProcessingNetwork.DataItemAssembledDataSink(document_model)
-                    transform_node = ProcessingNetwork.TransformNode(functools.partial(AcquisitionPanel._make_result_update, ()))
+                    transform_node = ProcessingNetwork.TransformNode(AcquisitionPanel._ResultMetadata(()).make_update)
                     transform_node.connect(ProcessingNetwork.ExitNode(sink))
                     channel = AcquisitionExecutor.ExecutorChannel("camera")
                     data = numpy.zeros((2, 4, 4), data_dtype) + numpy.arange(8, dtype=data_dtype).reshape(2, 4, 1)
@@ -2073,6 +2091,25 @@ class TestAcquisitionPanelExecutorClass(unittest.TestCase):
             self.assertTrue(numpy.array_equal(numpy.broadcast_to(frame_indexes[..., numpy.newaxis, numpy.newaxis], (2, 3, 6, 3, 11)), camera_xdata._data_ex), "a camera frame is missing or at the wrong place")
             self.assertEqual(DataAndMetadata.DataDescriptor(True, 0, 2), scan_xdata.data_descriptor, "the scan result isn't a sequence of images")
 
+    def test_scan_series_result_records_only_common_metadata(self) -> None:
+        test_context = self.__pixel_index_scan_test_context()
+        with test_context, backend_choice_feature_enabled():
+            document_controller = test_context.document_controller
+            scan_hardware_source = test_context.scan_hardware_source
+            with acquisition_panel(document_controller) as panel:
+                panel._use_executor_backend = True
+                panel._activate_scan_acquire(scan_hardware_source.hardware_source_id)
+                panel._activate_series_acquire("field_of_view", AcquisitionPanel.ControlValues(2, 20e-9, 10e-9))
+                acquire_task = document_controller.event_loop.create_task(panel._acquire())
+                self.assertTrue(run_periodic_until(document_controller, acquire_task.done), "the Series didn't finish")
+            acquire_result = acquire_task.result()
+            self.assertTrue(acquire_result.success, "the Series failed")
+            scan_metadata = acquire_result.data_item_map[Acquisition.Channel(scan_hardware_source.hardware_source_id, "0")].metadata["scan"]
+            # the scans differ in their field of view and their scan id, and share the scan device.
+            self.assertNotIn("fov_nm", scan_metadata, "the Series result records the field of view of one scan")
+            self.assertNotIn("scan_id", scan_metadata, "the Series result records the scan id of one scan")
+            self.assertEqual(scan_hardware_source.hardware_source_id, scan_metadata["hardware_source_id"], "the Series result lost the metadata which its scans share")
+
     def test_synchronized_scan_series_takes_each_frame_parameter(self) -> None:
         test_context, camera = self.__synchronized_test_context()
         exposures = list[float]()
@@ -2644,6 +2681,11 @@ class TestAcquisitionPanelExecutorClass(unittest.TestCase):
                 if field.startswith("data item Sequence ") and field.endswith((" metadata hardware_source.channel_id", " metadata hardware_source.channel_name")):
                     channel_name = field.removeprefix("data item Sequence ").split(" 1 metadata ")[0]
                     expected_snapshot[field] = expected_snapshot[field.replace(f"data item Sequence {channel_name} 1 ", f"data item Scan ({channel_name}) ")]
+        if not scenario.is_single_frame and scenario.count > 1:
+            # only the data stream backend's result of a Sequence records a scan id.
+            for field in list(expected_snapshot.keys()):
+                if field.endswith(" metadata scan.scan_id") and not field.startswith("data item Scan ("):
+                    del expected_snapshot[field]
         for field in list(expected_snapshot.keys() | snapshot.keys()):
             # the scan's id and the id of the view or the record which scans a frame are new for each acquisition.
             if field.endswith((" metadata scan.scan_id", " metadata hardware_source.view_id")):
@@ -2701,11 +2743,18 @@ class TestAcquisitionPanelExecutorClass(unittest.TestCase):
         # the camera's result names the scan of the scan's results.
         scan_ids = {snapshot[f"data item {title} metadata scan.scan_id"] for title in result_titles}
         self.assertEqual(1, len(scan_ids), "the camera result and the scan results name different scans")
-        for title in scan_result_titles:
-            # the data stream backend records the valid rows of the frame's first update, or of the last scan's first
-            # update for a Sequence, which are fewer than the frame's rows when the frame arrives in several updates.
-            for valid_rows_key in ("hardware_source.valid_rows", "scan.valid_rows"):
-                expected_snapshot[f"data item {title} metadata {valid_rows_key}"] = numpy.shape(expected_snapshot[f"data item {title} data"])[-2]
+        if scenario.count > 1:
+            # only the data stream backend's results of a Sequence record the view id, which differs between its scans,
+            # and the valid rows, which differ between the updates of a scan.
+            for title in result_titles:
+                for key in ("hardware_source.view_id", "hardware_source.valid_rows", "scan.valid_rows"):
+                    expected_snapshot.pop(f"data item {title} metadata {key}", None)
+        else:
+            for title in scan_result_titles:
+                # the data stream backend records the valid rows of the frame's first update, which are fewer than the
+                # frame's rows when the frame arrives in several updates.
+                for valid_rows_key in ("hardware_source.valid_rows", "scan.valid_rows"):
+                    expected_snapshot[f"data item {title} metadata {valid_rows_key}"] = numpy.shape(expected_snapshot[f"data item {title} data"])[-2]
         # the camera result's scan metadata has the pixel time which the scan prepares for the camera, as the scan
         # results' metadata has, where the data stream backend records the scan's own pixel time.
         pixel_time_key = "metadata scan.scan_device_parameters.pixel_time_us"
