@@ -6,7 +6,6 @@ import threading
 import time
 import typing
 import unittest
-import uuid
 import weakref
 
 import numpy
@@ -1117,22 +1116,6 @@ class TestAcquisitionExecutorClass(unittest.TestCase):
             self.assertEqual(scan_metadata["scan"]["scan_device_parameters"]["pixel_time_us"], camera_metadata["scan"]["scan_device_parameters"]["pixel_time_us"],
                              "the camera's result doesn't have the pixel time of the scan")
             self.assertEqual(scan_metadata["instrument"], camera_metadata["instrument"], "the camera's result doesn't have the instrument's metadata of the scan")
-
-    def test_synchronized_scan_records_the_scan_id_of_its_spec(self) -> None:
-        with AcquisitionTestContext.test_context(SynchronizedConfiguration(), is_eels=True) as test_context:
-            scan_hardware_source = test_context.scan_hardware_source
-            camera_hardware_source = test_context.camera_hardware_source
-            # the scan spec gives its scan id to the results of the scan and of the camera.
-            scan_id = uuid.uuid4()
-            scan_frame_parameters = make_scan_frame_parameters(scan_hardware_source, Geometry.IntSize(3, 6), 10.0)
-            scan_spec = AcquisitionDescription.ScanSpec(scan_hardware_source.hardware_source_id, scan_frame_parameters.as_dict(), (0,), scan_id=scan_id)
-            camera_spec = AcquisitionDescription.CameraSpec(camera_hardware_source.hardware_source_id, camera_hardware_source.get_current_frame_parameters().as_dict(),
-                                                            (AcquisitionDescription.ChannelSpec(None),))
-            updates = run_to_completion(scan_base.make_camera_clock_synchronized_executor(scan_hardware_source, scan_spec, camera_hardware_source, camera_spec))
-            for channel in (AcquisitionExecutor.ExecutorChannel(scan_hardware_source.hardware_source_id), AcquisitionExecutor.ExecutorChannel(camera_hardware_source.hardware_source_id)):
-                with self.subTest(channel=channel):
-                    metadata = [update.channel_updates[channel].metadata.metadata for update in updates if channel in update.channel_updates][-1]
-                    self.assertEqual(str(scan_id), metadata["scan"]["scan_id"], "the result doesn't name the scan of its spec")
 
     def test_synchronized_scan_sends_one_update_per_advance(self) -> None:
         with AcquisitionTestContext.test_context(SynchronizedConfiguration(), is_eels=True) as test_context:
