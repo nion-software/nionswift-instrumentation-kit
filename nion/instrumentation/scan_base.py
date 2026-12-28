@@ -1415,8 +1415,14 @@ class ConcreteScanHardwareSource(HardwareSource.ConcreteHardwareSource, ScanHard
             except OSError as rename_error:
                 is_scan_profiles_file_replaceable = False
                 logging.warning(f"Unusable scan profiles file {scan_profiles_file} kept and not saved, since renaming it failed: {scan_profiles_file_error}, {rename_error}")
-        if scan_profiles_file and is_scan_profiles_file_replaceable:
-            self.__scan_profiles_changed_event_listener = self.__scan_profiles.profiles_changed_event.listen(functools.partial(settings_changed, scan_profiles_file))
+        self.__scan_profiles_file = scan_profiles_file if is_scan_profiles_file_replaceable else None
+
+        # whether the file is behind the profiles, since a write failed. the profiles are confined to the main thread, where
+        # this scan device also closes, so the flag needs no lock.
+        self.__is_scan_profiles_file_out_of_date = False
+
+        if self.__scan_profiles_file:
+            self.__scan_profiles_changed_event_listener = self.__scan_profiles.profiles_changed_event.listen(ReferenceCounting.weak_partial(ConcreteScanHardwareSource.__write_scan_profiles, self))
 
         # the selected profile index is the active scan profile's position, which changes when another profile is
         # activated or the profiles are reordered or removed.
@@ -1439,6 +1445,11 @@ class ConcreteScanHardwareSource(HardwareSource.ConcreteHardwareSource, ScanHard
         self.__line_scan_state_changed_event_listener = typing.cast(typing.Any, None)
         self.__line_scan_vector_changed_event_listener = typing.cast(typing.Any, None)
         self.__scan_profiles_changed_event_listener = None
+        if self.__scan_profiles_file and self.__is_scan_profiles_file_out_of_date:
+            try:
+                settings_changed(self.__scan_profiles_file, self.__scan_profiles.write_to_dict())
+            except OSError as e:
+                logging.warning(f"Scan profiles not saved to {self.__scan_profiles_file}: {e}")
         self.__scan_profiles_property_changed_event_listener = None
         self.__scan_profiles.close()
         super().close()
@@ -2270,6 +2281,16 @@ class ConcreteScanHardwareSource(HardwareSource.ConcreteHardwareSource, ScanHard
             if selected_profile_index != self.__selected_profile_index:
                 self.__selected_profile_index = selected_profile_index
                 self.profile_changed_event.fire(selected_profile_index)
+
+    def __write_scan_profiles(self, properties: typing.Mapping[str, typing.Any]) -> None:
+        # a failed write is logged and not raised, since a later write or closing this scan device saves the profiles again.
+        assert self.__scan_profiles_file
+        try:
+            settings_changed(self.__scan_profiles_file, properties)
+            self.__is_scan_profiles_file_out_of_date = False
+        except OSError as e:
+            logging.debug(f"Scan profiles not saved to {self.__scan_profiles_file}: {e}")
+            self.__is_scan_profiles_file_out_of_date = True
 
     def __channel_states_changed(self, channel_states: typing.List[ChannelState]) -> None:
         # this method will be called when the device changes channels enabled (via dialog or script).
