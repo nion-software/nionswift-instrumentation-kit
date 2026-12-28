@@ -1,6 +1,7 @@
 import asyncio
 import copy
 import datetime
+import math
 import threading
 import time
 import typing
@@ -658,6 +659,31 @@ class TestAcquisitionExecutorClass(unittest.TestCase):
                 expected_data = numpy.arange(24, dtype=numpy.float32).reshape((1, 4, 6)) + 1000 * image_indexes.reshape((3, 1, 1))
                 self.assertTrue(numpy.array_equal(expected_data, data), "a frame of the sequence is wrong or missing")
 
+    def test_common_metadata_compares_arrays_and_nan(self) -> None:
+        metadata = {"detector": {"gains": numpy.ones(3), "offset": math.nan, "exposure": 0.01}}
+        other_metadata = {"detector": {"gains": numpy.ones(3), "offset": math.nan, "exposure": 0.02}}
+        common_metadata = AcquisitionExecutor.get_common_metadata(metadata, other_metadata)
+        self.assertEqual({"gains", "offset"}, set(common_metadata["detector"].keys()), "the frames' shared array or NaN isn't common, or their exposures are")
+
+    def test_scan_sequence_records_a_scan_id_for_each_frame(self) -> None:
+        with AcquisitionTestContext.test_context(ScanDataGeneratorConfiguration(PixelIndexScanDataGenerator())) as test_context:
+            scan_hardware_source = test_context.scan_hardware_source
+            # a slow pixel time makes the view report rows of a frame before the sequence buffer has it.
+            scan_frame_parameters = make_scan_frame_parameters(scan_hardware_source, Geometry.IntSize(4, 6), 2000.0)
+            scan_spec = AcquisitionDescription.ScanSpec(scan_hardware_source.hardware_source_id, scan_frame_parameters.as_dict(), (0,))
+            channel = AcquisitionExecutor.ExecutorChannel(scan_hardware_source.hardware_source_id, 0)
+            frame_scan_ids = dict[int, set[str]]()
+            for update in run_to_completion(scan_base.make_scan_executor(scan_hardware_source, scan_spec, 3)):
+                if channel_update := update.channel_updates.get(channel):
+                    assert channel_update.dest_slice is not None
+                    frame_slice = channel_update.dest_slice[0]
+                    assert isinstance(frame_slice, slice)
+                    # an update of several frames records no scan id, as test_scan_sequence_sends_arrived_frames_together checks.
+                    if frame_slice.stop - frame_slice.start == 1:
+                        frame_scan_ids.setdefault(frame_slice.start, set()).add(channel_update.metadata.metadata["scan"]["scan_id"])
+            self.assertTrue(all(len(scan_ids) == 1 for scan_ids in frame_scan_ids.values()), "the rows and the frame of a scan record different scan ids")
+            self.assertEqual(len(frame_scan_ids), len(set().union(*frame_scan_ids.values())), "two frames of the sequence record one scan id")
+
     def test_scan_sequence_sends_its_rows_as_they_arrive(self) -> None:
         # the progress and the data of a slow frame show before the frame ends, at the frame's index in the sequence.
         with AcquisitionTestContext.test_context(ScanDataGeneratorConfiguration(PixelIndexScanDataGenerator())) as test_context:
@@ -725,6 +751,10 @@ class TestAcquisitionExecutorClass(unittest.TestCase):
             data = assemble_result(updates, AcquisitionExecutor.ExecutorChannel(scan_hardware_source.hardware_source_id), (5, 4, 6))
             expected_data = numpy.arange(24, dtype=numpy.float32).reshape((1, 4, 6)) + 1000 * numpy.arange(5, dtype=numpy.float32).reshape((5, 1, 1))
             self.assertTrue(numpy.array_equal(expected_data, data), "a frame which arrived with others is wrong or misplaced")
+            batch_metadata = [channel_update.metadata.metadata for update in updates for channel_update in update.channel_updates.values()
+                              if channel_update.dest_slice and isinstance(frame_slice := channel_update.dest_slice[0], slice) and frame_slice.stop - frame_slice.start > 1]
+            self.assertTrue(batch_metadata, "no update sent several frames")
+            self.assertTrue(all("scan_id" not in metadata.get("scan", dict()) for metadata in batch_metadata), "an update of several frames records the scan id of one")
 
     def test_scan_sequence_abort_leaves_the_scan_stopped(self) -> None:
         with AcquisitionTestContext.test_context(ScanDataGeneratorConfiguration(PixelIndexScanDataGenerator())) as test_context:

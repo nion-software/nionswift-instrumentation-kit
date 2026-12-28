@@ -2549,7 +2549,7 @@ class _ScanFrameRows:
     frame_index: the index of the frame in the sequence.
     row_start: the index of the first row in the frame.
     data: the rows, with a leading frame axis of length 1.
-    data_metadata: the metadata of the whole sequence.
+    data_metadata: the shape and calibrations of the whole sequence, with the metadata of the rows' frame.
     is_frame_complete: whether the rows are the whole frame, from the sequence buffer.
     """
 
@@ -2572,6 +2572,16 @@ def _make_scan_sequence_data_metadata(count: int, frame_xdata: DataAndMetadata.D
                                         metadata=copy.deepcopy(dict(frame_xdata.metadata)), timestamp=frame_xdata.timestamp,
                                         data_descriptor=DataAndMetadata.DataDescriptor(True, 0, len(frame_shape)),
                                         timezone=frame_xdata.timezone, timezone_offset=frame_xdata.timezone_offset)
+
+
+# return a copy of the data metadata which records the given metadata in place of its own. the values of metadata are of
+# several types.
+def _with_metadata(data_metadata: DataAndMetadata.DataMetadata, metadata: typing.Mapping[str, typing.Any]) -> DataAndMetadata.DataMetadata:
+    return DataAndMetadata.DataMetadata(data_shape=data_metadata.data_shape, data_dtype=data_metadata.data_dtype,
+                                        intensity_calibration=data_metadata.intensity_calibration,
+                                        dimensional_calibrations=data_metadata.dimensional_calibrations, metadata=metadata,
+                                        timestamp=data_metadata.timestamp, data_descriptor=data_metadata.data_descriptor,
+                                        timezone=data_metadata.timezone, timezone_offset=data_metadata.timezone_offset)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -2602,7 +2612,6 @@ class _ScanAcquisitionExecutor(AcquisitionExecutor.AcquisitionExecutor):
         self._scan_frame_parameters = scan_hardware_source.scan_settings.get_frame_parameters_from_dict(copy.deepcopy(dict(scan_spec.frame_parameters)))
         self._count = count
         self._camera_clock = camera_clock
-        self._scan_id = scan_spec.scan_id if scan_spec.scan_id is not None else uuid.uuid4()
         self.__channel_indexes = scan_spec.channel_indexes
         self._channels = {Acquisition.Channel(scan_hardware_source.hardware_source_id, str(channel_index)): AcquisitionExecutor.ExecutorChannel(scan_hardware_source.hardware_source_id, channel_index)
                           for channel_index in self.__channel_indexes}
@@ -2643,11 +2652,6 @@ class _ScanAcquisitionExecutor(AcquisitionExecutor.AcquisitionExecutor):
     @property
     def timeout(self) -> float | None:
         return self.__timeout
-
-    @property
-    def scan_id(self) -> uuid.UUID:
-        """Return the id of the scan, which the metadata of the executor's data records."""
-        return self._scan_id
 
     @property
     def frame_parameters(self) -> ScanFrameParameters:
@@ -2742,8 +2746,8 @@ class ScanSequenceAcquisitionExecutor(_ScanAcquisitionExecutor):
 
         # the polling thread and the state which it and the scan's acquisition thread share with the event loop thread. the
         # lock protects the rows waiting to be sent, the number of frames taken from the sequence buffer, the latest rows
-        # of each channel from the view, the frame index of the view's first frame, the metadata of each channel's first
-        # frame from the sequence buffer, and an exception raised by a scan call.
+        # of each channel from the view, the frame index of the view's first frame, the scan id which the view records for
+        # each frame which the sequence buffer hasn't given yet, and an exception raised by a scan call.
         self.__polling_thread: threading.Thread | None = None
         self.__polling_stop_event = threading.Event()
         self.__polling_lock = threading.Lock()
@@ -2751,7 +2755,7 @@ class ScanSequenceAcquisitionExecutor(_ScanAcquisitionExecutor):
         self.__buffer_frame_count = 0
         self.__view_rows = dict[AcquisitionExecutor.ExecutorChannel, tuple[int, int]]()
         self.__first_view_frame_index: int | None = None
-        self.__frame_data_metadata = dict[AcquisitionExecutor.ExecutorChannel, DataAndMetadata.DataMetadata]()
+        self.__view_scan_ids = dict[int, uuid.UUID]()
         self.__polling_error: Exception | None = None
 
     @property
@@ -2793,6 +2797,8 @@ class ScanSequenceAcquisitionExecutor(_ScanAcquisitionExecutor):
                 self.__first_view_frame_index = view_frame_index
             frame_index = view_frame_index - self.__first_view_frame_index
             if self.__buffer_frame_count <= frame_index < self._count:
+                if view_scan_id := xdata.metadata.get("scan", dict()).get("scan_id"):
+                    self.__view_scan_ids.setdefault(frame_index, uuid.UUID(view_scan_id))
                 view_frame_index_of_rows, row_start = self.__view_rows.get(channel, (frame_index, 0))
                 row_start = row_start if view_frame_index_of_rows == frame_index else 0
                 if valid_rows > row_start:
@@ -2809,7 +2815,13 @@ class ScanSequenceAcquisitionExecutor(_ScanAcquisitionExecutor):
         try:
             while frame_index < self._count and not self.__polling_stop_event.is_set():
                 if scan_hardware_source.get_sequence_buffer_count() > 0:
-                    self.__store_frame(frame_index, scan_hardware_source.pop_sequence_buffer_data(self._scan_id))
+                    # each frame is a scan of its own, which records the scan id of the view's rows of the frame, or a new
+                    # one when the view gave no rows of it. the frame counts as given before the call, so that rows of it
+                    # which the view reports during the call are left out, and can't record another scan id.
+                    with self.__polling_lock:
+                        scan_id = self.__view_scan_ids.pop(frame_index, None) or uuid.uuid4()
+                        self.__buffer_frame_count = frame_index + 1
+                    self.__store_frame(frame_index, scan_hardware_source.pop_sequence_buffer_data(scan_id))
                     frame_index += 1
                 elif not scan_hardware_source.is_playing and scan_hardware_source.get_sequence_buffer_count() == 0:
                     # the view which scans the sequence has stopped, as after a failure of the scan, so no other frame
@@ -2821,15 +2833,14 @@ class ScanSequenceAcquisitionExecutor(_ScanAcquisitionExecutor):
             with self.__polling_lock:
                 self.__polling_error = exception
 
-    # runs on the polling thread. each channel's result takes the metadata of the channel's own first frame.
+    # runs on the polling thread.
     def __store_frame(self, frame_index: int, buffer_data: typing.Mapping[Acquisition.Channel, DataAndMetadata.DataAndMetadata]) -> None:
         with self.__polling_lock:
-            self.__buffer_frame_count = frame_index + 1
             for buffer_channel, xdata in buffer_data.items():
                 channel = self._channels.get(buffer_channel)
                 data = xdata.data
                 if channel is not None and data is not None:
-                    data_metadata = self.__frame_data_metadata.setdefault(channel, _make_scan_sequence_data_metadata(self._count, xdata))
+                    data_metadata = _make_scan_sequence_data_metadata(self._count, xdata)
                     frame_data = data.reshape((1,) + tuple(data.shape))
                     self.__pending_rows[channel].append(_ScanFrameRows(frame_index, 0, frame_data, data_metadata, True))
 
@@ -2865,7 +2876,12 @@ class ScanSequenceAcquisitionExecutor(_ScanAcquisitionExecutor):
                 frame_slice = slice(first_frame_rows.frame_index, first_frame_rows.frame_index + frame_count)
                 data_slice = (slice(0, frame_count), slice(0, row_count)) + (slice(None),) * (data.ndim - 2)
                 dest_slice = (frame_slice, slice(first_frame_rows.row_start, first_frame_rows.row_start + row_count)) + (slice(None),) * (data.ndim - 2)
-                channel_updates[channel] = AcquisitionExecutor.ChannelUpdate(AcquisitionExecutor.SourceData(data), data_slice, dest_slice, first_frame_rows.data_metadata)
+                # an update of several frames records only the metadata which the frames share, since each frame is a scan of
+                # its own.
+                data_metadata = first_frame_rows.data_metadata
+                if len(next_frame_rows) > 1:
+                    data_metadata = _with_metadata(data_metadata, functools.reduce(AcquisitionExecutor.get_common_metadata, (frame_rows.data_metadata.metadata for frame_rows in next_frame_rows)))
+                channel_updates[channel] = AcquisitionExecutor.ChannelUpdate(AcquisitionExecutor.SourceData(data), data_slice, dest_slice, data_metadata)
                 sent_rows = self.__sent_rows[channel]
                 for frame_rows in next_frame_rows:
                     row_stop = frame_rows.row_start + row_count
@@ -2960,6 +2976,7 @@ class ScanFrameAcquisitionExecutor(_ScanAcquisitionExecutor):
         super().__init__(scan_hardware_source, scan_spec, 1, camera_clock=camera_clock)
         if abort_wait is not None:
             self._abort_wait = abort_wait
+        self.__scan_id = scan_spec.scan_id if scan_spec.scan_id is not None else uuid.uuid4()
 
         # the area of the frame within the scan's context, which the record's section covers.
         subscan_fractional_center = self._scan_frame_parameters.subscan_fractional_center
@@ -2992,6 +3009,11 @@ class ScanFrameAcquisitionExecutor(_ScanAcquisitionExecutor):
     @property
     def completed_count(self) -> int:
         return min(self.__sent_rows.values(), default=0) * self._scan_size.width
+
+    @property
+    def scan_id(self) -> uuid.UUID:
+        """Return the id of the scan, which the metadata of the executor's data records."""
+        return self.__scan_id
 
     @property
     def flyback_pixels(self) -> int:
@@ -3029,7 +3051,7 @@ class ScanFrameAcquisitionExecutor(_ScanAcquisitionExecutor):
         if not self._channels:
             return
         self.__data_channel_listener = self._scan_hardware_source.data_channel_updated_event.listen(self.__handle_data_channel_updated)
-        acquisition_task_parameters = ScanAcquisitionTaskParameters(scan_id=self._scan_id)
+        acquisition_task_parameters = ScanAcquisitionTaskParameters(scan_id=self.__scan_id)
         section_rect = Geometry.IntRect.from_tlhw(0, 0, self._scan_size.height, self._scan_size.width)
         section_frame_parameters = apply_section_rect(self._scan_frame_parameters, acquisition_task_parameters, section_rect, self._scan_size, self.__fractional_area)
         record_timeout = max(5.0, self._scan_hardware_source.calculate_frame_time(section_frame_parameters))
