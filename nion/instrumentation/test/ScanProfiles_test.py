@@ -511,6 +511,26 @@ class TestScanProfilesClass(unittest.TestCase):
             finally:
                 restored_scan_hardware_source.close()
 
+    def test_unsaved_profile_change_is_saved_on_close(self) -> None:
+        # a change made while the profiles file can't be written is saved when the scan device closes. a directory in
+        # place of the file makes the write fail on every platform.
+        with self._test_context() as test_context:
+            scan_module = AcquisitionTestContextConfiguration.ScanModule(test_context.instrument, "test_closing_profiles_scan_device", AcquisitionTestContextConfiguration.ScanDataGenerator())
+            configuration_location = pathlib.Path(test_context.configuration.configuration_location)
+            scan_profiles_file = configuration_location / "test_closing_profiles_scan_device_scan_profiles.json"
+            scan_hardware_source = ScanBase.ConcreteScanHardwareSource(test_context.instrument, scan_module.device, scan_module.settings, configuration_location)
+            try:
+                scan_profiles_file.unlink(missing_ok=True)
+                scan_profiles_file.mkdir()
+                try:
+                    scan_hardware_source.scan_profiles.profiles[1].name = "Survey"
+                finally:
+                    scan_profiles_file.rmdir()
+            finally:
+                scan_hardware_source.close()
+            properties = json.loads(scan_profiles_file.read_text())
+            self.assertEqual("Survey", properties["profiles"][1]["name"])
+
     def test_restored_active_scan_profile_is_applied_to_current_frame_parameters(self) -> None:
         with self._test_context() as test_context:
             scan_hardware_source = typing.cast(ScanBase.ScanHardwareSource, test_context.scan_hardware_source)
