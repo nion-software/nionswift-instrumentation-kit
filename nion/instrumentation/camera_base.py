@@ -1540,15 +1540,16 @@ class CameraHardwareSource3(HardwareSource.ConcreteHardwareSource, CameraHardwar
         # a settings_id property (which can just be the camera id), an apply_settings method which takes a settings
         # dict read from the config file and applies it as the settings, and a settings_changed_event which must be
         # fired when the settings changed (at which point they will be written to the config file).
+        config_file = configuration_location / pathlib.Path(self.__camera_settings.settings_id + "_config.json") if configuration_location and hasattr(self.__camera_settings, "settings_id") else None
+        self.__camera_settings_file = HardwareSource.DeviceSettingsFile(config_file, settings_changed)
         self.__settings_changed_event_listener = None
-        if configuration_location and hasattr(self.__camera_settings, "settings_id"):
-            config_file = configuration_location / pathlib.Path(self.__camera_settings.settings_id + "_config.json")
+        if config_file:
             logging.info("Camera device configuration: " + str(config_file))
             if config_file.is_file():
                 with open(config_file) as f:
                     settings_dict = json.load(f)
                 self.__camera_settings.apply_settings(settings_dict)
-            self.__settings_changed_event_listener = self.__camera_settings.settings_changed_event.listen(functools.partial(settings_changed, config_file))
+            self.__settings_changed_event_listener = self.__camera_settings.settings_changed_event.listen(self.__camera_settings_file.write)
 
         self.__instrument_controller_id = instrument_controller_id
         self.__instrument_controller: typing.Optional[InstrumentController] = None
@@ -1639,6 +1640,7 @@ class CameraHardwareSource3(HardwareSource.ConcreteHardwareSource, CameraHardwar
         if self.__settings_changed_event_listener:
             self.__settings_changed_event_listener.close()
             self.__settings_changed_event_listener = None
+        self.__camera_settings_file.close()
         self.__profile_changed_event_listener.close()
         self.__profile_changed_event_listener = typing.cast(typing.Any, None)
         self.__frame_parameters_changed_event_listener.close()
