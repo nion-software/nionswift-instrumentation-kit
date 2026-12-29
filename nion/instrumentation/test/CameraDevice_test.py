@@ -1,5 +1,7 @@
 import contextlib
 import copy
+import json
+import pathlib
 import threading
 import time
 import typing
@@ -487,6 +489,29 @@ class TestCameraDeviceClass(unittest.TestCase):
                     finally:
                         scan_hardware_source.abort_playing(sync_timeout=3.0)
                     self.assertEqual(expected_advance_count, len(advanced_pixel_counts), "the ronchigram's sequence advanced the scan the wrong number of times")
+
+    def test_unsaved_frame_parameters_are_saved_on_close(self) -> None:
+        # when the camera can't write the settings file, closing the camera saves the latest frame parameters. a directory
+        # in place of the file makes the write fail on every platform.
+        with AcquisitionTestContext.test_context() as test_context:
+            camera_device = AcquisitionTestContextConfiguration.FrameIndexCamera("test_closing_settings_camera", test_context.instrument)
+            camera_settings = CameraDevice.CameraSettings("test_closing_settings_camera", 0.005)
+            configuration_location = pathlib.Path(test_context.configuration.configuration_location)
+            camera_settings_file = configuration_location / "test_closing_settings_camera_config.json"
+            camera_hardware_source = camera_base.CameraHardwareSource3("test_stem_controller", camera_device, camera_settings, configuration_location, None)
+            try:
+                camera_settings_file.unlink(missing_ok=True)
+                camera_settings_file.mkdir()
+                try:
+                    frame_parameters = camera_hardware_source.get_current_frame_parameters()
+                    frame_parameters.exposure_ms = 37
+                    camera_hardware_source.set_current_frame_parameters(frame_parameters)
+                finally:
+                    camera_settings_file.rmdir()
+            finally:
+                camera_hardware_source.close()
+            properties = json.loads(camera_settings_file.read_text())
+            self.assertEqual(37, properties["current_settings"]["exposure_ms"])
 
 if __name__ == '__main__':
     unittest.main()
