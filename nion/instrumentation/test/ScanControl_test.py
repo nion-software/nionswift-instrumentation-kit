@@ -836,6 +836,26 @@ class TestScanControlClass(unittest.TestCase):
             self.assertEqual(len(display_item.graphics), 0)
             self.assertIsNone(scan_hardware_source.probe_position)
 
+    def test_unsaved_probe_position_is_saved_on_close(self) -> None:
+        # when the scan device can't write the settings file, closing the scan device saves the latest probe position. a
+        # directory in place of the file makes the write fail on every platform.
+        with self._test_context() as test_context:
+            scan_module = AcquisitionTestContextConfiguration.ScanModule(test_context.instrument, "test_closing_settings_scan_device", AcquisitionTestContextConfiguration.ScanDataGenerator())
+            configuration_location = pathlib.Path(test_context.configuration.configuration_location)
+            scan_settings_file = configuration_location / "test_closing_settings_scan_device_config.json"
+            scan_hardware_source = scan_base.ConcreteScanHardwareSource(test_context.instrument, scan_module.device, scan_module.settings, configuration_location)
+            try:
+                scan_settings_file.unlink(missing_ok=True)
+                scan_settings_file.mkdir()
+                try:
+                    test_context.instrument.probe_position = Geometry.FloatPoint(y=0.25, x=0.75)
+                finally:
+                    scan_settings_file.rmdir()
+            finally:
+                scan_hardware_source.close()
+            properties = json.loads(scan_settings_file.read_text())
+            self.assertEqual([0.25, 0.75], properties["probe_position"])
+
     def test_deleting_display_after_one_frame_acquisition_should_disable_positioned(self):
         with self._test_context() as test_context:
             document_controller = test_context.document_controller
