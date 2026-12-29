@@ -544,10 +544,10 @@ class STEMController(Observable.Observable):
         if scan_controller := self.__refresh_scan_controller():
             scan_controller.subscan_rotation = value
 
-    def _hold_scan_profiles_writes(self) -> contextlib.AbstractContextManager[None]:
-        """Return a context manager which holds the scan device's scan profiles writes while it is entered."""
+    def _hold_settings_writes(self) -> contextlib.AbstractContextManager[None]:
+        """Delay writing the scan device's settings file and scan profiles file while the returned context manager is entered."""
         scan_controller = self.__refresh_scan_controller()
-        return scan_controller._hold_scan_profiles_writes() if scan_controller else contextlib.nullcontext()
+        return scan_controller._hold_settings_writes() if scan_controller else contextlib.nullcontext()
 
     @property
     def line_scan_state(self) -> LineScanState:
@@ -1304,7 +1304,7 @@ class SubscanSettings(typing.Protocol):
     def property_changed_event(self) -> Event.Event:
         raise NotImplementedError()
 
-    def _hold_scan_profiles_writes(self) -> contextlib.AbstractContextManager[None]: ...
+    def _hold_settings_writes(self) -> contextlib.AbstractContextManager[None]: ...
 
 
 class SubscanView(AbstractGraphicSetHandler, DocumentModel.AbstractImplicitDependency):
@@ -1323,10 +1323,10 @@ class SubscanView(AbstractGraphicSetHandler, DocumentModel.AbstractImplicitDepen
         self.__project_loaded_event_listener = document_model.project_loaded_event.listen(ReferenceCounting.weak_partial(SubscanView.__refilter_scan_display_items, self))
         self.__graphic_set = GraphicSetController(self)
 
-        # the listeners for the interactive changes of the scan display items, and the hold on the scan profiles writes
-        # while any of them has one. confined to the main thread.
+        # the listeners for the interactive changes of the scan display items, and the hold on the scan settings and scan
+        # profiles writes. only the main thread uses these fields.
         self.__interactive_change_state_changed_listeners: dict[DisplayItem.DisplayItem, Event.EventListener] = dict()
-        self.__scan_profiles_write_hold: contextlib.ExitStack[bool | None] | None = None
+        self.__settings_write_hold: contextlib.ExitStack[bool | None] | None = None
         for display_item in scan_display_items_model.display_items:
             self.__follow_interactive_changes(display_item)
 
@@ -1354,18 +1354,18 @@ class SubscanView(AbstractGraphicSetHandler, DocumentModel.AbstractImplicitDepen
         self.__scan_display_items_model.close()
         self.__scan_display_items_model = typing.cast(typing.Any, None)
         self.__document_model = typing.cast(typing.Any, None)
-        # end the hold of a drag in progress, which writes the profiles if the file is behind them.
+        # end the hold of a drag in progress, so that the scan device writes any held scan settings and scan profiles.
         self.__interactive_change_state_changed_listeners = dict()
-        if (scan_profiles_write_hold := self.__scan_profiles_write_hold) is not None:
-            self.__scan_profiles_write_hold = None
-            scan_profiles_write_hold.close()
+        if (settings_write_hold := self.__settings_write_hold) is not None:
+            self.__settings_write_hold = None
+            settings_write_hold.close()
         self.__subscan_settings = typing.cast(typing.Any, None)
         self.__display_item_inserted_event_listener = typing.cast(typing.Any, None)
         self.__display_item_removed_event_listener = typing.cast(typing.Any, None)
         self.__project_loaded_event_listener = typing.cast(typing.Any, None)
         self.__class__.count -= 1
 
-    # methods for holding the writes of the scan profiles during a drag
+    # methods for holding the scan settings and scan profiles writes during a drag
 
     # listen for the interactive changes of a scan display item.
     def __follow_interactive_changes(self, display_item: DisplayItem.DisplayItem) -> None:
@@ -1373,19 +1373,19 @@ class SubscanView(AbstractGraphicSetHandler, DocumentModel.AbstractImplicitDepen
             ReferenceCounting.weak_partial(SubscanView.__handle_interactive_change_state_changed, self))
 
     def __handle_interactive_change_state_changed(self, is_in_interactive_change: bool) -> None:
-        self.__update_scan_profiles_write_hold()
+        self.__update_settings_write_hold()
 
-    # hold the profiles writes while any scan display item has an interactive change.
-    def __update_scan_profiles_write_hold(self) -> None:
+    # hold the scan settings and scan profiles writes while any scan display item has an interactive change.
+    def __update_settings_write_hold(self) -> None:
         is_in_interactive_change = any(display_item._is_in_interactive_change for display_item in self.__scan_display_items_model.display_items)
-        if is_in_interactive_change and self.__scan_profiles_write_hold is None:
-            new_scan_profiles_write_hold = contextlib.ExitStack()
-            new_scan_profiles_write_hold.enter_context(self.__subscan_settings._hold_scan_profiles_writes())
-            self.__scan_profiles_write_hold = new_scan_profiles_write_hold
-        elif not is_in_interactive_change and (scan_profiles_write_hold := self.__scan_profiles_write_hold) is not None:
+        if is_in_interactive_change and self.__settings_write_hold is None:
+            new_settings_write_hold = contextlib.ExitStack()
+            new_settings_write_hold.enter_context(self.__subscan_settings._hold_settings_writes())
+            self.__settings_write_hold = new_settings_write_hold
+        elif not is_in_interactive_change and (settings_write_hold := self.__settings_write_hold) is not None:
             # the field is cleared first, so that a write which raises doesn't leave a closed hold in place.
-            self.__scan_profiles_write_hold = None
-            scan_profiles_write_hold.close()
+            self.__settings_write_hold = None
+            settings_write_hold.close()
 
     # methods for handling changes to the subscan region
 
@@ -1409,14 +1409,14 @@ class SubscanView(AbstractGraphicSetHandler, DocumentModel.AbstractImplicitDepen
     def __display_item_inserted(self, name: str, item: DisplayItem.DisplayItem, index: int) -> None:
         if name == "display_items":
             self.__follow_interactive_changes(item)
-            self.__update_scan_profiles_write_hold()
+            self.__update_settings_write_hold()
             self.__update_subscan_region()
 
     def __display_item_removed(self, name: str, item: DisplayItem.DisplayItem, index: int) -> None:
         if name == "display_items":
-            # stop holding the profiles writes for a display item which is removed during a drag.
+            # stop holding the scan settings and scan profiles writes for a display item which is removed during a drag.
             self.__interactive_change_state_changed_listeners.pop(item, None)
-            self.__update_scan_profiles_write_hold()
+            self.__update_settings_write_hold()
             self.__update_subscan_region()
 
     # implement methods for the graphic set handler
