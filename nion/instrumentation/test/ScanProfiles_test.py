@@ -532,7 +532,7 @@ class TestScanProfilesClass(unittest.TestCase):
             self.assertEqual("Survey", properties["profiles"][1]["name"])
 
     def test_subscan_drag_saves_profiles_when_it_ends(self) -> None:
-        # the profiles file doesn't change during a drag of the subscan graphic on a live scan, and holds the dragged
+        # the profiles file doesn't change during a drag of the subscan graphic on a live scan, and contains the dragged
         # profiles once the mouse is released.
         with self._test_context() as test_context:
             document_controller = test_context.document_controller
@@ -558,6 +558,7 @@ class TestScanProfilesClass(unittest.TestCase):
             self.assertEqual(properties_before_drag, json.loads(scan_profiles_file.read_text()))
             display_canvas_item.simulate_release((400, 400))
             document_controller.periodic()
+            self.assertNotEqual(properties_before_drag, json.loads(scan_profiles_file.read_text()))
             self.assertEqual(scan_hardware_source.scan_profiles.write_to_dict(), json.loads(scan_profiles_file.read_text()))
 
     def test_restored_active_scan_profile_is_applied_to_current_frame_parameters(self) -> None:
