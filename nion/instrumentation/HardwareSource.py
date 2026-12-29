@@ -21,6 +21,7 @@ import functools
 import gettext
 import logging
 import math
+import pathlib
 import threading
 import time
 import typing
@@ -1248,6 +1249,65 @@ class ResourceReservation:
 
     def __update_availability_stream(self) -> None:
         self.__is_available_stream.value = not self.is_reserved
+
+
+class DeviceSettingsFile:
+    """A file containing the latest settings of a device.
+
+    Each write replaces the file with the given settings. A write during a hold waits until the last hold ends. When a
+    write fails, the device settings file logs the error, and the next write, the end of the last hold, or close writes
+    the latest settings again. Any thread may call the methods.
+    """
+
+    def __init__(self, file_path: pathlib.Path | None, write_settings: typing.Callable[[pathlib.Path, typing.Mapping[str, typing.Any]], None]) -> None:
+        # the file, or None to write no file, and the function which writes the settings to the file.
+        self.__file_path = file_path
+        self.__write_settings = write_settings
+
+        # the latest settings, whether the file is behind the latest settings, since a write was held or failed, and the
+        # number of holds. the lock protects these fields.
+        self.__settings: typing.Mapping[str, typing.Any] = dict()
+        self.__is_out_of_date = False
+        self.__hold_count = 0
+        self.__lock = threading.RLock()
+
+    def write(self, settings: typing.Mapping[str, typing.Any]) -> None:
+        """Write the settings to the file, or keep the settings until the last hold ends."""
+        with self.__lock:
+            self.__settings = dict(settings)
+            self.__is_out_of_date = True
+            if not self.__hold_count:
+                self.__write_if_out_of_date(logging.DEBUG)
+
+    @contextlib.contextmanager
+    def hold_writes(self) -> typing.Iterator[None]:
+        """Delay writing the file while the returned context manager is entered, and write the latest settings when the last hold ends."""
+        with self.__lock:
+            self.__hold_count += 1
+        try:
+            yield
+        finally:
+            with self.__lock:
+                self.__hold_count -= 1
+                if not self.__hold_count:
+                    self.__write_if_out_of_date(logging.DEBUG)
+
+    def close(self) -> None:
+        """Write the latest settings if a write was held or failed, and stop writing the file."""
+        with self.__lock:
+            self.__write_if_out_of_date(logging.WARNING)
+            self.__file_path = None
+
+    def __write_if_out_of_date(self, log_level: int) -> None:
+        if self.__file_path and self.__is_out_of_date:
+            # clear the flag first, so that an error other than OSError propagates once, from the write which hits the
+            # error, and close doesn't raise the same error again.
+            self.__is_out_of_date = False
+            try:
+                self.__write_settings(self.__file_path, self.__settings)
+            except OSError as e:
+                logging.log(log_level, f"Settings not saved to {self.__file_path}: {e}")
+                self.__is_out_of_date = True
 
 
 class ConcreteHardwareSource(Observable.Observable, HardwareSource):
