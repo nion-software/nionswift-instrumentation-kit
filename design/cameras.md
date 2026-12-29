@@ -10,6 +10,10 @@ Cameras do this in two ways:
 
 The same applies to synchronized acquisitions.
 
+## Settings
+
+A camera with a settings ID saves its settings, such as the frame parameters of each of its profiles, to `<settings_id>_config.json` in the configuration location after each change. A save can fail, such as on Windows while another process has the file open; the next change saves the settings again, and closing the camera saves the settings if the latest save failed.
+
 ## device_kit cameras
 
 device_kit cameras, used by uSim and the tests, show the sequence's frames in the view, so the user can see what is being acquired. The view gets the raw frames, before processing like `sum_project`, with the sequence's binning and other frame parameters. When the sequence is done, the view goes back to its own frames.
