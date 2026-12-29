@@ -856,6 +856,34 @@ class TestScanControlClass(unittest.TestCase):
             properties = json.loads(scan_settings_file.read_text())
             self.assertEqual([0.25, 0.75], properties["probe_position"])
 
+    def test_probe_drag_saves_settings_on_release(self) -> None:
+        # the settings file doesn't change during a drag of the probe graphic, and contains the dragged probe position
+        # once the mouse is released.
+        with self._test_context() as test_context:
+            document_controller = test_context.document_controller
+            document_model = test_context.document_model
+            scan_hardware_source = test_context.scan_hardware_source
+            self._acquire_one(document_controller, scan_hardware_source)
+            test_context.instrument.probe_position = Geometry.FloatPoint(y=0.5, x=0.5)
+            document_controller.periodic()
+            display_item = document_model.get_display_item_for_data_item(document_model.data_items[0])
+            display_panel = document_controller.selected_display_panel
+            display_panel.set_display_panel_display_item(display_item)
+            header_height = display_panel.header_canvas_item.header_height
+            display_panel.layout_immediate(Geometry.IntSize(1000 + header_height, 1000))
+            scan_settings_file = pathlib.Path(test_context.configuration.configuration_location) / f"{scan_hardware_source.hardware_source_id}_config.json"
+            properties_before_drag = json.loads(scan_settings_file.read_text())
+            display_canvas_item = display_panel.display_canvas_item
+            display_canvas_item.simulate_press((500, 500))
+            display_canvas_item.simulate_move((400, 400))
+            document_controller.periodic()
+            self.assertEqual(properties_before_drag, json.loads(scan_settings_file.read_text()))
+            display_canvas_item.simulate_release((400, 400))
+            document_controller.periodic()
+            saved_probe_position = json.loads(scan_settings_file.read_text())["probe_position"]
+            self.assertAlmostEqual(0.4, saved_probe_position[0])
+            self.assertAlmostEqual(0.4, saved_probe_position[1])
+
     def test_deleting_display_after_one_frame_acquisition_should_disable_positioned(self):
         with self._test_context() as test_context:
             document_controller = test_context.document_controller
