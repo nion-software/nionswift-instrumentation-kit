@@ -1298,15 +1298,16 @@ class ConcreteScanHardwareSource(HardwareSource.ConcreteHardwareSource, ScanHard
         # a settings_id property (which can just be the camera id), an apply_settings method which takes a settings
         # dict read from the config file and applies it as the settings, and a settings_changed_event which must be
         # fired when the settings changed (at which point they will be written to the config file).
+        config_file = configuration_location / pathlib.Path(self.__settings.settings_id + "_config.json") if configuration_location and self.__settings.settings_id else None
+        self.__scan_settings_file = HardwareSource.DeviceSettingsFile(config_file, settings_changed)
         self.__settings_changed_event_listener = None
-        if configuration_location and self.__settings.settings_id:
-            config_file = configuration_location / pathlib.Path(self.__settings.settings_id + "_config.json")
+        if config_file:
             logging.info("Scan device configuration: " + str(config_file))
             if config_file.is_file():
                 with open(config_file) as f:
                     settings_dict = json.load(f)
                 self.__settings.apply_settings(settings_dict)
-            self.__settings_changed_event_listener = self.__settings.settings_changed_event.listen(functools.partial(settings_changed, config_file))
+            self.__settings_changed_event_listener = self.__settings.settings_changed_event.listen(self.__scan_settings_file.write)
 
         self.features["is_scanning"] = True
         if panel_type:
@@ -1454,6 +1455,7 @@ class ConcreteScanHardwareSource(HardwareSource.ConcreteHardwareSource, ScanHard
         if self.__settings_changed_event_listener:
             self.__settings_changed_event_listener.close()
             self.__settings_changed_event_listener = None
+        self.__scan_settings_file.close()
         self.__frame_parameters_changed_event_listener.close()
         self.__frame_parameters_changed_event_listener = typing.cast(typing.Any, None)
         self.__current_frame_parameters_changed_event_listener.close()
