@@ -45,6 +45,9 @@ def run_to_completion(executor: AcquisitionExecutor.AcquisitionExecutor) -> list
         if time.monotonic() > deadline:
             executor.abort()
             raise AssertionError("the sequence didn't finish")
+        # sleep between advances, as the event loop does, since a loop which holds the GIL delays the data of the
+        # devices' threads past a short scan data wait.
+        time.sleep(0.001)
     executor.finish()
     return updates
 
