@@ -19,8 +19,10 @@ import dataclasses
 import enum
 import functools
 import gettext
+import json
 import logging
 import math
+import os
 import pathlib
 import threading
 import time
@@ -1259,10 +1261,13 @@ class DeviceSettingsFile:
     the latest settings again. Any thread may call the methods.
     """
 
-    def __init__(self, file_path: pathlib.Path | None, write_settings: typing.Callable[[pathlib.Path, typing.Mapping[str, typing.Any]], None]) -> None:
-        # the file, or None to write no file, and the function which writes the settings to the file.
+    # the lock around every write of a device settings file, since two devices with the same settings id write the same
+    # file and the same temporary file.
+    __write_lock = threading.Lock()
+
+    def __init__(self, file_path: pathlib.Path | None) -> None:
+        # the file, or None to write no file.
         self.__file_path = file_path
-        self.__write_settings = write_settings
 
         # the latest settings, whether the file is behind the latest settings, since a write was held or failed, and the
         # number of holds. the lock protects these fields.
@@ -1304,10 +1309,18 @@ class DeviceSettingsFile:
             # error, and close doesn't raise the same error again.
             self.__is_out_of_date = False
             try:
-                self.__write_settings(self.__file_path, self.__settings)
+                with DeviceSettingsFile.__write_lock:
+                    self.__write_file(self.__file_path)
             except OSError as e:
                 logging.log(log_level, f"Settings not saved to {self.__file_path}: {e}")
                 self.__is_out_of_date = True
+
+    def __write_file(self, file_path: pathlib.Path) -> None:
+        # write a temporary file which then replaces the file, so that a failed write leaves the old file.
+        temp_file_path = file_path.with_suffix(".temp")
+        with temp_file_path.open("w") as fp:
+            json.dump(self.__settings, fp, skipkeys=True, indent=4)
+        os.replace(temp_file_path, file_path)
 
 
 class ConcreteHardwareSource(Observable.Observable, HardwareSource):

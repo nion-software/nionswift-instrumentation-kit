@@ -1268,18 +1268,6 @@ class ScanSettings(ScanSettingsProtocol):
             self.__open_configuration_dialog_fn(api_broker)
 
 
-configuration_lock = threading.RLock()
-
-
-def settings_changed(config_file: pathlib.Path, settings_dict: typing.Mapping[str, typing.Any]) -> None:
-    # atomically overwrite
-    with configuration_lock:
-        temp_filepath = config_file.with_suffix(".temp")
-        with temp_filepath.open("w") as fp:
-            json.dump(settings_dict, fp, skipkeys=True, indent=4)
-        os.replace(temp_filepath, config_file)
-
-
 class ConcreteScanHardwareSource(HardwareSource.ConcreteHardwareSource, ScanHardwareSource):
 
     def __init__(self, stem_controller_: STEMController.STEMController, device: ScanDevice, settings: ScanSettingsProtocol, configuration_location: typing.Optional[pathlib.Path], panel_type: typing.Optional[str] = None) -> None:
@@ -1295,7 +1283,7 @@ class ConcreteScanHardwareSource(HardwareSource.ConcreteHardwareSource, ScanHard
         # settings_id property, an apply_settings method which takes a settings dict read from the config file and
         # applies it as the settings, and a settings_changed_event which must be fired when the settings changed.
         config_file = configuration_location / pathlib.Path(self.__settings.settings_id + "_config.json") if configuration_location and self.__settings.settings_id else None
-        self.__scan_settings_file = HardwareSource.DeviceSettingsFile(config_file, settings_changed)
+        self.__scan_settings_file = HardwareSource.DeviceSettingsFile(config_file)
         self.__settings_changed_event_listener = None
         if config_file:
             logging.info("Scan device configuration: " + str(config_file))
@@ -1420,7 +1408,7 @@ class ConcreteScanHardwareSource(HardwareSource.ConcreteHardwareSource, ScanHard
             except OSError as rename_error:
                 is_scan_profiles_file_replaceable = False
                 logging.warning(f"Unusable scan profiles file {scan_profiles_file} kept and not saved, since renaming it failed: {scan_profiles_file_error}, {rename_error}")
-        self.__scan_profiles_file = HardwareSource.DeviceSettingsFile(scan_profiles_file if is_scan_profiles_file_replaceable else None, settings_changed)
+        self.__scan_profiles_file = HardwareSource.DeviceSettingsFile(scan_profiles_file if is_scan_profiles_file_replaceable else None)
         self.__scan_profiles_changed_event_listener = self.__scan_profiles.profiles_changed_event.listen(self.__scan_profiles_file.write)
 
         # the selected profile index is the active scan profile's position, which changes when another profile is
