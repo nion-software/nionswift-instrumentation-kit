@@ -11,7 +11,6 @@ import gettext
 import json
 import logging
 import math
-import os
 import pathlib
 import threading
 import time
@@ -1501,18 +1500,6 @@ def get_default_signal_type(camera_type: str) -> str | None:
     return camera_type if camera_type in camera_signal_type_descriptions else None
 
 
-configuration_lock = threading.RLock()
-
-
-def settings_changed(config_file: pathlib.Path, settings_dict: typing.Mapping[str, typing.Any]) -> None:
-    # atomically overwrite
-    with configuration_lock:
-        temp_filepath = config_file.with_suffix(".temp")
-        with temp_filepath.open("w") as fp:
-            json.dump(settings_dict, fp, skipkeys=True, indent=4)
-        os.replace(temp_filepath, config_file)
-
-
 class CameraHardwareSource3(HardwareSource.ConcreteHardwareSource, CameraHardwareSource):
     """Construct hardware source from the device.
 
@@ -1541,7 +1528,7 @@ class CameraHardwareSource3(HardwareSource.ConcreteHardwareSource, CameraHardwar
         # dict read from the config file and applies it as the settings, and a settings_changed_event which must be
         # fired when the settings changed (at which point they will be written to the config file).
         config_file = configuration_location / pathlib.Path(self.__camera_settings.settings_id + "_config.json") if configuration_location and hasattr(self.__camera_settings, "settings_id") else None
-        self.__camera_settings_file = HardwareSource.DeviceSettingsFile(config_file, settings_changed)
+        self.__camera_settings_file = HardwareSource.DeviceSettingsFile(config_file)
         self.__settings_changed_event_listener = None
         if config_file:
             logging.info("Camera device configuration: " + str(config_file))
