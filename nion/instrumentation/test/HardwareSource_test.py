@@ -1,6 +1,9 @@
 import contextlib
 import copy
 import datetime
+import json
+import pathlib
+import tempfile
 import threading
 import time
 import typing
@@ -1485,6 +1488,19 @@ class TestHardwareSourceClass(unittest.TestCase):
             display_item.intensity_calibration_style_id = "intensity-e"
             self.assertEqual("nm", display_item.display_info.display_calibration_info.displayed_dimensional_calibrations[0].units)
             self.assertEqual("e", display_item.display_info.display_calibration_info.displayed_intensity_calibration.units)
+
+    def test_device_settings_file_writes_nested_change(self) -> None:
+        # a device may change a nested value of its settings in place and then write the same settings object again.
+        with tempfile.TemporaryDirectory() as temp_dir:
+            settings_file_path = pathlib.Path(temp_dir) / "settings.json"
+            device_settings_file = HardwareSource.DeviceSettingsFile(settings_file_path)
+            settings = {"profiles": [{"exposure_ms": 10}]}
+            device_settings_file.write(settings)
+            settings["profiles"][0]["exposure_ms"] = 20
+            device_settings_file.write(settings)
+            device_settings_file.close()
+            with settings_file_path.open() as fp:
+                self.assertEqual(20, json.load(fp)["profiles"][0]["exposure_ms"])
 
 
 class TestResourceReservation(unittest.TestCase):
