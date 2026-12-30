@@ -21,6 +21,7 @@ from nion.data import DataAndMetadata, Calibration
 from nion.swift.model import DataItem
 from nion.swift.model import DocumentModel
 from nion.swift.model import ImportExportManager
+from nion.swift.model import Utility
 from nion.instrumentation import Acquisition
 from nion.instrumentation import camera_base
 from nion.instrumentation import scan_base
@@ -755,7 +756,7 @@ class MultiAcquireController:
 
     def save_settings(self) -> None:
         if self.__settings_path:
-            with self.__settings_path.open('w+') as f:
+            with Utility.AtomicFileWriter(self.__settings_path) as f:
                 json.dump(self.settings.as_dict(), f)
 
     def load_settings(self) -> None:
@@ -771,7 +772,7 @@ class MultiAcquireController:
 
     def save_parameters(self) -> None:
         if self.__parameters_path:
-            with self.__parameters_path.open('w+') as f:
+            with Utility.AtomicFileWriter(self.__parameters_path) as f:
                 json.dump(self.spectrum_parameters.as_list(), f)
 
     def load_parameters(self) -> None:

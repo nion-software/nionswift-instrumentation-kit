@@ -2,7 +2,6 @@ from __future__ import annotations
 
 # standard libraries
 import json
-import os
 import pathlib
 import threading
 import typing
@@ -16,6 +15,7 @@ import numpy.typing
 # local libraries
 from nion.instrumentation import HardwareSource
 from nion.swift.model import ImportExportManager
+from nion.swift.model import Utility
 from nion.utils import Event
 from nion.utils import ListModel
 from nion.utils import Registry
@@ -209,13 +209,10 @@ class VideoConfiguration:
             pass
 
     def __save(self) -> None:
-        # atomically overwrite
         if self.__config_file:
             with self.__config_file_lock:
-                temp_filepath = self.__config_file.with_suffix(".temp")
-                with open(temp_filepath, "w") as fp:
+                with Utility.AtomicFileWriter(self.__config_file) as fp:
                     json.dump([instance.settings for instance in self.__instances], fp, skipkeys=True, indent=4)
-                os.replace(temp_filepath, self.__config_file)
 
     def get_settings_model(self, hardware_source: VideoHardwareSource) -> typing.Optional[StructuredModel.ModelLike]:
         for instance in self.__instances:

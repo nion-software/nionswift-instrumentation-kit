@@ -22,7 +22,6 @@ import gettext
 import json
 import logging
 import math
-import os
 import pathlib
 import threading
 import time
@@ -1323,11 +1322,8 @@ class DeviceSettingsFile:
                 self.__is_out_of_date = True
 
     def __write_file(self, file_path: pathlib.Path, settings: typing.Mapping[str, typing.Any]) -> None:
-        # write a temporary file which then replaces the file, so that a failed write leaves the old file.
-        temp_file_path = file_path.with_suffix(".temp")
-        with temp_file_path.open("w") as fp:
+        with Utility.AtomicFileWriter(file_path) as fp:
             json.dump(settings, fp, skipkeys=True, indent=4)
-        os.replace(temp_file_path, file_path)
 
 
 class ConcreteHardwareSource(Observable.Observable, HardwareSource):

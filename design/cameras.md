@@ -12,7 +12,7 @@ The same applies to synchronized acquisitions.
 
 ## Settings
 
-A camera with a settings ID saves its settings, such as the frame parameters of each of its profiles, to `<settings_id>_config.json` in the configuration location after each change. A save can fail, such as on Windows while another process has the file open; the next change saves the settings again, and closing the camera saves the settings if the latest save failed.
+A camera with a settings ID saves its settings, such as the frame parameters of each of its profiles, to `<settings_id>_config.json` in the configuration location after each change, in the same way as the scan profiles. A save retries the replace for a short time and can still fail, such as on Windows while another process keeps the file open; the next change saves the settings again, and closing the camera saves the settings if the latest save failed.
 
 ## device_kit cameras
 
