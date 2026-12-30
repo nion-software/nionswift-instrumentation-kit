@@ -884,6 +884,19 @@ class TestScanControlClass(unittest.TestCase):
             self.assertAlmostEqual(0.4, saved_probe_position[0])
             self.assertAlmostEqual(0.4, saved_probe_position[1])
 
+    def test_scan_does_not_rewrite_unchanged_settings(self) -> None:
+        # a scan start and stop set the unchanged probe position again. a write replaces the file and so gives the file a
+        # new inode. a hard link keeps the old inode in use, so that the new file can't reuse the old inode.
+        with self._test_context() as test_context:
+            document_controller = test_context.document_controller
+            scan_hardware_source = test_context.scan_hardware_source
+            test_context.instrument.probe_position = Geometry.FloatPoint(y=0.5, x=0.5)
+            scan_settings_file = pathlib.Path(test_context.configuration.configuration_location) / f"{scan_hardware_source.hardware_source_id}_config.json"
+            scan_settings_file_before_scan = scan_settings_file.with_name(scan_settings_file.name + ".before")
+            os.link(scan_settings_file, scan_settings_file_before_scan)
+            self._acquire_one(document_controller, scan_hardware_source)
+            self.assertTrue(os.path.samefile(scan_settings_file_before_scan, scan_settings_file))
+
     def test_deleting_display_after_one_frame_acquisition_should_disable_positioned(self):
         with self._test_context() as test_context:
             document_controller = test_context.document_controller

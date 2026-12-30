@@ -4,6 +4,7 @@ import dataclasses
 import functools
 import json
 import math
+import os
 import pathlib
 import random
 import tempfile
@@ -375,6 +376,21 @@ class TestCameraControlClass(unittest.TestCase):
                 self.assertEqual(hardware_source.get_next_xdatas_to_start()[0].data.shape, hardware_source.get_expected_dimensions(frame_parameters_1))
             finally:
                 hardware_source.abort_playing()
+
+    def test_camera_view_does_not_rewrite_unchanged_settings(self) -> None:
+        # a camera start sets the unchanged frame parameters again. a write replaces the file and so gives the file a new
+        # inode. a hard link keeps the old inode in use, so that the new file can't reuse the old inode.
+        with self._test_context() as test_context:
+            document_controller = test_context.document_controller
+            hardware_source = test_context.camera_hardware_source
+            frame_parameters = hardware_source.get_current_frame_parameters()
+            frame_parameters.exposure_ms *= 2
+            hardware_source.set_current_frame_parameters(frame_parameters)
+            camera_settings_file = pathlib.Path(test_context.configuration.configuration_location) / f"{hardware_source.hardware_source_id}_config.json"
+            camera_settings_file_before_view = camera_settings_file.with_name(camera_settings_file.name + ".before")
+            os.link(camera_settings_file, camera_settings_file_before_view)
+            self._acquire_one(document_controller, hardware_source)
+            self.assertTrue(os.path.samefile(camera_settings_file_before_view, camera_settings_file))
 
     def test_changing_frame_parameters_during_view_does_not_affect_current_acquisition(self):
         # NOTE: this currently fails on Orca camera because changing binning will immediately stop acquisition and restart.

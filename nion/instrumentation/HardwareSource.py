@@ -1256,9 +1256,10 @@ class ResourceReservation:
 class DeviceSettingsFile:
     """A file containing the latest settings of a device.
 
-    Each write replaces the file with the given settings. A write during a hold waits until the last hold ends. When a
-    write fails, the device settings file logs the error, and the next write, the end of the last hold, or close writes
-    the latest settings again. Any thread may call the methods.
+    Each write replaces the file with the given settings, unless the settings are the same as the latest ones and the
+    file is up to date. A write during a hold waits until the last hold ends. When a write fails, the device settings
+    file logs the error, and the next write, the end of the last hold, or close writes the latest settings again. Any
+    thread may call the methods.
     """
 
     # the lock around every write of a device settings file, since two devices with the same settings id write the same
@@ -1269,9 +1270,9 @@ class DeviceSettingsFile:
         # the file, or None to write no file.
         self.__file_path = file_path
 
-        # the latest settings, whether the file is behind the latest settings, since a write was held or failed, and the
-        # number of holds. the lock protects these fields.
-        self.__settings: typing.Mapping[str, typing.Any] = dict()
+        # the latest settings, or None before the first write, whether the file is behind the latest settings, since a
+        # write was held or failed, and the number of holds. the lock protects these fields.
+        self.__settings: typing.Mapping[str, typing.Any] | None = None
         self.__is_out_of_date = False
         self.__hold_count = 0
         self.__lock = threading.RLock()
@@ -1279,7 +1280,13 @@ class DeviceSettingsFile:
     def write(self, settings: typing.Mapping[str, typing.Any]) -> None:
         """Write the settings to the file, or keep the settings until the last hold ends."""
         with self.__lock:
-            self.__settings = dict(settings)
+            # skip settings which are the same as the latest ones, since a scan start and stop and the start of a camera
+            # view set the same settings again.
+            if settings == self.__settings and not self.__is_out_of_date:
+                return
+            # copy the nested values too, since a caller may change a nested value in place and then write the same
+            # settings object again.
+            self.__settings = copy.deepcopy(dict(settings))
             self.__is_out_of_date = True
             if not self.__hold_count:
                 self.__write_if_out_of_date(logging.DEBUG)
@@ -1304,22 +1311,22 @@ class DeviceSettingsFile:
             self.__file_path = None
 
     def __write_if_out_of_date(self, log_level: int) -> None:
-        if self.__file_path and self.__is_out_of_date:
+        if self.__file_path and self.__settings is not None and self.__is_out_of_date:
             # clear the flag first, so that an error other than OSError propagates once, from the write which hits the
             # error, and close doesn't raise the same error again.
             self.__is_out_of_date = False
             try:
                 with DeviceSettingsFile.__write_lock:
-                    self.__write_file(self.__file_path)
+                    self.__write_file(self.__file_path, self.__settings)
             except OSError as e:
                 logging.log(log_level, f"Settings not saved to {self.__file_path}: {e}")
                 self.__is_out_of_date = True
 
-    def __write_file(self, file_path: pathlib.Path) -> None:
+    def __write_file(self, file_path: pathlib.Path, settings: typing.Mapping[str, typing.Any]) -> None:
         # write a temporary file which then replaces the file, so that a failed write leaves the old file.
         temp_file_path = file_path.with_suffix(".temp")
         with temp_file_path.open("w") as fp:
-            json.dump(self.__settings, fp, skipkeys=True, indent=4)
+            json.dump(settings, fp, skipkeys=True, indent=4)
         os.replace(temp_file_path, file_path)
 
 
